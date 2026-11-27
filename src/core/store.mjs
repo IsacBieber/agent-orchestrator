@@ -1,0 +1,82 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import path from 'node:path';
+
+const writes = new Map();
+
+function emptyState() {
+  return { version: 1, turn: 0, tickets: {}, goals: {}, subscriptions: {}, notices: [] };
+}
+
+/** Single-process JSON store with atomic snapshots and serialized updates per file. */
+export class AtomicFileStore {
+  #file;
+
+  constructor(file) {
+    this.#file = path.resolve(file);
+  }
+
+  /** Read the latest committed snapshot. */
+  async read() {
+    let content;
+    try {
+      content = await readFile(this.#file, 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return emptyState();
+      throw error;
+    }
+    const state = JSON.parse(content);
+    if (state?.version !== 1) throw new Error('Unsupported store version');
+    return state;
+  }
+
+  /** Commit the changes made by a synchronous mutator and return its result. */
+  update(mutator) {
+    const key = process.platform === 'win32' ? this.#file.toLowerCase() : this.#file;
+    const pending = (writes.get(key) ?? Promise.resolve()).then(async () => {
+      const state = await this.read();
+      const before = JSON.stringify(state);
+      const result = mutator(state);
+      if (typeof result?.then === 'function') {
+        void Promise.resolve(result).catch(() => {});
+        throw new TypeError('Store mutator must be synchronous');
+      }
+      const after = JSON.stringify(state);
+      if (after !== before) await this.#write(after);
+      return result;
+    });
+    const tail = pending.catch(() => {});
+    writes.set(key, tail);
+    void tail.then(() => {
+      if (writes.get(key) === tail) writes.delete(key);
+    });
+    return pending;
+  }
+
+  /** Read notices, omitting quiet entries unless explicitly requested. */
+  async listNotices({ ticketId, includeQuiet = false } = {}) {
+    const { notices } = await this.read();
+    return notices.filter(notice =>
+      (ticketId === undefined || notice.ticketId === ticketId) &&
+      (includeQuiet || notice.quiet === false));
+  }
+
+  async #write(content) {
+    const dir = path.dirname(this.#file);
+    await mkdir(dir, { recursive: true });
+    const temp = path.join(dir, `.state-${randomUUID()}.tmp`);
+    const file = await open(temp, 'wx', 0o600);
+    try {
+      try {
+        await file.writeFile(content, 'utf8');
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      await rename(temp, this.#file);
+    } catch (error) {
+      await rm(temp, { force: true }).catch(() => {});
+      throw error;
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "@local/agent-orchestrator",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Agent Orchestrator tools for DeepSeek Harness",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "dsh": ">=0.2.1-rc.3 <0.3.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

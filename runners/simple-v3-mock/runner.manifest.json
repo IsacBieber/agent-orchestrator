@@ -1,0 +1,6 @@
+{
+  "id": "simple-v3-mock",
+  "spiVersion": "1.0",
+  "command": "node",
+  "args": ["./runner.mjs"]
+}

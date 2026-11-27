@@ -1,0 +1,6 @@
+{
+  "id": "agent-task-harness-2.2.2",
+  "spiVersion": "1.0",
+  "command": "python",
+  "args": ["-X", "utf8", "./2_tools/runner_adapter.py"]
+}

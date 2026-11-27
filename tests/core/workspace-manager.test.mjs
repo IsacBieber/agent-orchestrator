@@ -1,0 +1,98 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { createWorkspaceManager, DirWorkspaceManager, GitWorktreeManager } from '../../src/index.mjs';
+
+function git(directory, ...args) {
+  return execFileSync('git', ['-C', directory, ...args], { encoding: 'utf8', windowsHide: true, stdio: 'pipe' }).trim();
+}
+
+async function temporaryRoot(t) {
+  const root = await mkdtemp(path.join(tmpdir(), 'orchestrator workspace '));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+async function repository(t) {
+  const root = await temporaryRoot(t);
+  git(root, 'init', '-b', 'main');
+  git(root, 'config', 'user.name', 'Orchestrator Test');
+  git(root, 'config', 'user.email', 'test@example.invalid');
+  git(root, 'config', 'commit.gpgsign', 'false');
+  await writeFile(path.join(root, 'base.txt'), 'base\n');
+  git(root, 'add', 'base.txt');
+  git(root, 'commit', '-m', 'base');
+  return root;
+}
+
+test('Git creates isolated branches, merges parallel commits, and removes clean worktrees', async t => {
+  const root = await repository(t);
+  const manager = await createWorkspaceManager(root);
+  assert.ok(manager instanceof GitWorktreeManager);
+  const [one, two] = await Promise.all([manager.create('one'), manager.create('two')]);
+  assert.deepEqual(await manager.create('one'), one);
+  assert.notEqual(one.path, two.path);
+  assert.equal(git(one.path, 'branch', '--show-current'), one.branch);
+  assert.equal(git(two.path, 'branch', '--show-current'), two.branch);
+  await writeFile(path.join(one.path, 'one.txt'), 'one');
+  await writeFile(path.join(two.path, 'two.txt'), 'two');
+  await assert.rejects(readFile(path.join(root, 'one.txt')), { code: 'ENOENT' });
+  await assert.rejects(manager.merge('one'), /Commit ticket worktree changes/);
+  await assert.rejects(manager.remove('one'));
+  for (const [workspace, name] of [[one, 'one'], [two, 'two']]) {
+    git(workspace.path, 'add', `${name}.txt`);
+    git(workspace.path, 'commit', '-m', name);
+    assert.equal(await manager.merge(name), git(root, 'rev-parse', 'HEAD'));
+  }
+  assert.equal(await readFile(path.join(root, 'one.txt'), 'utf8'), 'one');
+  assert.equal(await readFile(path.join(root, 'two.txt'), 'utf8'), 'two');
+  assert.equal(git(root, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ').length, 3);
+  assert.equal(await manager.remove('one'), true);
+  assert.equal(await manager.remove('one'), false);
+  assert.ok(git(root, 'rev-parse', one.branch));
+  assert.deepEqual(await manager.create('one'), one);
+  assert.equal(await manager.remove('one'), true);
+  assert.equal(await manager.remove('two'), true);
+});
+
+test('a conflicting Git merge restores the clean root and retains ticket changes', async t => {
+  const root = await repository(t);
+  const manager = new GitWorktreeManager(root);
+  const work = await manager.create('conflict');
+  for (const [directory, text] of [[work.path, 'ticket change\n'], [root, 'root change\n']]) {
+    await writeFile(path.join(directory, 'base.txt'), text);
+    git(directory, 'add', 'base.txt');
+    git(directory, 'commit', '-m', text.trim());
+  }
+  const head = git(root, 'rev-parse', 'HEAD');
+  await assert.rejects(manager.merge('conflict'));
+  assert.equal(git(root, 'rev-parse', 'HEAD'), head);
+  assert.equal(git(root, 'status', '--porcelain', '--untracked-files=no'), '');
+  assert.equal(git(work.path, 'show', 'HEAD:base.txt'), 'ticket change');
+  assert.equal(await manager.remove('conflict'), true);
+});
+
+test('directory fallback copies nested files, isolates changes, and keeps the source intact', async t => {
+  const root = await temporaryRoot(t);
+  const nested = path.join(root, 'nested');
+  await mkdir(nested);
+  await writeFile(path.join(nested, 'base.txt'), 'original');
+  const manager = await createWorkspaceManager(root, { workspaceBase: 'nested/snapshots' });
+  assert.ok(manager instanceof DirWorkspaceManager);
+  const copies = await Promise.all([manager.create('one'), manager.create('one'), manager.create('two')]);
+  const [one, again, two] = copies;
+  assert.deepEqual(one, again);
+  const oneFile = path.join(one.path, 'nested', 'base.txt');
+  await writeFile(oneFile, 'changed');
+  assert.equal(await readFile(path.join(two.path, 'nested', 'base.txt'), 'utf8'), 'original');
+  assert.equal(await readFile(path.join(nested, 'base.txt'), 'utf8'), 'original');
+  await assert.rejects(readFile(path.join(one.path, 'nested', 'snapshots')), { code: 'ENOENT' });
+  await assert.rejects(manager.merge('one'), /unsupported/);
+  await assert.rejects(manager.remove('../nested'), /Invalid ticket ID/);
+  assert.equal(await manager.remove('one'), true);
+  assert.equal(await manager.remove('one'), false);
+  assert.equal(await readFile(path.join(nested, 'base.txt'), 'utf8'), 'original');
+});

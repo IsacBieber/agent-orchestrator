@@ -1,0 +1,224 @@
+import { execFile } from 'node:child_process';
+import { copyFile, lstat, mkdir, mkdtemp, readdir, rename, rm, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+const exec = promisify(execFile);
+const runtimeDir = '.agent-orchestrator';
+const defaultBase = path.join(runtimeDir, 'workspaces');
+
+function git(root, ...args) {
+  return exec('git', ['-C', root, ...args], {
+    windowsHide: true,
+    env: { ...process.env, LC_ALL: 'C' },
+  });
+}
+
+function location(root, workspaceBase) {
+  const base = path.resolve(root, workspaceBase);
+  const relative = path.relative(base, root);
+  if (!relative || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`))) {
+    throw new Error('Workspace base must be below or outside the source root');
+  }
+  return base;
+}
+
+function workspacePath(base, id) {
+  if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(id)) {
+    throw new TypeError('Invalid ticket ID for a workspace');
+  }
+  return path.join(base, `ticket-${id}`);
+}
+
+async function fileInfo(file) {
+  return lstat(file).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+}
+
+/** Manage ticket branches in linked worktrees of a Git repository. */
+export class GitWorktreeManager {
+  #root;
+  #base;
+  #tail = Promise.resolve();
+
+  constructor(root, { workspaceBase = defaultBase } = {}) {
+    this.#root = path.resolve(root);
+    this.#base = location(this.#root, workspaceBase);
+  }
+
+  /** Create or reopen a linked worktree for the ticket. */
+  create(id) {
+    return this.#run(async () => {
+      const workspace = this.#workspace(id);
+      if (await this.#isRegistered(workspace)) return workspace;
+      if (await fileInfo(workspace.path)) throw new Error(`Workspace path is occupied: ${workspace.path}`);
+      await mkdir(this.#base, { recursive: true });
+      const ref = `refs/heads/${workspace.branch}`;
+      const exists = await git(this.#root, 'show-ref', '--verify', '--quiet', ref).then(() => true, error => {
+        if (error.code === 1) return false;
+        throw error;
+      });
+      const branchArgs = exists ? [workspace.path, workspace.branch] : ['-b', workspace.branch, workspace.path, 'HEAD'];
+      await git(this.#root, 'worktree', 'add', ...branchArgs);
+      return workspace;
+    });
+  }
+
+  /** Merge the ticket branch into the source checkout and return its resulting HEAD. */
+  merge(id) {
+    return this.#run(async () => {
+      const workspace = this.#workspace(id);
+      if (!(await this.#isRegistered(workspace))) throw new Error(`No worktree for ticket ${id}`);
+      if ((await git(workspace.path, 'status', '--porcelain')).stdout) {
+        throw new Error('Commit ticket worktree changes before merging');
+      }
+      if ((await git(this.#root, 'status', '--porcelain', '--untracked-files=no')).stdout ||
+          await this.#mergeInProgress()) {
+        throw new Error('Source checkout must be clean before merging');
+      }
+      try {
+        await git(this.#root, 'merge', '--no-edit', `refs/heads/${workspace.branch}`);
+      } catch (error) {
+        if (await this.#mergeInProgress()) {
+          try {
+            await git(this.#root, 'merge', '--abort');
+          } catch (abortError) {
+            throw new AggregateError([error, abortError], 'Git merge failed and could not be aborted');
+          }
+        }
+        throw error;
+      }
+      return (await git(this.#root, 'rev-parse', 'HEAD')).stdout.trim();
+    });
+  }
+
+  /** Remove a clean worktree. The ticket branch remains available. */
+  remove(id) {
+    return this.#run(async () => {
+      const workspace = this.#workspace(id);
+      if (!(await this.#isRegistered(workspace))) return false;
+      await git(this.#root, 'worktree', 'remove', workspace.path);
+      return true;
+    });
+  }
+
+  #workspace(id) {
+    return { kind: 'git', path: workspacePath(this.#base, id), branch: `agent-orchestrator/${id}` };
+  }
+
+  async #isRegistered(workspace) {
+    const { stdout } = await git(this.#root, 'worktree', 'list', '--porcelain', '-z');
+    const entry = stdout.split('\0\0').map(record => record.split('\0')).find(([first]) => {
+      if (!first.startsWith('worktree ')) return false;
+      return path.relative(workspace.path, first.slice('worktree '.length)) === '';
+    });
+    if (!entry) return false;
+    if (!entry.includes(`branch refs/heads/${workspace.branch}`)) {
+      throw new Error(`Workspace has an unexpected branch: ${workspace.path}`);
+    }
+    if (!(await fileInfo(workspace.path))?.isDirectory()) {
+      throw new Error(`Registered worktree directory is missing: ${workspace.path}`);
+    }
+    return true;
+  }
+
+  async #mergeInProgress() {
+    return git(this.#root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD').then(() => true, error => {
+      if (error.code === 1) return false;
+      throw error;
+    });
+  }
+
+  #run(operation) {
+    const pending = this.#tail.then(operation);
+    this.#tail = pending.catch(() => {});
+    return pending;
+  }
+}
+
+/** Provide isolated directory snapshots for a source root outside Git. */
+export class DirWorkspaceManager {
+  #root;
+  #base;
+
+  constructor(root, { workspaceBase = defaultBase } = {}) {
+    this.#root = path.resolve(root);
+    this.#base = location(this.#root, workspaceBase);
+  }
+
+  /** Copy the source into a ticket directory or reopen an existing snapshot. */
+  async create(id) {
+    const destination = workspacePath(this.#base, id);
+    const workspace = { kind: 'directory', path: destination };
+    const existing = await fileInfo(destination);
+    if (existing?.isDirectory()) return workspace;
+    if (existing) throw new Error(`Workspace path is occupied: ${destination}`);
+    await mkdir(this.#base, { recursive: true });
+    const stage = await mkdtemp(path.join(this.#base, '.stage-'));
+    try {
+      await this.#copy(this.#root, stage);
+      try {
+        await rename(stage, destination);
+      } catch (error) {
+        if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes(error.code) ||
+            !(await fileInfo(destination))?.isDirectory()) throw error;
+      }
+      return workspace;
+    } finally {
+      await rm(stage, { recursive: true, force: true });
+    }
+  }
+
+  /** Directory snapshots require a caller-managed merge. */
+  async merge(id) {
+    workspacePath(this.#base, id);
+    throw new Error('Merging directory workspaces is unsupported');
+  }
+
+  /** Delete the ticket's isolated directory. */
+  async remove(id) {
+    const target = workspacePath(this.#base, id);
+    const info = await fileInfo(target);
+    if (!info) return false;
+    if (!info.isDirectory()) throw new Error(`Workspace path is occupied: ${target}`);
+    await rm(target, { recursive: true });
+    return true;
+  }
+
+  async #copy(source, destination) {
+    for (const entry of await readdir(source, { withFileTypes: true })) {
+      const from = path.join(source, entry.name);
+      const to = path.join(destination, entry.name);
+      if (path.relative(this.#base, from) === '' || (source === this.#root && entry.name === runtimeDir)) continue;
+      if (entry.isDirectory()) {
+        await mkdir(to);
+        await this.#copy(from, to);
+      } else if (entry.isFile()) {
+        await copyFile(from, to);
+      }
+    }
+  }
+}
+
+/** Use a linked worktree for Git checkouts and a directory snapshot otherwise. */
+export async function createWorkspaceManager(root, options) {
+  root = path.resolve(root);
+  if (!(await stat(root)).isDirectory()) throw new Error(`Source root is not a directory: ${root}`);
+  try {
+    const { stdout } = await git(root, 'rev-parse', '--show-toplevel');
+    return new GitWorktreeManager(stdout.replace(/\r?\n$/, ''), options);
+  } catch (error) {
+    if (error.code === 128 && error.stderr?.includes('not a git repository')) {
+      return new DirWorkspaceManager(root, options);
+    }
+    if (error.code === 'ENOENT') {
+      for (let directory = root; ; directory = path.dirname(directory)) {
+        if (await fileInfo(path.join(directory, '.git'))) throw error;
+        if (path.dirname(directory) === directory) break;
+      }
+      return new DirWorkspaceManager(root, options);
+    }
+    throw error;
+  }
+}

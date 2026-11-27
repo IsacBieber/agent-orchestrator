@@ -1,0 +1,213 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+REPO = Path(__file__).resolve().parents[2]
+FIXTURE = REPO / "tests/fixtures/agent-task-harness-2.2.2/2_tools/harness.py"
+ADAPTER = REPO / "runners/agent-task-harness-2.2.2/2_tools/runner_adapter.py"
+
+
+class AdapterTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="orch-harness-")
+        self.addCleanup(temp.cleanup)
+        self.workspace = Path(temp.name) / "含 空格"
+        tools = self.workspace / "2_tools"
+        tools.mkdir(parents=True)
+        self.script = tools / ADAPTER.name
+        shutil.copy2(FIXTURE, tools / FIXTURE.name)
+        shutil.copy2(ADAPTER, self.script)
+        self.serial = 0
+        self.token = None
+        self.last = None
+
+    def run_request(self, command, request, *, succeeds=True):
+        proc = subprocess.run(
+            [sys.executable, str(self.script), command], cwd=self.workspace,
+            input=json.dumps(request, ensure_ascii=False) + "\n", encoding="utf-8",
+            capture_output=True, timeout=30, check=False,
+            env={**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"},
+        )
+        if not succeeds:
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, "")
+            return proc.stderr
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(proc.stdout.splitlines()), 1)
+        return json.loads(proc.stdout)
+
+    def dispatch(self, command, *, succeeds=True, **fields):
+        self.serial += 1
+        request = {
+            "ticketId": "ticket", "operationId": f"op-{self.serial}",
+            "workspace": str(self.workspace), "mandate": None, **fields,
+        }
+        if command != "start":
+            request.setdefault("opaqueToken", self.token)
+        result = self.run_request(command, request, succeeds=succeeds)
+        if succeeds and command != "checkpoint":
+            self.token = result["opaqueToken"]
+            self.last = (command, request)
+        return result
+
+    def write(self, relative, text):
+        path = self.workspace / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+        return path
+
+    def snapshot(self, token):
+        return self.dispatch("checkpoint", opaqueToken=token)["checkpoint"]
+
+    def role(self, role, model, *, succeeds=True, **output):
+        return self.dispatch("step", succeeds=succeeds, roleResult={
+            "role": role, "model": model, "output": {"summary": "已完成核对", **output},
+        })
+
+    def start(self):
+        return self.dispatch("start", prompt="实现中文交付。\n## Input 123\n仍属于当前输入。")
+
+    def until_reviewer(self, check_verdict="PASS"):
+        gate = self.dispatch("step")
+        self.assertEqual(gate["role"], "gate")
+        work = self.role("gate", "builder", verdict="ADMIT")
+        self.assertEqual(work["role"], "work")
+        self.write(work["input"]["artifactDir"] + "/成果.txt", "成果\n")
+        check = self.role("work", "builder")
+        self.assertEqual(check["role"], "check")
+        log = check["input"]["evidenceDir"] + "/验证.log"
+        self.write(log, "验证日志\n")
+        entries = [{"requirement": key, "output": log, "command": "核对成果",
+                    "outcome": "passed" if check_verdict == "PASS" else "failed"}
+                   for key in check["input"]["requirements"]]
+        reviewer = self.role("check", "checker", verdict=check_verdict, evidence=entries)
+        self.assertEqual(reviewer["role"], "reviewer")
+        return reviewer
+
+    def until_approval(self):
+        self.until_reviewer()
+        result = self.role("reviewer", "auditor", verdict="PASS")
+        self.assertEqual(result["opaqueToken"]["stage"], "REVIEW")
+        result = self.dispatch("step")
+        self.assertEqual(result["status"], "awaiting_human")
+        return result
+
+    def test_utf8_replay_release_and_old_checkpoints(self):
+        self.assertEqual(self.run_request("probe", {}), {"spiVersion": "1.0", "harnessVersion": "2.2.2"})
+        started = self.start()
+        start_call = self.last
+        waiting = self.until_approval()
+        approve = self.dispatch("decide", decision={"action": "approve", "feedback": "验收通过"})
+        release = self.workspace / approve["output"]["release"]
+        self.assertEqual(release.name, "release_001")
+        self.assertEqual((release / "artifact/成果.txt").read_text(encoding="utf-8"), "成果\n")
+        self.assertEqual(self.run_request(*self.last), approve)
+        self.assertEqual(self.run_request(*start_call), started)
+        self.assertEqual([path.name for path in release.parent.iterdir()], ["release_001"])
+        self.assertEqual(self.snapshot(started["opaqueToken"])["stage"], "INPUT_PROCESSING")
+        snapshot = self.snapshot(waiting["opaqueToken"])
+        self.assertIn("自动检查：PASS", snapshot["reviewText"])
+        raw = (self.workspace / "1_input/raw.md").read_text(encoding="utf-8")
+        self.assertEqual(raw.count("## Input 001"), 1)
+        self.assertNotIn("\n## Input 123", raw)
+        claimed = list((self.workspace / "4_review/history").glob("*/decision.claimed.md"))
+        self.assertIn("反馈：验收通过", claimed[0].read_text(encoding="utf-8"))
+
+    def test_reject_adds_input_then_followup_supersedes_pending_review(self):
+        self.start()
+        first = self.until_approval()
+        reject = self.dispatch("decide", decision={"action": "reject", "feedback": "请再加中文说明"})
+        self.assertEqual(reject["output"]["outcome"], "REJECTED")
+        self.assertEqual(self.run_request(*self.last), reject)
+        second = self.until_approval()
+        self.assertEqual(second["opaqueToken"]["round"], "round_002")
+        followup = self.dispatch("followup", prompt="追加明确要求")
+        self.assertEqual(self.run_request(*self.last), followup)
+        self.assertEqual(followup["output"]["revision"], "Input 003")
+        self.assertEqual(self.dispatch("step")["opaqueToken"]["round"], "round_003")
+        raw = (self.workspace / "1_input/raw.md").read_text(encoding="utf-8")
+        self.assertEqual(raw.count("请再加中文说明"), 1)
+        history = self.workspace / "4_review/history"
+        self.assertIn("REJECTED", (history / first["output"]["review"]["review_id"] / "outcome.md").read_text(encoding="utf-8"))
+        self.assertIn("STALE", (history / second["output"]["review"]["review_id"] / "outcome.md").read_text(encoding="utf-8"))
+        self.assertFalse((self.workspace / "5_release").exists())
+
+    def test_reviewer_cannot_use_the_work_model(self):
+        self.start()
+        self.until_reviewer()
+        error = self.role("reviewer", "builder", verdict="PASS", succeeds=False)
+        self.assertIn("different model", error)
+        self.assertEqual(self.snapshot(self.token)["stage"], "REVIEWER")
+
+    def test_gate_block_can_be_rejected_and_processed(self):
+        self.start()
+        self.dispatch("step")
+        self.assertEqual(self.role("gate", "builder", verdict="BLOCKED")["output"]["stage"], "REVIEW")
+        self.assertEqual(self.dispatch("step")["output"]["allowedDecisions"], ["reject"])
+        rejected = self.dispatch("decide", decision={"action": "reject", "feedback": "解除阻塞"})
+        self.assertEqual(rejected["output"]["outcome"], "REJECTED")
+        self.assertEqual(self.dispatch("step")["opaqueToken"]["round"], "round_002")
+
+    def test_checkpoint_unchanged_by_tampered_evidence(self):
+        self.start()
+        waiting = self.until_approval()
+        self.write("3_runs/round_001/evidence/验证.log", "篡改\n")
+        error = self.dispatch("decide", decision={"action": "approve"}, succeeds=False)
+        self.assertIn("harness evidence", error)
+        self.assertFalse((self.workspace / "5_release").exists())
+        self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
+
+    def test_reference_template_examples_are_not_requirements(self):
+        self.write("1_input/raw.md", "# 原始输入\n\n（尚无输入。）\n")
+        self.write("1_input/processed.md",
+                   "# 项目：模板\n\n已处理至：Input 000\n\n## 明确要求\n"
+                   "<!-- 示例：- [R1][ACTIVE] 占位示例 -->\n")
+        self.write("4_review/decision.md", "review_id：NONE\n决策：PENDING\n")
+        self.start()
+        gate = self.dispatch("step")
+        self.assertEqual(list(gate["input"]["requirements"]), ["R1"])
+        self.assertNotIn("占位示例", gate["input"]["requirements"]["R1"])
+        self.assertIn("仍属于当前输入", gate["input"]["requirements"]["R1"])
+
+    def test_replay_after_interruption_between_native_release_and_spi_commit(self):
+        self.start()
+        waiting = self.until_approval()
+        request = {
+            "ticketId": "ticket", "operationId": "interrupted-approve", "workspace": str(self.workspace),
+            "mandate": None, "opaqueToken": self.token, "decision": {"action": "approve"},
+        }
+        inject_interruption = """
+import json
+import runpy
+import sys
+
+sys.stdin.reconfigure(encoding='utf-8')
+adapter = runpy.run_path(sys.argv[1])['Adapter']
+adapter.emit = lambda *args, **kwargs: sys.exit(17)
+adapter(json.load(sys.stdin)).invoke('decide')
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", inject_interruption, str(self.script)], cwd=self.workspace,
+            input=json.dumps(request, ensure_ascii=False), encoding="utf-8",
+            capture_output=True, timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 17, proc.stderr)
+        release = self.workspace / "5_release/release_001"
+        self.assertTrue((release / "meta.md").is_file())
+        self.assertEqual(self.snapshot(self.token), waiting["output"])
+        recovered = self.run_request("decide", request)
+        self.assertEqual(recovered["output"]["release"], "5_release/release_001")
+        self.assertEqual(self.run_request("decide", request), recovered)
+        self.assertEqual([item.name for item in release.parent.iterdir()], ["release_001"])
+        self.assertEqual(len(list((self.workspace / "4_review/history").iterdir())), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

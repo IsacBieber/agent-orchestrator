@@ -1,0 +1,74 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { AtomicFileStore } from '../../src/index.mjs';
+
+async function setup(t) {
+  const directory = await mkdtemp(path.join(tmpdir(), 'orchestrator-store-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'state.json');
+  return { directory, file, store: new AtomicFileStore(file) };
+}
+
+test('commits tickets, goals, subscriptions and quiet notices in one snapshot', async t => {
+  const { directory, file, store } = await setup(t);
+  assert.deepEqual((await store.read()).tickets, {});
+  assert.deepEqual(await readdir(directory), []);
+  await store.update(state => {
+    state.tickets.a = { id: 'a', status: 'queued' };
+    state.goals.g = { ticketIds: { task: 'a' } };
+    state.subscriptions.chat = { ticketId: 'a' };
+    state.notices.push(
+      { ticketId: 'a', message: 'default quiet' },
+      { ticketId: 'a', message: 'explicit quiet', quiet: true },
+      { ticketId: 'a', message: 'visible', quiet: false },
+      { ticketId: 'b', message: 'another ticket', quiet: false },
+    );
+  });
+  const reopened = new AtomicFileStore(file);
+  const state = await reopened.read();
+  assert.deepEqual(state, JSON.parse(await readFile(file, 'utf8')));
+  assert.equal(state.goals.g.ticketIds.task, state.tickets.a.id);
+  assert.equal(state.subscriptions.chat.ticketId, state.tickets.a.id);
+  assert.deepEqual((await reopened.listNotices({ ticketId: 'a' })).map(n => n.message), ['visible']);
+  assert.equal((await reopened.listNotices({ ticketId: 'a', includeQuiet: true })).length, 3);
+  assert.deepEqual(await readdir(directory), ['state.json']);
+});
+
+test('overlapping writers preserve every update and readers only observe committed snapshots', async t => {
+  const { directory, file, store } = await setup(t);
+  const second = new AtomicFileStore(file);
+  const writes = Array.from({ length: 20 }, (_, index) => (index % 2 ? store : second).update(state => {
+    state.tickets[index] = { id: index };
+    state.turn++;
+    return state.turn;
+  }));
+  const reads = Promise.all(Array.from({ length: 20 }, () => store.read()));
+  const [turns, snapshots] = await Promise.all([Promise.all(writes), reads]);
+  for (const state of snapshots) assert.equal(Object.keys(state.tickets).length, state.turn);
+  assert.deepEqual(turns, Array.from({ length: 20 }, (_, index) => index + 1));
+  assert.equal(Object.keys((await store.read()).tickets).length, 20);
+  assert.deepEqual(await readdir(directory), ['state.json']);
+});
+
+test('failed mutations keep the previous snapshot and allow later writes', async t => {
+  const { file, store } = await setup(t);
+  await store.update(state => { state.turn = 1; });
+  const before = await readFile(file, 'utf8');
+  await assert.rejects(store.update(state => {
+    state.turn = 2;
+    throw new Error('mutator failed');
+  }), /mutator failed/);
+  await assert.rejects(store.update(state => { state.tickets.circular = state; }), /circular/i);
+  await assert.rejects(store.update(async state => {
+    state.turn = 3;
+    throw new Error('asynchronous mutator failed');
+  }), /must be synchronous/);
+  assert.equal(await readFile(file, 'utf8'), before);
+  await store.update(state => { state.turn++; });
+  assert.equal((await store.read()).turn, 2);
+  await writeFile(file, '{"version":2}');
+  await assert.rejects(store.read(), /Unsupported store version/);
+});

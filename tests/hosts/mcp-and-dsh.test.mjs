@@ -1,0 +1,200 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { apply, inject, name } from '../../hosts/dsh-bundle/index.js';
+import { createHost } from '../../hosts/mcp-server.mjs';
+
+const exec = promisify(execFile);
+const at = relative => fileURLToPath(new URL(relative, import.meta.url));
+const cli = at('../../bin/orch.mjs');
+const mcp = at('../../hosts/mcp-server.mjs');
+const runner = at('../../runners/simple-v3-mock/runner.manifest.json');
+const runnerId = 'simple-v3-mock';
+const names = [
+  'orch_list_runners', 'orch_submit_task', 'orch_submit_goal_dag', 'orch_route_message',
+  'orch_status', 'orch_checkpoint', 'orch_decide', 'orch_pump',
+];
+
+async function environment(t) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'orch-host-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  return { root, store: path.join(root, '.agent-orchestrator', 'store.json'), runners: runner };
+}
+
+test('stdio MCP negotiates a session and exposes the complete orchestration surface', { timeout: 45_000 }, async t => {
+  const { root, store, runners } = await environment(t);
+  const child = spawn(process.execPath, [mcp], {
+    windowsHide: true, stdio: 'pipe',
+    env: { ...process.env, ORCH_ROOT: root, ORCH_STORE: store, ORCH_RUNNERS: runners },
+  });
+  const closed = once(child, 'close');
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const replies = reader[Symbol.asyncIterator]();
+  t.after(async () => { if (child.exitCode === null) child.kill(); await closed; });
+  let serial = 0;
+  const send = request => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...request }) + '\n', 'utf8');
+  const receive = async () => {
+    const { value, done } = await replies.next();
+    assert.equal(done, false, stderr);
+    return JSON.parse(value);
+  };
+  const request = async (method, params) => {
+    const id = ++serial;
+    send({ id, method, ...(params === undefined ? {} : { params }) });
+    const reply = await receive();
+    assert.equal(reply.jsonrpc, '2.0');
+    assert.equal(reply.id, id);
+    return reply;
+  };
+  const tool = async (name, args = {}) => {
+    const { result, error } = await request('tools/call', { name, arguments: args });
+    assert.equal(error, undefined, JSON.stringify(error));
+    assert.equal(result.isError, undefined, JSON.stringify(result));
+    assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+    return result.structuredContent;
+  };
+
+  child.stdin.write('{bad json\n');
+  assert.equal((await receive()).error.code, -32700);
+  assert.equal((await request('tools/list')).error.code, -32002);
+  const initialized = await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: {
+    name: 'test', version: '1',
+  } });
+  assert.equal(initialized.result.protocolVersion, '2025-06-18');
+  assert.deepEqual(initialized.result.capabilities, { tools: {} });
+  send({ method: 'notifications/initialized' });
+  const listed = (await request('tools/list')).result.tools;
+  assert.deepEqual(listed.map(entry => entry.name), names);
+  assert.ok(listed.every(entry => entry.inputSchema.type === 'object'));
+  assert.equal((await request('unknown')).error.code, -32601);
+  assert.equal((await request('tools/call', { name: 'unknown' })).error.code, -32602);
+  assert.equal((await request('tools/call', { name: 'orch_submit_task', arguments: {} })).result.isError, true);
+  assert.deepEqual((await tool('orch_list_runners')).runners.map(x => x.id), [runnerId]);
+
+  const ticket = await tool('orch_submit_task', {
+    prompt: '需要验收', runnerId, mandate: { awaitApproval: true }, subscriptionKey: 'thread',
+  });
+  assert.equal((await tool('orch_pump', { wait: true })).drained, true);
+  assert.equal((await tool('orch_status', { ticketId: ticket.id })).status, 'awaiting_human');
+  assert.equal((await tool('orch_checkpoint', { ticketId: ticket.id })).checkpoint.echoed, '需要验收');
+  await tool('orch_decide', { ticketId: ticket.id, decision: { action: 'approve' } });
+  await tool('orch_pump', { wait: true });
+  assert.equal((await tool('orch_status', { ticketId: ticket.id })).output.approved, true);
+  assert.deepEqual(await tool('orch_route_message', { prompt: '追加输入', subscriptionKey: 'thread' }), {
+    kind: 'followup', ticketId: ticket.id,
+  });
+  await tool('orch_pump', { wait: true });
+  assert.equal((await tool('orch_checkpoint', { ticketId: ticket.id })).checkpoint.echoed, '追加输入');
+
+  const goal = await tool('orch_submit_goal_dag', { runnerId, tasks: [
+    { id: 'one', prompt: '一' }, { id: 'two', prompt: '二', dependsOn: ['one'] },
+  ] });
+  await tool('orch_pump', { wait: true });
+  assert.equal((await tool('orch_status', { goalId: goal.id })).status, 'completed');
+  child.stdin.end();
+  assert.deepEqual(await closed, [0, null], stderr);
+  assert.equal(stderr, '');
+});
+
+test('CLI reopens a custom store across invocations and approves a mock ticket', { timeout: 35_000 }, async t => {
+  const { root, store, runners } = await environment(t);
+  const args = ['--root', root, '--store', store, '--runners', runners];
+  const run = async (...command) => JSON.parse((await exec(process.execPath, [cli, ...args, ...command], {
+    encoding: 'utf8', windowsHide: true, timeout: 20_000,
+  })).stdout);
+  assert.deepEqual((await run('runners')).runners.map(x => x.id), [runnerId]);
+  const ticket = await run('submit', '--runner', runnerId, '--mandate', '{"awaitApproval":true}', 'CLI smoke');
+  assert.equal((await run('status', ticket.id)).status, 'queued');
+  await run('pump');
+  assert.equal((await run('checkpoint', ticket.id)).checkpoint.echoed, 'CLI smoke');
+  await run('decide', ticket.id, 'approve');
+  await run('pump');
+  assert.equal((await run('status', ticket.id)).output.approved, true);
+  const pending = exec(process.execPath, [cli, ...args, 'mcp'], {
+    encoding: 'utf8', windowsHide: true, timeout: 10_000,
+  });
+  pending.child.stdin.end(JSON.stringify({
+    jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' },
+  }) + '\n');
+  assert.equal(JSON.parse((await pending).stdout).result.protocolVersion, '2025-11-25');
+});
+
+test('Cordis bundle provides a service and registers executable tools with no external imports', async t => {
+  const config = await environment(t);
+  const bundle = at('../../hosts/dsh-bundle/');
+  const manifest = JSON.parse(await readFile(path.join(bundle, 'package.json'), 'utf8'));
+  assert.equal(manifest.engines.dsh, '>=0.2.1-rc.3 <0.3.0');
+  assert.equal(manifest.dependencies, undefined);
+  const patch = await readFile(path.join(bundle, manifest.dsh.bundle.patch), 'utf8');
+  assert.ok(patch.includes(`id: ${name}`));
+  assert.ok(patch.includes(`name: '${manifest.name}'`));
+  assert.deepEqual(inject, ['tools']);
+
+  const services = new Map();
+  const tools = new Map();
+  const ctx = {
+    provide(key, value) { services.set(key, value); },
+    tools: { register(tool) { tools.set(tool.name, tool); } },
+  };
+  apply(ctx, config);
+  assert.deepEqual([...services.keys()], ['agentOrchestrator']);
+  assert.deepEqual([...tools.keys()], names);
+  const registered = tools.get('orch_list_runners');
+  assert.equal(registered.parameters.type, 'object');
+  const value = await registered.execute({});
+  assert.deepEqual(value.runners.map(entry => entry.id), [runnerId]);
+  assert.deepEqual(registered.output.render({}, value), [{ type: 'text', text: JSON.stringify(value) }]);
+  const service = services.get('agentOrchestrator');
+  const ticket = await service.call('orch_submit_task', { runnerId, prompt: 'Cordis' });
+  await tools.get('orch_pump').execute({ wait: true });
+  assert.equal((await service.call('orch_status', { ticketId: ticket.id })).status, 'completed');
+});
+
+test('OpenCode role bridge sends the engine-selected agent, model, and UTF-8 request', { timeout: 30_000 }, async t => {
+  const { root, store } = await environment(t);
+  const harnessId = 'agent-task-harness-2.2.2';
+  const tools = path.join(root, '2_tools');
+  await mkdir(tools);
+  await Promise.all([
+    copyFile(at(`../fixtures/${harnessId}/2_tools/harness.py`), path.join(tools, 'harness.py')),
+    writeFile(path.join(root, 'run'), `
+const assert = require('node:assert/strict');
+process.stdin.setEncoding('utf8');
+let input = '';
+process.stdin.on('data', text => { input += text; });
+process.stdin.on('end', () => {
+  const request = JSON.parse(input.trimEnd().split('\\n').at(-1));
+  assert.deepEqual(process.argv.slice(2), [
+    '--format', 'json', '--agent', 'orch-gate', '--model', 'example/worker', '--dir', process.cwd(),
+  ]);
+  assert.equal(request.role, 'gate');
+  assert.equal(request.workspace, process.cwd());
+  assert.ok(Object.values(request.input.requirements).some(text => text.includes('范围检查')));
+  assert.equal(JSON.parse(process.env.OPENCODE_CONFIG_CONTENT).mcp.orch.enabled, false);
+  console.log(JSON.stringify({ type: 'text', part: {
+    text: JSON.stringify({ verdict: 'BLOCKED', summary: '无法执行范围检查' }),
+  } }));
+});
+`, 'utf8'),
+  ]);
+  const { engine } = await createHost({
+    root, store, runners: at(`../../runners/${harnessId}`),
+    models: ['example/worker', 'example/reviewer'], roleCommand: null, opencode: process.execPath,
+    autoPump: false,
+  });
+  const ticket = await engine.submitTask({ runnerId: harnessId, prompt: '范围检查' });
+  await engine.waitForIdle();
+  const result = await engine.getTicket(ticket.id);
+  assert.equal(result.status, 'awaiting_human', result.error);
+  assert.deepEqual(result.ticketModels, { gate: 'example/worker' });
+  assert.deepEqual((await engine.getCheckpoint(ticket.id)).allowedDecisions, ['reject']);
+});

@@ -1,0 +1,367 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  AtomicFileStore, DirWorkspaceManager, OrchestratorEngine, RoleRouter, RunnerRegistry,
+} from '../../src/index.mjs';
+
+const runnerProgram = String.raw`
+import assert from 'node:assert/strict';
+import { access, appendFile } from 'node:fs/promises';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const [subcommand] = process.argv.slice(2);
+let stdin = '';
+for await (const chunk of process.stdin.setEncoding('utf8')) stdin += chunk;
+const request = JSON.parse(stdin);
+if (request.ticketId) {
+  const file = path.join(process.cwd(), 'calls-' + request.ticketId + '.jsonl');
+  await appendFile(file, JSON.stringify({ subcommand, request }) + '\n');
+}
+const send = result => process.stdout.write(JSON.stringify(result));
+const complete = output => send({ status: 'completed', opaqueToken: null, output });
+const { opaqueToken: token, roleResult } = request;
+
+switch (subcommand) {
+  case 'probe':
+    if (request.mode === 'bad-json') process.stdout.write('log before JSON');
+    else if (request.mode === 'wrong-version') send({ spiVersion: '0.9' });
+    else if (request.mode === 'too-large') send({ spiVersion: '1.0', extra: 'x'.repeat(2048) });
+    else if (request.mode === 'timeout') await delay(10_000);
+    else if (request.mode === 'nonzero') {
+      process.stderr.write('diagnostic from runner');
+      process.exitCode = 7;
+    } else send({ spiVersion: '1.0', cwd: process.cwd() });
+    break;
+  case 'start':
+    assert.ok(path.isAbsolute(request.workspace));
+    assert.ok(!Object.hasOwn(request, 'opaqueToken'));
+    if (request.prompt === 'slow') {
+      const release = path.join(process.cwd(), 'release');
+      while (!(await access(release).then(() => true, () => false))) await delay(15);
+      complete('released');
+    } else if (request.prompt === 'review-flow') {
+      send({ status: 'running', opaqueToken: { phase: 'work' } });
+    } else if (request.prompt === 'gate') {
+      send({ status: 'needs_role', opaqueToken: { phase: 'gate' }, role: 'work', input: request.prompt });
+    } else if (request.prompt === 'pause') {
+      send({ status: 'awaiting_human', opaqueToken: { phase: 'decision' } });
+    } else if (request.prompt === 'fail') {
+      send({ status: 'failed', opaqueToken: 'failure', error: 'failed intentionally' });
+    } else complete(request.prompt);
+    break;
+  case 'step':
+    if (token.phase === 'work') {
+      assert.ok(!roleResult);
+      send({ status: 'needs_role', opaqueToken: { phase: 'review' }, role: 'work', input: 'implement' });
+    } else if (token.phase === 'review') {
+      assert.equal(roleResult.role, 'work');
+      assert.deepEqual(roleResult.output, { seen: 'implement' });
+      send({ status: 'needs_role', opaqueToken: { phase: 'approve', workModel: roleResult.model },
+        role: 'reviewer', input: 'inspect' });
+    } else if (token.phase === 'approve') {
+      assert.equal(roleResult.role, 'reviewer');
+      assert.notEqual(roleResult.model, token.workModel);
+      assert.deepEqual(roleResult.output, { seen: 'inspect' });
+      send({ status: 'awaiting_human', opaqueToken: { phase: 'decision', nested: [null, 7, '状态'] },
+        notices: [{ message: 'quiet by default' }, { message: 'please decide', quiet: false }] });
+    } else if (token.phase === 'return') {
+      send({ status: 'handback', opaqueToken: ['returned'], handback: { reason: 'different task', prompt: 'promoted' } });
+    } else {
+      assert.equal(token.phase, 'gate');
+      assert.equal(roleResult.role, 'work');
+      complete(roleResult.output);
+    }
+    break;
+  case 'checkpoint':
+    send({ checkpoint: { token, workspace: request.workspace } });
+    break;
+  case 'decide':
+    assert.equal(token.phase, 'decision');
+    complete(request.decision);
+    break;
+  case 'followup':
+    assert.ok(Object.hasOwn(request, 'opaqueToken'));
+    if (request.prompt === 'send back') send({ status: 'running', opaqueToken: { phase: 'return' } });
+    else if (request.prompt === 'return as is') {
+      send({ status: 'handback', opaqueToken: null, handback: { reason: 'new ticket needed' } });
+    } else complete({ prompt: request.prompt, mandate: request.mandate });
+    break;
+  default:
+    throw new Error('Unsupported test command');
+}
+`;
+
+async function setup(t, { roleRouter, ...options } = {}) {
+  const root = await mkdtemp(path.join(tmpdir(), 'orchestrator engine '));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const manifestDir = path.join(root, 'plugins', 'test runner');
+  const runnerDir = path.join(manifestDir, 'working directory');
+  const source = path.join(root, 'source');
+  await mkdir(runnerDir, { recursive: true });
+  await mkdir(source);
+  const manifestPath = path.join(manifestDir, 'runner.manifest.json');
+  const manifest = {
+    id: 'test-runner', spiVersion: '1.0', command: process.execPath,
+    cwd: 'working directory', args: ['test runner.mjs'],
+  };
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  await writeFile(path.join(runnerDir, 'test runner.mjs'), runnerProgram);
+  const registry = await RunnerRegistry.discover([path.join(root, 'plugins'), manifestPath]);
+  const stateFile = path.join(root, 'state.json');
+  const store = new AtomicFileStore(stateFile);
+  const config = {
+    store, registry, workspaceManager: new DirWorkspaceManager(source),
+    roleRouter: roleRouter ?? new RoleRouter({ models: ['alpha', 'beta'] }),
+    roleExecutor: async ({ input }) => ({ seen: input }),
+    autoPump: false,
+    clientOptions: { timeoutMs: 5000 },
+    ...options,
+  };
+  const engine = new OrchestratorEngine(config);
+  const calls = async id => {
+    let content;
+    try {
+      content = await readFile(path.join(runnerDir, 'calls-' + id + '.jsonl'), 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    }
+    return content.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+  };
+  return { engine, store, stateFile, registry, root, runnerDir, manifest, config, calls };
+}
+
+const task = prompt => ({ runnerId: 'test-runner', prompt });
+
+async function until(predicate) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await delay(15);
+  }
+  assert.fail('Timed out waiting for test condition');
+}
+
+test('registry discovers manifests and the SPI client reports subprocess and wire errors', async t => {
+  const { runnerDir, registry, root, manifest } = await setup(t);
+  assert.deepEqual(registry.list().map(entry => entry.id), ['test-runner']);
+  const client = registry.client('test-runner');
+  assert.deepEqual(await client.probe(), { spiVersion: '1.0', cwd: runnerDir });
+  await assert.rejects(client.probe({ mode: 'bad-json' }), /invalid JSON/);
+  await assert.rejects(client.probe({ mode: 'wrong-version' }), /invalid SPI response/);
+  await assert.rejects(client.probe({ mode: 'nonzero' }), /\(7\): diagnostic from runner/);
+  await assert.rejects(registry.client('test-runner', { maxBuffer: 512 }).probe({ mode: 'too-large' }), /MAXBUFFER/);
+  await assert.rejects(registry.client('test-runner', { timeoutMs: 200 }).probe({ mode: 'timeout' }), /timeout/);
+  assert.throws(() => registry.client('unknown'), /Unknown runner/);
+
+  const another = path.join(root, 'plugins', 'second');
+  await mkdir(another);
+  const anotherManifest = path.join(another, 'runner.manifest.json');
+  await writeFile(anotherManifest, JSON.stringify(manifest));
+  await assert.rejects(RunnerRegistry.discover(path.join(root, 'plugins')), /Duplicate runner ID/);
+  await writeFile(anotherManifest, JSON.stringify({ ...manifest, spiVersion: '2.0' }));
+  await assert.rejects(RunnerRegistry.discover(anotherManifest), /Invalid runner manifest/);
+});
+
+test('submission and pump return while an actual runner process is still working', { timeout: 10_000 }, async t => {
+  const { engine, calls, runnerDir } = await setup(t, { maxConcurrency: 1 });
+  const slow = await engine.submitTask(task('slow'));
+  try {
+    assert.equal(slow.status, 'queued');
+    assert.deepEqual(await calls(slow.id), []);
+    assert.equal(await engine.pump(), 1);
+    await until(async () => (await calls(slow.id)).length === 1);
+    const next = await engine.submitTask(task('next'));
+    assert.equal(await engine.pump(), 0);
+    assert.deepEqual(await calls(next.id), []);
+  } finally {
+    await writeFile(path.join(runnerDir, 'release'), '');
+    await engine.waitForIdle();
+  }
+  assert.equal((await engine.getTicket(slow.id)).output, 'released');
+});
+
+test('automatic advancement executes separated roles, pauses, exposes a checkpoint, and resumes on decision', async t => {
+  const { engine, store, calls } = await setup(t, { autoPump: true, maxConcurrency: 1 });
+  const ticket = await engine.submitTask({ ...task('review-flow'), mandate: { boundary: 'review' } });
+  await until(async () => (await engine.getTicket(ticket.id)).status === 'awaiting_human');
+  await engine.waitForIdle();
+  const waiting = await engine.getTicket(ticket.id);
+  assert.deepEqual(waiting.ticketModels, { work: 'alpha', reviewer: 'beta' });
+  const checkpoint = await engine.getCheckpoint(ticket.id);
+  assert.deepEqual(checkpoint, { token: { phase: 'decision', nested: [null, 7, '状态'] }, workspace: waiting.workspace.path });
+  assert.deepEqual((await store.listNotices()).map(n => n.message), ['please decide']);
+  assert.deepEqual((await store.listNotices({ includeQuiet: true })).map(n => n.message), ['quiet by default', 'please decide']);
+
+  const independent = await engine.submitTask(task('independent'));
+  await engine.waitForIdle();
+  assert.equal((await engine.getTicket(independent.id)).status, 'completed');
+  const decisions = await Promise.allSettled([
+    engine.submitDecision(ticket.id, { accept: true }),
+    engine.submitDecision(ticket.id, { accept: false }),
+  ]);
+  assert.deepEqual(decisions.map(decision => decision.status), ['fulfilled', 'rejected']);
+  await engine.waitForIdle();
+  assert.deepEqual((await engine.getTicket(ticket.id)).output, { accept: true });
+  assert.equal((await engine.getCheckpoint(ticket.id)).token, null);
+  assert.deepEqual((await calls(ticket.id)).map(call => call.subcommand),
+    ['start', 'step', 'step', 'step', 'checkpoint', 'decide', 'checkpoint']);
+});
+
+test('DAG unlocks after all prerequisites and honors a shared role and runner slot limit', async t => {
+  const seen = [];
+  const releases = new Map();
+  const { engine, calls } = await setup(t, {
+    maxConcurrency: 2,
+    roleExecutor: ({ ticketId }) => new Promise(resolve => {
+      seen.push(ticketId);
+      releases.set(ticketId, () => resolve(ticketId));
+    }),
+  });
+  const goal = await engine.submitGoalDag({
+    runnerId: 'test-runner',
+    tasks: [
+      { id: 'join', prompt: 'join', dependsOn: ['left', 'right'] },
+      { id: 'left', prompt: 'gate' },
+      { id: 'right', prompt: 'gate' },
+    ],
+  });
+  const { left, right, join } = goal.ticketIds;
+  const draining = engine.waitForIdle();
+  try {
+    await until(() => releases.size === 2);
+    assert.equal((await engine.getGoal(goal.id)).status, 'active');
+    const outsider = await engine.submitTask(task('outsider'));
+    assert.equal(await engine.pump(), 0);
+    assert.deepEqual(await calls(outsider.id), []);
+    assert.deepEqual(await calls(join), []);
+    releases.get(left)();
+    await until(async () => (await engine.getTicket(left)).status === 'completed');
+    assert.deepEqual(await calls(join), []);
+    assert.deepEqual(new Set(seen), new Set([left, right]));
+  } finally {
+    for (const release of releases.values()) release();
+    await draining;
+  }
+  assert.equal((await engine.getTicket(join)).status, 'completed');
+  assert.equal((await engine.getGoal(goal.id)).status, 'completed');
+});
+
+test('bad DAGs have no partial writes and failed prerequisites block descendants transitively', async t => {
+  const { engine, store, calls } = await setup(t);
+  const submit = tasks => engine.submitGoalDag({ runnerId: 'test-runner', tasks });
+  await assert.rejects(submit([{ id: 'a', prompt: 'a', dependsOn: ['missing'] }]), /Unknown dependency/);
+  await assert.rejects(submit([
+    { id: 'a', prompt: 'a', dependsOn: ['b'] }, { id: 'b', prompt: 'b', dependsOn: ['a'] },
+  ]), /cycle/);
+  await assert.rejects(submit([{ id: 'a', prompt: 'a' }, { id: 'a', prompt: 'b' }]), /Duplicate task ID/);
+  assert.deepEqual((await store.read()).tickets, {});
+  const goal = await submit([
+    { id: 'b', prompt: 'b', dependsOn: ['a'] },
+    { id: 'a', prompt: 'fail' },
+    { id: 'c', prompt: 'c', dependsOn: ['b'] },
+    { id: 'd', prompt: 'd' },
+  ]);
+  await engine.waitForIdle();
+  const { a, b, c, d } = goal.ticketIds;
+  assert.equal((await engine.getTicket(a)).error, 'failed intentionally');
+  assert.equal((await engine.getTicket(b)).blockedBy, a);
+  assert.equal((await engine.getTicket(c)).blockedBy, b);
+  assert.equal((await engine.getTicket(d)).status, 'completed');
+  assert.deepEqual(await calls(b), []);
+  assert.deepEqual(await calls(c), []);
+  assert.equal((await engine.getGoal(goal.id)).status, 'failed');
+});
+
+test('a paused prerequisite keeps dependents queued until the human decision completes it', async t => {
+  const { engine, calls } = await setup(t);
+  const goal = await engine.submitGoalDag({
+    runnerId: 'test-runner',
+    tasks: [{ id: 'approval', prompt: 'pause' }, { id: 'next', prompt: 'next', dependsOn: ['approval'] }],
+  });
+  await engine.waitForIdle();
+  const { approval, next } = goal.ticketIds;
+  assert.equal((await engine.getTicket(approval)).status, 'awaiting_human');
+  assert.equal((await engine.getTicket(next)).status, 'queued');
+  assert.deepEqual(await calls(next), []);
+  await engine.submitDecision(approval, { accept: true });
+  await engine.waitForIdle();
+  assert.equal((await engine.getTicket(next)).status, 'completed');
+});
+
+test('subscribed followups use the ticket mandate and an indirect handback promotes and rebinds atomically', async t => {
+  const { engine, store, calls } = await setup(t);
+  const key = '__proto__';
+  const original = await engine.routeMessage({ ...task('first'), subscriptionKey: key, mandate: { scope: 1 } });
+  assert.equal(original.kind, 'ticket');
+  await engine.waitForIdle();
+  const followup = await engine.routeMessage({ prompt: 'continue', subscriptionKey: key, mandate: { scope: 2 } });
+  assert.deepEqual(followup, { kind: 'followup', ticketId: original.ticketId });
+  await engine.waitForIdle();
+  const initial = await engine.getTicket(original.ticketId);
+  assert.deepEqual(initial.output, { prompt: 'continue', mandate: { scope: 1 } });
+
+  await engine.routeMessage({ prompt: 'send back', subscriptionKey: key, mandate: { scope: 3 } });
+  await engine.routeMessage({ prompt: 'queued after handback', subscriptionKey: key });
+  await engine.waitForIdle();
+  const snapshot = await store.read();
+  const origin = snapshot.tickets[original.ticketId];
+  const promotedId = origin.handback.promotedTicketId;
+  const promoted = snapshot.tickets[promotedId];
+  assert.equal(origin.status, 'handback');
+  assert.equal(origin.outcome, 'completed');
+  assert.equal(snapshot.subscriptions[key].ticketId, promotedId);
+  assert.equal(promoted.prompt, 'promoted');
+  assert.notEqual(promoted.workspace.path, origin.workspace.path);
+  assert.deepEqual(promoted.output, { prompt: 'queued after handback', mandate: { scope: 3 } });
+  assert.deepEqual((await calls(promotedId)).map(call => call.subcommand), ['start', 'followup']);
+  assert.deepEqual(await engine.routeMessage({ prompt: 'next', subscriptionKey: key }),
+    { kind: 'followup', ticketId: promotedId });
+  await engine.waitForIdle();
+});
+
+test('a followup handback without a replacement prompt preserves the original message', async t => {
+  const { engine } = await setup(t);
+  const ticket = await engine.submitTask(task('first'));
+  await engine.subscribe('chat', ticket.id);
+  await engine.waitForIdle();
+  await engine.routeMessage({ prompt: 'return as is', subscriptionKey: 'chat' });
+  await engine.waitForIdle();
+  const { handback } = await engine.getTicket(ticket.id);
+  assert.equal((await engine.getTicket(handback.promotedTicketId)).output, 'return as is');
+});
+
+test('a reopened engine replays a persisted operation using its original ID', async t => {
+  const { engine, store, stateFile, config, calls } = await setup(t);
+  const ticket = await engine.submitTask(task('resume'));
+  await store.update(state => {
+    state.tickets[ticket.id].operation = { id: 'persisted-operation', kind: 'start' };
+  });
+  const reopened = new OrchestratorEngine({ ...config, store: new AtomicFileStore(stateFile) });
+  await reopened.waitForIdle();
+  assert.equal((await reopened.getTicket(ticket.id)).output, 'resume');
+  const [call] = await calls(ticket.id);
+  assert.equal(call.request.operationId, 'persisted-operation');
+});
+
+test('strict model separation fails with a quiet policy notice before executing the conflicting role', async t => {
+  const selected = [];
+  const { engine, store } = await setup(t, {
+    roleRouter: new RoleRouter({ models: ['only-model'] }),
+    roleExecutor: async ({ role, input }) => {
+      selected.push(role);
+      return { seen: input };
+    },
+  });
+  const ticket = await engine.submitTask(task('review-flow'));
+  await engine.waitForIdle();
+  assert.equal((await engine.getTicket(ticket.id)).status, 'failed');
+  assert.deepEqual(selected, ['work']);
+  assert.deepEqual(await store.listNotices(), []);
+  assert.equal((await store.listNotices({ includeQuiet: true }))[0].code, 'MODEL_SEPARATION');
+});

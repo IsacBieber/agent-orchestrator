@@ -1,0 +1,22 @@
+# Agent Task Harness 2.2.2 runner
+
+The manifest discovers the Python adapter. The adapter uses the ticket checkout's own `2_tools/harness.py` and requires protocol 2.2.2.
+
+1. Use a checkout of [IsacBieber/Agent-Friendly-Repo-Structure](https://github.com/IsacBieber/Agent-Friendly-Repo-Structure) at Harness 2.2.2. Copy this pack's `runner.manifest.json` to the checkout root and `2_tools/runner_adapter.py` beside its existing `2_tools/harness.py`.
+2. Commit the drop-in files and keep `1_input/raw.md` in UTF-8 with LF endings. Exclude `.agent-orchestrator/` from Git. Point `orch --root` at the checkout and use `--runners /path/to/checkout/runner.manifest.json` to discover its manifest. If needed, set `command` to the absolute Python 3.9+ executable in the manifest.
+3. Configure a role executor and at least two model IDs. Submit a ticket with runner ID `agent-task-harness-2.2.2`. A checkout with no open native review can serve as the source for new tickets.
+
+## Role contract
+
+Role requests include workspace-relative input and assignment paths, the active requirements, and artifact and evidence directories. Rework includes references to the previous round. During input processing, the adapter removes commented template examples and turns each new input section into one active requirement. It copies the resulting requirements into the round and owns the protocol metadata.
+
+| Role | JSON `output` |
+| --- | --- |
+| `gate` | `{ "verdict": "ADMIT", "summary": "…" }` or verdict `BLOCKED`. |
+| `work` | `{ "summary": "…" }` after writing deliverables into `artifactDir`. |
+| `check` | `{ "verdict": "PASS", "summary": "…", "evidence": [...] }`. Each row has a `requirement` ID, workspace-relative `output` log path under `evidenceDir`, `command` and optional `outcome`. |
+| `reviewer` | `{ "verdict": "PASS", "summary": "…" }` after independently examining the check and artifact. |
+
+Check and reviewer accept `PASS`, `FAIL`, and `BLOCKED`. Evidence outcomes are `passed` (default), `failed`, or `blocked`. PASS requires passing evidence for each active requirement. The reviewer uses a different model from work and can lower a verdict to FAIL or BLOCKED. FAIL creates a new round up to the configured consecutive-failure limit. Gate blocks use the native `BLOCKED_CHECK` review identity so they can be rejected.
+
+`checkpoint` reports the frozen review and its allowed decisions. Send `{"action":"approve"}` for a PASS review, or `{"action":"reject","feedback":"…"}` to process new input in the same ticket. A followup while awaiting review archives that review as stale and opens a new revision. Native approval publishes under `5_release/`. To integrate a Git release, commit reviewed files in the ticket worktree and merge its branch into the source checkout.

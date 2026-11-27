@@ -1,0 +1,80 @@
+import { readFile, readdir, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { SpiRunnerClient, SPI_VERSION } from './spi-client.mjs';
+
+const MANIFEST = 'runner.manifest.json';
+const runnerId = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+const nonempty = value => typeof value === 'string' && value.trim().length > 0;
+
+async function manifestsUnder(location) {
+  if (!(await stat(location)).isDirectory()) {
+    if (path.basename(location) !== MANIFEST) throw new Error(`Expected ${MANIFEST}: ${location}`);
+    return [location];
+  }
+  const files = [];
+  const entries = await readdir(location, { withFileTypes: true });
+  for (const entry of entries) {
+    const entryPath = path.join(location, entry.name);
+    if (entry.isDirectory()) files.push(...await manifestsUnder(entryPath));
+    else if (entry.isFile() && entry.name === MANIFEST) files.push(entryPath);
+  }
+  return files;
+}
+
+async function readManifest(file) {
+  let manifest;
+  try {
+    manifest = JSON.parse(await readFile(file, 'utf8'));
+  } catch (cause) {
+    throw new Error(`Cannot read runner manifest: ${file}`, { cause });
+  }
+  const { id, spiVersion, command, args = [], cwd = '.' } = manifest ?? {};
+  if (!nonempty(id) || !runnerId.test(id) || spiVersion !== SPI_VERSION || !nonempty(command) ||
+      !Array.isArray(args) || args.some(arg => typeof arg !== 'string') || !nonempty(cwd)) {
+    throw new Error(`Invalid runner manifest: ${file}`);
+  }
+  const directory = path.dirname(file);
+  return Object.freeze({
+    id,
+    spiVersion,
+    command: /[\\/]/.test(command) ? path.resolve(directory, command) : command,
+    args: Object.freeze([...args]),
+    cwd: path.resolve(directory, cwd),
+    manifestPath: file,
+  });
+}
+
+/** Discover runner manifests and construct subprocess clients by runner ID. */
+export class RunnerRegistry {
+  #manifests = new Map();
+
+  /** Scan the supplied directories or manifests. Duplicate runner IDs are rejected. */
+  static async discover(locations) {
+    const registry = new RunnerRegistry();
+    const roots = Array.isArray(locations) ? locations : [locations];
+    const files = new Set();
+    for (const root of roots) {
+      for (const file of await manifestsUnder(path.resolve(root))) files.add(file);
+    }
+    for (const file of [...files].sort()) {
+      const manifest = await readManifest(file);
+      if (registry.has(manifest.id)) throw new Error(`Duplicate runner ID: ${manifest.id}`);
+      registry.#manifests.set(manifest.id, manifest);
+    }
+    return registry;
+  }
+
+  has(id) {
+    return this.#manifests.has(id);
+  }
+
+  list() {
+    return [...this.#manifests.values()];
+  }
+
+  client(id, options) {
+    const manifest = this.#manifests.get(id);
+    if (!manifest) throw new Error(`Unknown runner: ${id}`);
+    return new SpiRunnerClient(manifest, options);
+  }
+}

@@ -1,0 +1,4 @@
+- insert:
+    - id: agent-orchestrator
+      name: '@local/agent-orchestrator'
+      config: {}

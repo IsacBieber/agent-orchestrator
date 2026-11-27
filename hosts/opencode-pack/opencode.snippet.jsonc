@@ -1,0 +1,20 @@
+{
+  // Merge into opencode.jsonc at the source root. This uses OpenCode V1 syntax.
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "orch-lead",
+  "mcp": {
+    "orch": {
+      "type": "local",
+      "command": [
+        "node", "/absolute/path/to/agent-orchestrator/bin/orch.mjs",
+        "--root", "/absolute/path/to/source-checkout",
+        "mcp"
+      ],
+      "environment": {
+        "ORCH_OPENCODE": "opencode",
+        "ORCH_MODELS": "provider/work-model,provider/reviewer-model"
+      },
+      "enabled": true
+    }
+  }
+}

@@ -1,0 +1,93 @@
+# SingleTaskRunner SPI 1.0
+
+The orchestrator owns tickets, goal dependencies, workspace allocation, subscriptions, notices, and model policy. A runner owns the execution state of one ticket. The executable may use any implementation language or state format.
+
+## Discovery
+
+Each runner publishes a UTF-8 `runner.manifest.json` with the following fields.
+
+```json
+{
+  "id": "example-runner",
+  "spiVersion": "1.0",
+  "command": "node",
+  "args": ["./runner.mjs"],
+  "cwd": "."
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Unique runner identifier. Starts with an ASCII letter or digit and may also contain periods, underscores, and hyphens. |
+| `spiVersion` | Required protocol version, exactly `"1.0"`. |
+| `command` | Required executable. A bare name uses PATH. A path containing a slash or backslash is absolute or relative to the manifest directory. |
+| `args` | Optional leading string arguments, defaulting to `[]`. Relative paths passed as arguments follow the child process's working directory. |
+| `cwd` | Optional working directory, absolute or relative to the manifest. Defaults to the manifest directory. |
+
+`RunnerRegistry.discover(locations)` accepts a directory, a manifest path, or an array of both. Discovery scans directories recursively without following nested symbolic links. Invalid manifests and duplicate runner IDs fail discovery. `registry.list()` lists manifests in discovery order and `registry.client(id, options)` creates a client. Discovery reads metadata and callers can use `probe` to check executable compatibility.
+
+## Transport
+
+For each call, execute `command [...args] <subcommand>` as a new process. Arguments pass directly to the executable without shell evaluation. On Windows, use a native executable or an interpreter such as `node.exe` with the script in `args`.
+
+Write one UTF-8 JSON object followed by a newline to stdin and close the stream. On success, the runner exits with code zero and writes exactly one JSON object to stdout. Send diagnostics to stderr. Nonzero exits, malformed JSON, and invalid response shapes fail the call. The client defaults to a 60-second timeout and a 1 MiB limit per output stream. The host can override both through `timeoutMs` and `maxBuffer` (bytes).
+
+Except for `probe`, requests from the engine include these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `ticketId` | Host-generated ticket identifier. |
+| `operationId` | Unique identifier for the logical operation. A persisted operation keeps its ID when replayed after a host restart. |
+| `workspace` | Absolute path to the ticket's workspace. |
+| `mandate` | Host-supplied JSON for the scope or constraints of the ticket. Defaults to `null`. |
+| `opaqueToken` | Runner-owned JSON value returned by the last transition, including `null`. Omitted for `start`. |
+
+Persist or otherwise make runner state recoverable across invocations. An advancing command replayed with the same ticket and operation IDs must return the original transition without repeating its side effects. The orchestrator persists the operation before dispatch and commits its result afterward. A runner can use the supplied workspace for local state.
+
+## Subcommands
+
+| Command | Additional request fields | Response |
+| --- | --- | --- |
+| `probe` | Empty object `{}` suffices. | `{"spiVersion":"1.0"}`. Additional metadata is allowed. |
+| `start` | `prompt`, a nonempty string with the initial task. | Transition. |
+| `followup` | `prompt`, a nonempty string from a subscribed conversation. | Transition, including `handback` if the request should become a new ticket. |
+| `step` | Optional `roleResult` with `role`, `model`, and JSON `output`. Sent once after the host executes a requested role. | Transition. |
+| `checkpoint` | Common fields only. Must read the requested committed token even if a newer operation has started. | `{"checkpoint": <JSON value>}`. This command must leave runner state unchanged. |
+| `decide` | `decision`, a host-provided JSON object whose schema is defined by the runner. | Transition. |
+
+## Transitions
+
+Every transition contains `status` and an explicit `opaqueToken`. The engine saves the token and sends it back as a JSON value without interpreting it.
+
+| Status | Additional response fields and behavior |
+| --- | --- |
+| `running` | The host schedules another `step`. Return promptly so unrelated tickets can use the available slots. |
+| `needs_role` | Required `role`, one of `explore`, `planner`, `gate`, `work`, `check`, or `reviewer`. Optional JSON `input` defaults to `null`. The host selects a model, executes the role, and resumes with `step` and its `roleResult`. |
+| `awaiting_human` | The host pauses the ticket and releases its slot. A caller can request `checkpoint` and submit a decision. |
+| `completed` | The current task or followup is complete. |
+| `failed` | Required `error` string explains the failure. |
+| `handback` | Required `handback` object with a nonempty `reason` and optional nonempty `prompt`. Ends execution on the current ticket. For a subscribed followup, the host creates a separate ticket using `handback.prompt` or the original followup prompt. |
+
+Any transition may include JSON `output` and an array of `notices`. Each notice includes a `message` string and can include a `code` string and `quiet` boolean. Notices are persisted and quiet by default. Supply `"quiet": false` for a visible notice.
+
+A response requesting review can carry a structured token and role input.
+
+```json
+{
+  "status": "needs_role",
+  "opaqueToken": {"state": "waiting-for-review"},
+  "role": "reviewer",
+  "input": {"focus": "Verify that the acceptance criteria are met."}
+}
+```
+
+## Host integration
+
+- Construct `OrchestratorEngine` with an `AtomicFileStore`, a discovered `RunnerRegistry`, a workspace manager, a `RoleRouter`, and an async `roleExecutor`. The executor receives the common request fields, plus `role`, `model`, and `input`. Return JSON output and make replay safe by `operationId`.
+- `submitTask({ prompt, runnerId, mandate?, subscriptionKey? })` returns a queued ticket. `submitGoalDag({ runnerId?, mandate?, tasks })` accepts tasks with unique goal-local IDs, prompts, optional overrides, and optional `dependsOn` lists of local IDs. It returns a goal with a `ticketIds` map. A dependent starts after every prerequisite's first terminal outcome is `completed`. Failed and handed-back prerequisites propagate a `blocked` outcome.
+- `routeMessage({ prompt, subscriptionKey?, runnerId?, mandate? })` creates a ticket for an unbound conversation or queues a followup for a bound ticket. The existing ticket's runner and mandate govern followup execution. Overrides supplied with a message apply if that message becomes a new ticket. A handback during a followup atomically records `ticket.handback.promotedTicketId` and rebinds the subscription if it still points to the source. A handback outside a followup ends its ticket with the recorded reason. Use `subscribe(key, ticketId)` to bind an existing ticket.
+- `pump()` returns the number of operations dispatched as soon as they launch, with a default limit of two in flight. Background advancement is enabled by default and can be disabled with `autoPump: false`. Call `pump()` or `waitForIdle()` after reopening a store to resume pending work. `waitForIdle()` drains runnable work and returns if the remaining tickets require input or dependency resolution.
+- Use `getTicket(id)` and `getGoal(id)` to inspect state. `getCheckpoint(ticketId)` reads the runner checkpoint for the committed token. `submitDecision(ticketId, decision)` queues one decision for a ticket awaiting human input. When a decision and a followup are both pending on a paused ticket, the decision goes first. Use `store.listNotices({ includeQuiet: true })` to include quiet notices.
+- `RoleRouter` accepts an ordered `models` pool and optional `policies` by role. Each policy can specify `allowedModels`, `preferredModels`, `avoidSameModelAs`, and `strict`. An exclusion is checked against the latest assigned model of either role when the other role is routed. The default reviewer policy separates it from work. Strict conflicts yield a violation. A relaxed conflict can yield a warning and an allowed fallback.
+- Use one active engine per store file. The store serializes updates within a process and commits each snapshot by renaming a synced temporary file. Operation IDs support replay after interruption. Separate engine processes require external coordination.
+- `createWorkspaceManager(root)` selects Git worktrees for Git checkouts and isolated snapshots for other directories. Git worktrees start at the source HEAD on first creation. The caller commits changes in the worktree and explicitly requests `merge(id)` and `remove(id)`. Removal retains the branch. Directory snapshots copy regular files and directories while skipping the runtime directory, the workspace base, and symbolic links. Directory changes can be integrated by the caller. Workspaces are retained after ticket completion.

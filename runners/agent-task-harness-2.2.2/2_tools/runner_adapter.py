@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+"""SingleTaskRunner SPI bridge for Agent Task Harness 2.2.2."""
+
+from contextlib import contextmanager
+import hashlib
+from itertools import chain
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import stat
+import subprocess
+import sys
+
+
+PROTOCOL = "2.2.2"
+RAW = Path("1_input/raw.md")
+PROCESSED = Path("1_input/processed.md")
+REVIEW = Path("4_review/REVIEW.md")
+DECISION = Path("4_review/decision.md")
+RUNS = Path("3_runs")
+RELEASES = Path("5_release")
+VERDICTS = ("PASS", "FAIL", "BLOCKED")
+
+
+def read(path, default=None):
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if default is None:
+            raise
+        return default
+
+
+def write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.orch-tmp")
+    temp.unlink(missing_ok=True)
+    try:
+        with temp.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(value)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def line(value):
+    require(isinstance(value, str), "Expected text")
+    return " ".join(value.split())
+
+
+def quoted(value):
+    return "\n".join("> " + item for item in value.splitlines())
+
+
+def field(text, name, default=None):
+    match = re.search(rf"(?m)^{re.escape(name)}\s*[:：][ \t]*([^\n]*)", text)
+    return match[1].strip() if match else default
+
+
+def revision(number):
+    return f"Input {number:03d}"
+
+
+def next_number(names):
+    return max((int(name.split("_")[-1]) for name in names), default=0) + 1
+
+
+def requirements(text):
+    entries = re.findall(r"(?m)^\s*[-*][ \t]+\[(R\d+)\]\[ACTIVE\][ \t]+(.*)$", text)
+    return dict(entries)
+
+
+@contextmanager
+def locked(path):
+    # The OS releases this lock if the adapter is interrupted.
+    with path.open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def load_native(script):
+    native = runpy.run_path(str(script))
+    if sys.version_info >= (3, 10):
+        return native
+
+    # The upstream script passes newline= to Path.write_text, added in 3.10.
+    def write_text(path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(value)
+
+    native["main"].__globals__["write_text"] = write_text
+    return native
+
+
+class Harness:
+    def __init__(self, root):
+        self.root = root
+        self.script = root / "2_tools/harness.py"
+        require(self.script.is_file(), f"Missing Harness {PROTOCOL}: {self.script}")
+
+    def call(self, command, *args):
+        entry = [str(self.script)]
+        if sys.version_info < (3, 10):
+            entry = [str(Path(__file__).resolve()), "_native39", str(self.script)]
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", *entry, "--root", str(self.root), command, *args],
+            cwd=self.root, encoding="utf-8", capture_output=True, timeout=45, check=False,
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        )
+        if result.returncode:
+            raise ValueError(f"harness {command} ({result.returncode}): "
+                             f"{result.stdout.strip() or result.stderr.strip()}")
+        return json.loads(result.stdout)
+
+    def status(self):
+        status = self.call("status")
+        require(status["protocol_version"] == PROTOCOL, f"Expected Harness {PROTOCOL}")
+        return status
+
+    def mutate(self, command, *flags):
+        # Mutations run under the adapter's lock in this process. An interrupted
+        # adapter cannot leave a child mutating files after the lock is released.
+        native = load_native(self.script)
+        args = native["build_parser"]().parse_args(["--root", str(self.root), command, *flags])
+        if command == "evidence":
+            args.command = args.command_text
+        return native[f"cmd_{command}"](args)
+
+
+class Adapter:
+    def __init__(self, request):
+        self.request = request
+        self.root = Path(request["workspace"]).resolve(strict=True)
+        self.harness = Harness(self.root)
+        self.op = request["operationId"]
+        self.ticket = request["ticketId"]
+        require(all(isinstance(item, str) and item for item in (self.op, self.ticket)),
+                "ticketId and operationId are required")
+        runtime = self.root / ".agent-orchestrator" / "harness-2.2.2"
+        self.lock = runtime / "state.lock"
+        self.file = runtime / "state.json"
+
+    def save(self):
+        write(self.file, json.dumps(self.ledger, ensure_ascii=False) + "\n")
+
+    def invoke(self, command):
+        if command == "checkpoint":
+            self.ledger = json.loads(read(self.file))
+            require(self.ledger["ticket"] == self.ticket, "Workspace belongs to another ticket")
+            return {"checkpoint": self.lookup(self.request["opaqueToken"])["response"]["output"]}
+        self.lock.parent.mkdir(parents=True, exist_ok=True)
+        with locked(self.lock):
+            default = {"ticket": self.ticket, "head": None, "records": {}, "pending": None}
+            self.ledger = json.loads(read(self.file, json.dumps(default)))
+            require(self.ledger["ticket"] == self.ticket, "Workspace belongs to another ticket")
+            signature = hashlib.sha256(json.dumps(
+                [command, self.request], sort_keys=True, ensure_ascii=False,
+            ).encode("utf-8")).hexdigest()
+            record = self.ledger["records"].get(self.op)
+            if record:
+                require(signature == record["signature"], "operationId was used for another request")
+                return record["response"]
+            head = self.ledger["head"]
+            require(self.request.get("opaqueToken") == head, "Expected the latest committed token")
+            require((command == "start") == (head is None), "Invalid start state")
+            self.previous = self.lookup(head)["state"] if head else None
+            self.pending = self.ledger["pending"]
+            if self.pending:
+                require(self.pending["signature"] == signature, "An unfinished operation must be replayed first")
+                if "consume" in self.pending:
+                    self.restore_consume()
+            else:
+                self.pending = self.ledger["pending"] = {"signature": signature}
+                self.save()
+            try:
+                getattr(self, command)()
+            except Exception:
+                if "consume" in self.pending:
+                    self.restore_consume()
+                raise
+            self.ledger["records"][self.op]["signature"] = signature
+            self.ledger["pending"] = None
+            self.save()
+            return self.ledger["records"][self.op]["response"]
+
+    def lookup(self, token):
+        record = self.ledger["records"].get(token.get("operationId")) if isinstance(token, dict) else None
+        require(record and record["response"]["opaqueToken"] == token, "Unknown checkpoint token")
+        return record
+
+    def emit(self, stage, status, state, *, output=None, role=None, role_input=None):
+        state = {**state, "stage": stage}
+        token = {"operationId": self.op, "stage": stage, "round": state.get("round")}
+        checkpoint = {"stage": stage, "round": state.get("round"), "revision": state["revision"]}
+        if output is not None:
+            checkpoint.update(output)
+        response = {"status": status, "opaqueToken": token, "output": checkpoint}
+        if role:
+            response.update(role=role, input=role_input)
+        self.ledger["head"] = token
+        self.ledger["records"][self.op] = {"response": response, "state": state}
+
+    def append(self, prompt, state):
+        require(isinstance(prompt, str) and prompt.strip(), "Prompt is required")
+        file = self.root / RAW
+        original = read(file, "# 原始输入\n\n")
+        section = f"## {state['revision']}\n\n{quoted(prompt)}\n\n"
+        if original.endswith(section):
+            return
+        require(f"## {state['revision']}\n" not in original, "Input revision already exists")
+        separator = "" if original.endswith("\n\n") else ("\n" if original.endswith("\n") else "\n\n")
+        write(file, original + separator + section)
+
+    def new_input(self, *, close_review=False):
+        if "input" not in self.pending:
+            status = self.harness.status()
+            require(close_review or status["stage"] != "DECISION", "A native review is already pending")
+            raw_max = status.get("raw_max_input", "Input 000")
+            require(int(raw_max.split()[-1]) < 999, "Harness input numbering exhausted")
+            self.pending["input"] = {
+                "revision": revision(int(raw_max.split()[-1]) + 1),
+                "parent": (status["rounds"] or ["NONE"])[-1], "round": None, "failures": 0,
+            }
+            self.save()
+        if close_review:
+            self.prepare_consume(self.previous["review"], release=False)
+            self.harness.mutate("consume", "--stale")
+        state = self.pending["input"]
+        self.append(self.request["prompt"], state)
+        self.emit("INPUT_PROCESSING", "running", state)
+
+    def start(self):
+        self.new_input()
+
+    def followup(self):
+        require(self.previous["stage"] in ("WAIT_HUMAN", "APPROVE"), "Followup requires a paused or released ticket")
+        self.new_input(close_review=self.previous["stage"] == "WAIT_HUMAN")
+
+    def process_input(self, state):
+        file = self.root / PROCESSED
+        content = read(file, "# 项目：Agent Orchestrator\n\n已处理至：Input 000\n最大业务返工轮数：3\n")
+        cursor = int(field(content, "已处理至", "Input 000").split()[-1])
+        raw = read(self.root / RAW)
+        sections = re.split(r"(?m)^## Input (\d{3,})\n", raw)[1:]
+        last = int(state["revision"].split()[-1])
+        require(sections and int(sections[-2]) == last and cursor <= last, "Unexpected raw input revision")
+        if cursor < last:
+            # Upstream's parser treats commented template examples as actual
+            # requirements. Remove those examples before passing it the file.
+            content = re.sub(r"<!--.*?-->", "", content, flags=re.S)
+            ids = [int(item) for item in re.findall(r"\[R(\d+)\]\[(?:ACTIVE|SUPERSEDED[^\]]*)\]", content)]
+            first_id = max(ids, default=0) + 1
+            new_sections = [(num, body) for num, body in zip(sections[::2], sections[1::2]) if int(num) > cursor]
+            rows = []
+            for index, (num, body) in enumerate(new_sections, first_id):
+                summary = line(" ".join(item.removeprefix("> ") for item in body.splitlines()))
+                rows.append(f"- [R{index}][ACTIVE] {summary} 来源：Input {num}")
+            header = f"已处理至：{state['revision']}"
+            content, count = re.subn(r"(?m)^已处理至[ \t]*[:：].*$", header, content, count=1)
+            if not count:
+                content = header + "\n\n" + content
+            write(file, content.rstrip() + "\n\n## 新输入\n" + "\n".join(rows) + "\n")
+        status = self.harness.status()
+        require(status["processed_cursor"] == state["revision"], "Harness input processing did not advance")
+        self.create_round(state, "new_input")
+
+    def create_round(self, state, reason):
+        parent = state["parent"] if reason == "new_input" else state["round"]
+        number = 1 if parent == "NONE" else next_number([parent])
+        require(number <= 999, "Harness round numbering exhausted")
+        round_name = f"round_{number:03d}"
+        folder = self.root / RUNS / round_name
+        for directory in ("artifact", "evidence"):
+            (folder / directory).mkdir(parents=True, exist_ok=True)
+        source = read(self.root / PROCESSED)
+        write(folder / "input.md", source)
+        input_sha = digest(folder / "input.md")
+        ids = requirements(source)
+        write(folder / "assignment.md",
+              f"# 本轮任务\n\ninput_revision：{state['revision']}\ninput_sha：{input_sha}\n\n"
+              "## 本轮目标\n按输入快照交付。\n\n## 必须完成\n覆盖所有 ACTIVE Requirements。\n\n"
+              "## 相关 ACTIVE Requirements\n" + "\n".join(f"- {key}" for key in ids) + "\n")
+        state = {"round": round_name, "parent": parent, "revision": state["revision"],
+                 "failures": state["failures"], "reason": reason, "frozen": {
+                     name: digest(folder / name) for name in ("input.md", "assignment.md")
+                 }}
+        self.write_meta(folder, state)
+        self.harness.call("admit", "--round", round_name)
+        self.ask("GATE", state)
+
+    def write_meta(self, folder, state):
+        gate = folder / "gate.md"
+        write(folder / "meta.md",
+              f"# Round\n\nprotocol_version：{PROTOCOL}\nround_id：{state['round']}\n"
+              f"parent_round：{state['parent']}\ncreated_reason：{state['reason']}\n"
+              f"input_revision：{state['revision']}\ninput_sha：{digest(folder / 'input.md')}\n"
+              f"assignment_sha：{digest(folder / 'assignment.md')}\n"
+              f"gate_ref：{state['round'] if gate.exists() else 'NONE'}\n"
+              f"gate_sha：{digest(gate) if gate.exists() else 'NONE'}\n")
+
+    def ask(self, stage, state):
+        role = stage.lower()
+        base = (RUNS / state["round"]).as_posix()
+        role_input = {
+            "round": state["round"], "revision": state["revision"],
+            "inputPath": f"{base}/input.md", "assignmentPath": f"{base}/assignment.md",
+            "artifactDir": f"{base}/artifact", "evidenceDir": f"{base}/evidence",
+            "requirements": requirements(read(self.root / base / "input.md")),
+        }
+        if state["parent"] != "NONE":
+            parent = (RUNS / state["parent"]).as_posix()
+            role_input["previousRound"] = {
+                "artifactDir": f"{parent}/artifact", "checkPath": f"{parent}/check.md",
+            }
+        if stage in ("CHECK", "REVIEWER"):
+            role_input["workPath"] = f"{base}/work.md"
+        if stage == "REVIEWER":
+            role_input["checkPath"] = f"{base}/check-draft.json"
+            role_input["checkVerdict"] = state["check"]["verdict"]
+        self.emit(stage, "needs_role", state, role=role, role_input=role_input)
+
+    def role_result(self, stage):
+        result = self.request.get("roleResult")
+        require(isinstance(result, dict) and result.get("role") == stage.lower(), f"Expected {stage} result")
+        require(isinstance(result.get("model"), str) and result["model"].strip(), "Role model is required")
+        output = result.get("output")
+        require(isinstance(output, dict), f"{stage} output must be a JSON object")
+        summary = output.get("summary")
+        require(isinstance(summary, str) and summary.strip(), f"{stage} requires a summary")
+        return result["model"], output
+
+    def check_frozen(self, folder, state):
+        for name, sha in state["frozen"].items():
+            require(digest(folder / name) == sha, f"Frozen round file changed: {name}")
+
+    def step(self):
+        state = self.previous.copy()
+        stage = state["stage"]
+        if stage == "INPUT_PROCESSING":
+            self.process_input(state)
+            return
+        if stage == "REWORK":
+            self.create_round(state, "business_rework")
+            return
+        if stage == "REVIEW":
+            self.review(state)
+            return
+        require(stage in ("GATE", "WORK", "CHECK", "REVIEWER"), f"Cannot step at {stage}")
+        folder = self.root / RUNS / state["round"]
+        self.check_frozen(folder, state)
+        model, output = self.role_result(stage)
+        getattr(self, stage.lower())(folder, state, model, output)
+
+    def gate(self, folder, state, model, output):
+        verdict = output.get("verdict")
+        require(verdict in ("ADMIT", "BLOCKED"), "Gate verdict must be ADMIT or BLOCKED")
+        raw_prefix = self.harness.status()["raw_prefix_sha"]
+        if verdict == "BLOCKED":
+            # Native BLOCKED_GATE review generation and consumption disagree on
+            # the review ID. Use the consumable final-check route for a gate block.
+            verdict = "PROTOCOL_BLOCKED"
+        write(folder / "gate.md",
+              f"# Gate\n\nround_id：{state['round']}\ninput_sha：{digest(folder / 'input.md')}\n"
+              f"raw_prefix_sha：{raw_prefix}\nmodel：{line(model)}\n结论：{verdict}\n\n"
+              + quoted(output["summary"]) + "\n")
+        self.write_meta(folder, state)
+        state["frozen"] = {**state["frozen"], **{
+            name: digest(folder / name) for name in ("gate.md", "meta.md")
+        }}
+        self.harness.call("admit", "--round", state["round"])
+        if verdict == "ADMIT":
+            self.ask("WORK", state)
+        else:
+            write(folder / "check.md", "# Check\n\n结论：BLOCKED\n阻塞：GATE\n\n"
+                  + quoted(output["summary"]) + "\n")
+            self.emit("REVIEW", "running", {**state, "kind": "BLOCKED_CHECK",
+                                            "checkSha": digest(folder / "check.md")})
+
+    def seal(self, folder, state, *, write_manifest=False):
+        for item in chain([folder / "artifact"], (folder / "artifact").rglob("*")):
+            info = item.lstat()
+            require(not item.is_symlink() and not getattr(info, "st_file_attributes", 0) & 1024
+                    and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)),
+                    f"Artifact must contain regular files and directories: {item}")
+        if write_manifest:
+            return self.harness.mutate("seal", "--round", state["round"], "--write")
+        return self.harness.call("seal", "--round", state["round"])
+
+    def require_seal(self, folder, state):
+        seal = self.seal(folder, state)
+        require(seal["sealed"] and seal["artifact_sha"] == state["artifactSha"], "Sealed artifact changed")
+
+    def work(self, folder, state, model, output):
+        self.harness.call("admit", "--round", state["round"])
+        sha = self.seal(folder, state, write_manifest=True)["artifact_sha"]
+        write(folder / "work.md", f"# Work\n\nmodel：{line(model)}\nartifact_sha：{sha}\n\n"
+              + quoted(output["summary"]) + "\n")
+        state.update(artifactSha=sha, workModel=model)
+        self.ask("CHECK", state)
+
+    def check(self, folder, state, model, output):
+        verdict = output.get("verdict")
+        require(verdict in VERDICTS, "Check verdict must be PASS, FAIL or BLOCKED")
+        self.require_seal(folder, state)
+        active = requirements(read(folder / "input.md"))
+        entries = output.get("evidence", [])
+        require(isinstance(entries, list), "Check evidence must be an array")
+        index = folder / "evidence/index.md"
+        write(index, "# 证据索引\n\n")
+        passed = set()
+        for number, entry in enumerate(entries, 1):
+            require(isinstance(entry, dict) and entry.get("requirement") in active,
+                    "Evidence must identify an active requirement")
+            path = self.root / entry["output"]
+            file = path.resolve()
+            evidence = (folder / "evidence").resolve()
+            require(evidence.is_relative_to(self.root) and not Path(entry["output"]).is_absolute()
+                    and file.is_relative_to(evidence) and file.is_file()
+                    and file.name not in ("index.md", "artifact.manifest"), "Evidence output must be a round log")
+            outcome = entry.get("outcome", "passed")
+            require(outcome in ("passed", "failed", "blocked"), "Invalid evidence outcome")
+            command = line(entry["command"])
+            require(command and "`" not in command, "Evidence command must be nonempty and backtick-free")
+            self.harness.mutate("evidence", "--round", state["round"], "record",
+                                "--id", f"E{number}", "--requirement", entry["requirement"],
+                                f"--command={command}", "--outcome", outcome, "--output", str(file),
+                                f"--verifier={line(model)}")
+            if outcome == "passed":
+                passed.add(entry["requirement"])
+        require(verdict != "PASS" or (passed == set(active) and
+                all(entry.get("outcome", "passed") == "passed" for entry in entries)),
+                "PASS requires passing evidence for every active requirement")
+        state["evidenceSha"] = self.harness.call("evidence", "--round", state["round"], "verify")["index_sha"]
+        state["check"] = {"model": model, "verdict": verdict, "summary": output["summary"]}
+        write(folder / "check-draft.json", json.dumps(state["check"], ensure_ascii=False, indent=2) + "\n")
+        self.ask("REVIEWER", state)
+
+    def reviewer(self, folder, state, model, output):
+        require(model != state["workModel"], "Reviewer must use a different model from work")
+        verdict = output.get("verdict")
+        require(verdict in VERDICTS, "Reviewer verdict must be PASS, FAIL or BLOCKED")
+        self.require_seal(folder, state)
+        check = state["check"]
+        verdict = max((verdict, check["verdict"]), key=VERDICTS.index)
+        evidence = self.harness.call("evidence", "--round", state["round"], "verify")
+        require(evidence["index_sha"] == state["evidenceSha"], "Evidence index changed during review")
+        write(folder / "check.md", f"# Check\n\nartifact_sha：{state['artifactSha']}\n"
+              f"index_sha：{state['evidenceSha']}\n结论：{verdict}\n\n"
+              f"## Check ({line(check['model'])})\n{quoted(check['summary'])}\n\n"
+              f"## Reviewer ({line(model)})\n{quoted(output['summary'])}\n")
+        status = self.harness.status()
+        require(not status["anomalies"] and status["check_verdict"] == verdict, "Native check identity mismatch")
+        if status["stage"] == "REWORK":
+            state["failures"] += 1
+            if state["failures"] < status["max_business_rework"]:
+                self.emit("REWORK", "running", state, output={"verdict": verdict})
+                return
+            kind = "BLOCKED_STALL"
+        else:
+            require(status["stage"] in ("REVIEW", "BLOCKED"), "Unexpected native check stage")
+            kind = "PASS" if verdict == "PASS" else "BLOCKED_CHECK"
+        self.emit("REVIEW", "running", {**state, "kind": kind, "checkSha": digest(folder / "check.md")},
+                  output={"verdict": verdict})
+
+    def check_candidate(self, folder, state):
+        self.check_frozen(folder, state)
+        require(digest(folder / "check.md") == state["checkSha"], "Final check changed")
+        if "artifactSha" in state:
+            self.require_seal(folder, state)
+            evidence = self.harness.call("evidence", "--round", state["round"], "verify")
+            require(evidence["index_sha"] == state["evidenceSha"], "Evidence index changed")
+
+    def review(self, state):
+        folder = self.root / RUNS / state["round"]
+        self.check_candidate(folder, state)
+        draft = read(self.root / DECISION, "")
+        require(field(draft, "决策", "PENDING") == "PENDING", "Native decision is already filled")
+        if "reviewBase" not in self.pending:
+            self.pending["reviewBase"] = draft
+            self.save()
+        baseline = self.pending["reviewBase"]
+        require(field(baseline, "review_id", "NONE") in ("NONE", ""), "An existing review is pending")
+        write(self.root / DECISION, baseline)
+        review = self.harness.mutate("review", "--round", state["round"], "--kind", state["kind"])
+        self.emit("WAIT_HUMAN", "awaiting_human", {**state, "review": review}, output={
+            "review": review, "reviewPath": REVIEW.as_posix(), "decisionPath": DECISION.as_posix(),
+            "reviewText": read(self.root / REVIEW),
+            "allowedDecisions": ["approve", "reject"] if state["kind"] == "PASS" else ["reject"],
+        })
+
+    def prepare_consume(self, review, *, release):
+        if "consume" in self.pending:
+            return
+        rid = review["review_id"]
+        require(digest(self.root / REVIEW) == review["review_sha"], "Native review changed")
+        draft = read(self.root / DECISION)
+        require(field(draft, "review_id") == rid and field(draft, "决策") == "PENDING",
+                "Native decision is not pending for this review")
+        history = Path("4_review/history") / rid
+        require(not (self.root / history).exists(), "Review already archived")
+        plan = {"files": {str(file): read(self.root / file) for file in (RAW, REVIEW, DECISION)},
+                "dirs": [history.as_posix()]}
+        if release:
+            names = [path.name for path in (self.root / RELEASES).glob("release_*")
+                     if path.is_dir() and re.fullmatch(r"release_\d{3,}", path.name)]
+            target = RELEASES / f"release_{next_number(names):03d}"
+            plan["dirs"].extend([target.as_posix(), f"{target.as_posix()}.tmp"])
+        self.pending["consume"] = plan
+        self.save()
+
+    def restore_consume(self):
+        plan = self.pending["consume"]
+        for name in plan["dirs"]:
+            path = self.root / name
+            require(path.resolve().is_relative_to(self.root), "Native transaction path escaped workspace")
+            if path.exists():
+                shutil.rmtree(path)
+        for name, content in plan["files"].items():
+            write(self.root / name, content)
+
+    def decide(self):
+        state = self.previous
+        require(state["stage"] == "WAIT_HUMAN", "A decision requires a pending review")
+        decision = self.request["decision"]
+        require(isinstance(decision, dict), "Decision must be an object")
+        action = decision.get("action")
+        require(action in ("approve", "reject"), "Decision action must be approve or reject")
+        feedback = line(decision.get("feedback", ""))
+        approve = action == "approve"
+        require(approve or feedback, "Rejection requires feedback")
+        require(not approve or state["kind"] == "PASS", "Only a PASS review can be approved")
+        if approve:
+            folder = self.root / RUNS / state["round"]
+            self.check_candidate(folder, state)
+        else:
+            require(int(state["revision"].split()[-1]) < 999, "Harness input numbering exhausted")
+        review = state["review"]
+        self.prepare_consume(review, release=approve)
+        write(self.root / DECISION, "# 人工决策\n\n" +
+              "".join(f"{key}：{value}\n" for key, value in review.items()) +
+              f"\n决策：{action.upper()}\n反馈：{feedback}\n")
+        result = self.harness.mutate("consume")
+        require(result.get("consumed"), "Native decision was not consumed")
+        if approve:
+            self.emit("APPROVE", "completed", state, output=result)
+        else:
+            raw = read(self.root / RAW)
+            write(self.root / RAW, raw + "\n")
+            self.emit("INPUT_PROCESSING", "running", {
+                "revision": result["new_input"], "round": None, "parent": state["round"], "failures": 0,
+            }, output=result)
+
+
+def main():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
+    command = sys.argv[1]
+    if command == "_native39":
+        script = Path(sys.argv[2])
+        return load_native(script)["main"](sys.argv[3:])
+    request = json.load(sys.stdin)
+    if command == "probe":
+        result = {"spiVersion": "1.0", "harnessVersion": PROTOCOL}
+    else:
+        require(command in ("start", "followup", "step", "checkpoint", "decide"), "Unknown SPI command")
+        result = Adapter(request).invoke(command)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as error:
+        print(f"runner_adapter: {error}", file=sys.stderr)
+        sys.exit(1)

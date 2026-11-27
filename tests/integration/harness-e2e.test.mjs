@@ -1,0 +1,150 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import {
+  AtomicFileStore, GitWorktreeManager, OrchestratorEngine, RoleRouter, RunnerRegistry,
+} from '../../src/index.mjs';
+
+const exec = promisify(execFile);
+const repo = fileURLToPath(new URL('../../', import.meta.url));
+const harnessId = 'agent-task-harness-2.2.2';
+const mockId = 'simple-v3-mock';
+const git = (root, ...args) => exec('git', ['-C', root, ...args], { windowsHide: true });
+
+test('mixed runner goal reworks, separates role models, releases through Harness, and merges', {
+  timeout: 60_000,
+}, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'orch-e2e-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const tools = path.join(root, '2_tools');
+  await mkdir(tools);
+  const fixture = path.join(repo, 'tests', 'fixtures', harnessId, '2_tools', 'harness.py');
+  await Promise.all([
+    copyFile(fixture, path.join(tools, 'harness.py')),
+    copyFile(path.join(repo, 'runners', harnessId, '2_tools', 'runner_adapter.py'), path.join(tools, 'runner_adapter.py')),
+    copyFile(path.join(repo, 'runners', harnessId, 'runner.manifest.json'), path.join(root, 'runner.manifest.json')),
+    writeFile(path.join(root, '.gitignore'), '.agent-orchestrator/\n', 'utf8'),
+    writeFile(path.join(root, '.gitattributes'), '* text=auto eol=lf\n', 'utf8'),
+  ]);
+  await git(root, 'init', '-b', 'main');
+  await git(root, 'config', 'user.email', 'orch@example.test');
+  await git(root, 'config', 'user.name', 'Orchestrator Test');
+  await git(root, 'config', 'commit.gpgSign', 'false');
+  await git(root, 'add', '.');
+  await git(root, 'commit', '-m', 'Seed harness checkout');
+
+  const registry = await RunnerRegistry.discover([
+    path.join(root, 'runner.manifest.json'), path.join(repo, 'runners', mockId),
+  ]);
+  assert.equal((await registry.client(harnessId).probe()).harnessVersion, '2.2.2');
+  assert.equal((await registry.client(mockId).probe()).implementation, 3);
+  const store = new AtomicFileStore(path.join(root, '.agent-orchestrator', 'store.json'));
+  const workspaces = new GitWorktreeManager(root);
+  const calls = [];
+  let engine;
+  let mockTicketId;
+  const settings = {
+    store, registry, workspaceManager: workspaces, maxConcurrency: 2, autoPump: false,
+    roleRouter: new RoleRouter({ models: ['local/builder', 'local/auditor'] }),
+    async roleExecutor({ ticketId, role, model, input, workspace }) {
+      calls.push({ ticketId, role, model, round: input.round });
+      const first = input.round === 'round_001';
+      const artifact = path.join(workspace, input.artifactDir, '结果.txt');
+      if (role === 'gate') {
+        assert.ok(!first || (await engine.getTicket(mockTicketId)).workspace,
+          'The other runner must allocate its own workspace while this ticket is active');
+        if (!first) {
+          assert.match(await readFile(path.join(workspace, input.previousRound.checkPath), 'utf8'), /结论：FAIL/);
+        }
+        return { verdict: 'ADMIT', summary: '任务范围可执行' };
+      }
+      if (role === 'work') {
+        await writeFile(artifact, first ? '初版\n' : '修订通过\n', 'utf8');
+        return { summary: '写入结果' };
+      }
+      if (role === 'check') {
+        const passed = (await readFile(artifact, 'utf8')) === '修订通过\n';
+        const log = `${input.evidenceDir}/验证.log`;
+        await writeFile(path.join(workspace, log), passed ? '验证通过\n' : '初版不满足要求\n', 'utf8');
+        return {
+          verdict: passed ? 'PASS' : 'FAIL', summary: '核对交付内容',
+          evidence: Object.keys(input.requirements).map(requirement => ({
+            requirement, output: log, command: '读取结果并比对', outcome: passed ? 'passed' : 'failed',
+          })),
+        };
+      }
+      assert.equal(role, 'reviewer');
+      assert.equal(model, 'local/auditor');
+      assert.equal(input.checkVerdict, first ? 'FAIL' : 'PASS');
+      assert.equal(JSON.parse(await readFile(path.join(workspace, input.checkPath), 'utf8')).verdict, input.checkVerdict);
+      return { verdict: first ? 'FAIL' : 'PASS', summary: '独立复核' };
+    },
+  };
+  engine = new OrchestratorEngine(settings);
+  const goal = await engine.submitGoalDag({
+    tasks: [
+      { id: 'implementation', runnerId: harnessId, prompt: '生成已修订的中文交付文件。' },
+      { id: 'parallel', runnerId: mockId, prompt: '并行回显', mandate: { awaitApproval: true } },
+      { id: 'dependent', runnerId: mockId, prompt: '等待交付发布', dependsOn: ['implementation'] },
+    ],
+  });
+  const { implementation, parallel, dependent } = goal.ticketIds;
+  mockTicketId = parallel;
+  assert.equal(await engine.pump(), 2);
+  await engine.waitForIdle();
+  const harness = await engine.getTicket(implementation);
+  const mock = await engine.getTicket(parallel);
+  assert.equal(harness.status, 'awaiting_human', harness.error);
+  assert.equal(mock.status, 'awaiting_human', mock.error);
+  assert.notEqual(harness.workspace.path, mock.workspace.path);
+  assert.ok((await readdir(path.join(mock.workspace.path, '.agent-orchestrator'))).includes('mock-v3.json'));
+  assert.equal((await engine.getTicket(dependent)).status, 'queued');
+  assert.deepEqual(calls.map(({ role, model, round }) => [round, role, model]), [
+    ['round_001', 'gate', 'local/builder'], ['round_001', 'work', 'local/builder'],
+    ['round_001', 'check', 'local/builder'], ['round_001', 'reviewer', 'local/auditor'],
+    ['round_002', 'gate', 'local/builder'], ['round_002', 'work', 'local/builder'],
+    ['round_002', 'check', 'local/builder'], ['round_002', 'reviewer', 'local/auditor'],
+  ]);
+  assert.deepEqual(harness.ticketModels, {
+    gate: 'local/builder', work: 'local/builder', check: 'local/builder', reviewer: 'local/auditor',
+  });
+  const roundFile = (number, ...parts) => path.join(harness.workspace.path, '3_runs', `round_00${number}`, ...parts);
+  assert.match(await readFile(roundFile(1, 'check.md'), 'utf8'), /结论：FAIL/);
+  assert.match(await readFile(roundFile(2, 'meta.md'), 'utf8'), /parent_round：round_001/);
+  assert.match(await readFile(roundFile(2, 'check.md'), 'utf8'), /结论：PASS/);
+  assert.match(await readFile(roundFile(2, 'evidence', 'index.md'), 'utf8'), /outcome：passed/);
+
+  // Open the same persisted store again before the human decision.
+  engine = new OrchestratorEngine(settings);
+  const checkpoint = await engine.getCheckpoint(implementation);
+  assert.equal(checkpoint.stage, 'WAIT_HUMAN');
+  assert.equal(checkpoint.round, 'round_002');
+  assert.equal(checkpoint.review.review_kind, 'PASS');
+  assert.match(checkpoint.reviewText, /自动检查：PASS/);
+  assert.deepEqual(checkpoint.allowedDecisions, ['approve', 'reject']);
+  assert.equal((await engine.getCheckpoint(parallel)).echoed, '并行回显');
+  await engine.submitDecision(implementation, { action: 'approve', feedback: '验收通过' });
+  await engine.submitDecision(parallel, { action: 'approve' });
+  await engine.waitForIdle();
+  const completed = await engine.getTicket(implementation);
+  assert.equal(completed.status, 'completed', completed.error);
+  assert.equal(completed.output.release, '5_release/release_001');
+  assert.equal((await engine.getTicket(dependent)).status, 'completed');
+  assert.equal((await engine.getGoal(goal.id)).status, 'completed');
+  const release = path.join(completed.workspace.path, completed.output.release);
+  const releaseMeta = await readFile(path.join(release, 'meta.md'), 'utf8');
+  assert.ok(releaseMeta.includes(`review_id：${checkpoint.review.review_id}`));
+  assert.ok(releaseMeta.includes(`review_sha：${checkpoint.review.review_sha}`));
+  assert.match(releaseMeta, /candidate_round：round_002/);
+  await assert.rejects(readFile(path.join(root, completed.output.release, 'meta.md')), { code: 'ENOENT' });
+  await git(completed.workspace.path, 'add', '1_input', '3_runs', '4_review', '5_release');
+  await git(completed.workspace.path, 'commit', '-m', 'Commit verified release');
+  assert.equal(await workspaces.merge(implementation), (await git(root, 'rev-parse', 'HEAD')).stdout.trim());
+  assert.equal(await readFile(path.join(root, completed.output.release, 'artifact', '结果.txt'), 'utf8'), '修订通过\n');
+  assert.deepEqual(await readFile(path.join(root, '2_tools', 'harness.py')), await readFile(fixture));
+});
