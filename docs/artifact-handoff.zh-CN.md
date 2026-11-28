@@ -5,10 +5,10 @@
 ## 提交方式
 
 ```sh
-node bin/orch.mjs --connect http://127.0.0.1:PORT goal examples/harness-artifact-goal.json
+node bin/orch.mjs --root "D:/project" goal examples/harness-artifact-goal.json
 ```
 
-用 `ORCH_SERVICE_TOKEN` 提供令牌。独立 CLI 也支持 `--root /path/to/project goal goal.json`，但仅排队，之后需要 `pump`。MCP / Cordis 使用同一个 `orch_submit_goal_dag` 工具，参数就是 JSON 文件的内容。
+默认自动发现或启动后台调度器，不需要额外终端、URL 或令牌配置。仅显式 `--standalone` CLI 模式只排队，之后需要 `pump`。MCP / Cordis 使用同一个 `orch_submit_goal_dag` 工具，参数就是 JSON 文件的内容。
 
 [Harness 示例](../examples/harness-artifact-goal.json) 需要先安装 adapter、配置真实角色执行器。示例从研究任务导出 `5_release`，在实施任务里导入为 `references/research`；Harness 仍要求有效检查和发布决定，文件交接不会跳过其验收协议。此示例不会在提交时立即完成，可能停在合法的人工检查点。此目录必须由该任务实际发布产生；如果模板里含旧 release，先选择没有旧任务数据的干净项目版本。
 

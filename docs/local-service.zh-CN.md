@@ -1,82 +1,74 @@
-# 单机常驻调度服务
+# 一个窗口使用 Orchestrator
 
-适用场景：你从多个终端、MCP 会话或 DeepSeek 窗口提交任务，但只允许一个进程拥有同一份任务存储与调度器。当前是**前台常驻服务**，不是已经安装的 Windows 服务，也不会自动配置开机启动。
+## 默认用法：直接在当前 Agent 窗口发任务
 
-## 1. 在一个终端启动
+**不需要再开一个终端跑 `serve`，不需要抄 URL 或 token。**
 
-在 orchestrator 仓库目录运行（将 root 换成真正要工作的项目）：
+- OpenCode：按 [pack 配置](../hosts/opencode-pack/README.md)一次 MCP 和角色模型，然后启动 OpenCode、选择 `orch-lead`，直接发任务。
+- DeepSeek Harness：安装 [Cordis bundle](../hosts/dsh-bundle/README.md)，配置项目路径和角色执行器后，在同一会话里调用工具。
+- 其他 MCP 客户端：把 `node /path/to/bin/orch.mjs --root /path/to/project mcp` 配成 stdio server。客户端自己启动它，无须用户手动先开服务。
 
-```sh
-node bin/orch.mjs --root "D:/path/to/project" --max-concurrency 2 serve
-```
+这些入口会在第一次工具调用时自动发现项目的调度器；没有就后台启动一个。多个窗口、CLI 和插件通过同一个调度器工作，只有它打开 store。前台 MCP 的 stdout 仍然只有 JSON-RPC，不会混入后台地址或日志。
 
-首行输出类似：
+底层仍有独立进程，因为关闭某个聊天窗口不能把其他窗口的任务带停；**进程独立不等于要求用户开第二个窗口管理它**。
 
-```json
-{"url":"http://127.0.0.1:53172","token":"<本次随机生成的长令牌>"}
-```
-
-保留这个终端。服务启动后会自动恢复已有可运行票据；新任务和决定也会自动调度，不需要手动 pump。root、store、runner、模型与 executor 都在这个服务进程配置，客户端不能逐次修改它们。
-
-需要固定连接地址时使用 `--port 43170`；若端口被占用，启动失败，不会偷偷换端口或开始执行排队任务。
-
-默认使用内置 runner。`simple-v3-mock` 只做回声演示；真实任务仍需安装 Harness adapter，并在服务启动时配置 `ORCH_RUNNERS`、`ORCH_MODELS` 和 `ORCH_ROLE_COMMAND` / `ORCH_OPENCODE`，参见主 README。
-
-## 2. 从任意其他终端连接
-
-推荐用环境变量存令牌，避免把令牌反复写进命令历史 / 进程参数。例如 PowerShell：
-
-```powershell
-$env:ORCH_SERVICE_URL = 'http://127.0.0.1:53172'
-$env:ORCH_SERVICE_TOKEN = '<上一步输出的完整令牌>'
-node bin/orch.mjs message --mode new --runner simple-v3-mock --message-id mobile-001 '任务 A'
-node bin/orch.mjs message --mode new --runner simple-v3-mock --message-id mobile-002 '任务 B'
-node bin/orch.mjs inbox
-node bin/orch.mjs message --mode followup --ticket '<任务 A 的 ticketId>' --message-id mobile-003 '给 A 的补充要求'
-```
-
-也可以显式使用 `--connect http://127.0.0.1:53172 --token <令牌>`。远程模式不打开本地 store、不创建工作区、不发现本地 runners，所有命令通过同一套 `orch_*` 工具转交服务。
-
-客户端不应同时传 `--root` / `--store` / 模型等服务侧选项；这会报错而不是静默忽略。停止使用远程模式时，清除 `ORCH_SERVICE_URL`。`serve` 也不能同时设置这个变量。
-
-稳定地址不等于稳定令牌。默认每次重启生成新令牌，客户端需更新；也可在**启动服务前**设置至少 32 字符、无空白的 `ORCH_SERVICE_TOKEN` 固定令牌。不要把它提交到 Git 或贴进共享日志。
-
-## 3. 多个 MCP 会话共用服务
-
-每个客户端的 stdio MCP 命令都可使用：
+## 命令行也是一个窗口
 
 ```sh
-node /absolute/path/to/agent-orchestrator/bin/orch.mjs --connect http://127.0.0.1:53172 mcp
+node bin/orch.mjs --root "D:/project" submit --runner simple-v3-mock "任务 A"
+node bin/orch.mjs --root "D:/project" message --mode new --runner simple-v3-mock --message-id msg-002 "任务 B"
+node bin/orch.mjs --root "D:/project" inbox
 ```
 
-在 MCP 配置的环境变量里提供 `ORCH_SERVICE_TOKEN`。这些 stdio 进程仅作代理，关闭其中一个不会停止常驻服务。宿主客户端只需知道工具契约，不需知道服务端 store 路径。
+默认会自动执行，不需要另外 `pump`。命令返回表示任务已接受，不表示任务已经完成；查看 inbox / status。`pump` 仍可用于等待当前可运行工作收尾。示例 mock 只回显，不会替你实现真实代码。
 
-DeepSeek Cordis 插件也支持 `ORCH_SERVICE_URL` / `ORCH_SERVICE_TOKEN`，或配置 `{ "url": "http://127.0.0.1:53172", "token": "..." }`。插件卸载时释放自己的本地宿主；代理模式只断开自己，不关闭共享服务。
+`--root` 是源项目，`--store` 可指定状态文件。角色模型、命令和并发配置仍要真实配置，后台启动不会凭空提供模型账号或绕过 Harness 验收。已有 `ORCH_ROOT`、`ORCH_RUNNERS`、`ORCH_MODELS`、`ORCH_ROLE_COMMAND` / `ORCH_OPENCODE` 继续生效。
 
-## 4. 所有权与关闭
+## 后台生命周期
 
-- `createHost`（CLI、本地 MCP、本地 Cordis 都走此入口）按规范化的 store 路径取得独占 lease；另一个宿主会得到 `STORE_BUSY`，不会启动第二个调度器。想并发操作请连接已有服务，而不是绕过检查。
-- Windows 使用内核命名管道，Linux 使用 abstract Unix socket；所有者退出后由 OS 自动回收，不保存 PID 锁文件、不依赖 PID 重用判断，也不通过超时强抢仍在工作的宿主。其他平台使用确定性的 loopback 端口，端口冲突会保守地拒绝启动，不自动换端口。
-- 能规范化目录中的符号链接与普通路径别名，但不支持硬链接指向同一 store、多机共享文件系统、跨容器 / 跨 OS 命名空间共同写入、运行中替换路径映射。不要移动活跃存储目录。
-- 原始 `AtomicFileStore` / `OrchestratorEngine` 仍是嵌入式基础组件，不会自行取得整机 lease；自定义宿主应通过 `createHost`，不能直接构造第二个引擎来绕开所有权。
-- `Ctrl+C` / `SIGTERM` 正常关闭服务时停止接收新连接，等待已接受的请求和可运行任务结束或暂停，再释放 lease。不会伪造取消完成；长任务可能需要较长时间。强制终止没有这个等待保障。
-- 独立 CLI 的 submit/message 仍只排队；关闭 CLI 不会擅自执行队列。嵌入式调用者必须 `await host.close()`；关闭后的引擎 API 和 store 写入会拒绝使用，store 读取仍可用。
-- Windows 快照替换遇到短暂文件占用时进行有界重试，始终保留原子 rename，不通过先删除原文件来“修复”。持续权限错误仍明确失败。
+- 首个调用自动启动，其他调用自动连接；并发启动由同一个 OS lease 仲裁，不会靠删除“过期锁”强抢。
+- 关闭 CLI、MCP 或卸载插件只关闭客户端。任务可在后台继续，其他窗口不受影响。
+- 后台进程意外退出后，下一次工具调用会重新启动并恢复已有状态。相同 operationId 可重放，但外部副作用仍需 Runner / executor 幂等。
+- 不会在传输失败后自动重发一个已经提交的工具调用，因为服务可能已经接受它。消息入口应提供稳定 messageId，再按原请求重投。
+- 当前运行配置不被后来连接的窗口静默覆盖。显式提供不同 runners / models / executor / 并发等参数会报配置冲突；没提供的设置则沿用已运行服务。
+- 改执行配置或升级宿主代码时，在同一个终端执行 `node bin/orch.mjs --root "D:/project" stop`。它停止接收新请求并等待当前可运行工作收尾；不是强制取消。等退出后，下一次工具调用会用新配置启动。
+- `stop` 不会为了关服务而启动一个；没有服务时返回 `running: false`。重启电脑后不会自动执行任务，直到再次打开客户端/调用工具；未安装 OS 服务或开机自启。
 
-## 5. 接收可靠性不等于副作用恰好一次
+## 自动发现与安全
 
-HTTP 客户端断开或超时，不代表服务没有接受任务。重要消息应使用 `orch_route_message` / CLI `message` 并携带稳定 `messageId`，网络结果不确定时重投**完全相同的请求**。`submit_task` / `decide` 没有新增通用请求幂等键，不应盲目重试。
+发现文件默认位于用户主目录的 `.agent-orchestrator/services/<store-hash>.json`，不放在项目仓库。`ORCH_SERVICE_DIRECTORY` 可为受控环境指定另外的**私有**目录；所有共享客户端与服务应使用同一目录。发现身份基于规范化后的 store 路径，包含随机实例 ID、loopback 地址、token、PID 和配置哈希；PID 只作诊断，不用于自动杀进程或抢锁。
 
-operationId 仍在执行前持久化，恢复时使用原 ID。但是，强杀宿主时外部 runner / 模型进程可能尚未结束；lease 只保护宿主所有权，不能终止孤儿进程或保证外部副作用恰好一次。遇到真实发布、发消息等副作用，executor 必须使用 operationId 做业务幂等或查询确认。当前没有跨平台进程树监管，不能据此宣称任意崩溃都可无风险重试。
+- 文件使用原子替换，Unix 下以 `0600` 创建，目录以 `0700` 创建；Windows 沿用用户目录的 ACL，不能把发现目录放进共享可读位置。
+- 服务只监听 `127.0.0.1`，每次请求都要 Bearer token；拒绝 Origin，不开放 CORS。自动发现只省掉人工搬运，不会移除认证。
+- 客户端先验证实例身份，再调用工具。旧进程遗留的发现文件不会被当作锁；只有新进程实际拿到 OS lease 后才会替换它。
+- 发现文件含凭据，不要提交到 Git、分享给其他用户或放在公共同步目录。它不是抵御同用户恶意程序的沙箱。
+- 自动模式不支持跨进程传递 JS `roleExecutor` 函数。嵌入程序可继续用 `createHost({ roleExecutor })`；共享后台模式要用真实 roleCommand 或 OpenCode 进程执行器。
 
-## 6. 安全与接口范围
+## 高级：手动托管或调试
 
-- 仅绑定 `127.0.0.1`，代理也只允许 HTTP IPv4 loopback URL，不允许公网地址、重定向或 URL 中的用户名密码。
-- 所有 API（含 `/health`）都要求 Bearer token；令牌摘要进行恒定时间比较。
-- 拒绝带 Origin 的浏览器请求、不提供宽松 CORS。HTTP JSON 请求体上限 1 MiB，有请求头和接收超时。
-- JSON API：`POST /tools/call`，请求为 `{"name":"orch_inbox","arguments":{}}`；成功返回 `{"result":...}`，失败返回非 2xx 的 `{"error":"..."}`。
-- 这是本机可信用户工具，不是多租户鉴权边界或公网 API。不要做端口转发，也不要把令牌提供给不可信调用者。当前不直接提供手机跨网络接入、Web UI 或自动发现服务文件。
+仍保留下面这些能力，但它们不是普通使用的前置步骤。
 
-## 验证
+### 前台服务 / 显式远端连接
 
-`node --test tests/**/*.test.mjs` 包含真实双进程竞争、强制结束后重新取得所有权、原 operationId 恢复、多客户端去重、服务重启回执、MCP/Cordis 代理、关闭时保持所有权、启动失败不执行队列、认证与请求限制等回归。当前实机运行环境为 Windows；其他 OS 的代码路径未在本次实机验证。
+```sh
+node bin/orch.mjs --root "D:/project" --max-concurrency 2 serve
+```
+
+打印 `{url,token}`，按 Ctrl+C 优雅停止。同项目的默认客户端也能自动发现这个手动服务。需要明确指定实例时才使用 `--connect URL` / `ORCH_SERVICE_URL` 和 `ORCH_SERVICE_TOKEN`，此时执行配置放在服务端，不要从代理重新传 root / models 等参数。
+
+服务的 `GET /health`、`POST /tools/call`、`POST /shutdown` 均需要认证；工具请求限制 1 MiB，返回错误不会被当作成功。
+
+### 独占单进程模式
+
+```sh
+node bin/orch.mjs --standalone --root "D:/project" submit --runner simple-v3-mock "只排队"
+node bin/orch.mjs --standalone --root "D:/project" pump
+```
+
+这是旧的本地队列/调试行为，不启动后台服务。它仍要求独占 store，不能与该 store 的后台调度器同时写。Cordis 嵌入调试可用 `{ standalone: true }`；原始 `createHost` API 仍不自动启动后台进程，使用后必须 await close。
+
+## 所有权与验证范围
+
+store 路径使用真实父目录/文件路径，Windows 还会规范化大小写。Windows 用命名管道、Linux 用抽象 Unix socket，其他平台用确定性 loopback 端口；冲突一律关闭失败，不换锁或强制接管。保护限于同机同 OS 命名空间里的这些宿主入口；原始 store 写入、硬链接、多机共享目录不在范围内。
+
+自动测试覆盖真实独立客户端竞争、MCP/Cordis 自动共用、客户端退出后任务继续、强杀后恢复、配置冲突、启动失败不留所有权，以及既有消息去重/产物交接/合并冲突。当前实际验证平台为 Windows；没有调用付费模型。没有完整进程树监管，强杀父进程仍可能遗留子进程；“自动重启”不等于外部副作用恰好一次。

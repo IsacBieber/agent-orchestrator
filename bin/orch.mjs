@@ -3,10 +3,12 @@ import { parseArgs } from 'node:util';
 import { readFile } from 'node:fs/promises';
 import { createHost, createTools, serveMcp } from '../hosts/mcp-server.mjs';
 import { createRemoteHost, startLocalService } from '../hosts/local-service.mjs';
+import { createAutoHost, stopAutoService } from '../hosts/auto-host.mjs';
 
 const usage = `Usage: orch [options] <command>
 
 Options:
+  --standalone                Advanced: run an exclusive in-process host without background service
   --connect URL               Send commands to a running loopback service
   --token TOKEN               Service token (or ORCH_SERVICE_TOKEN)
   --port N                    Listening port for serve (default: random available port)
@@ -20,6 +22,7 @@ Options:
   --opencode EXECUTABLE        Use an OpenCode V1 executable for roles
 
 Commands:
+  stop                        Gracefully stop this project's background scheduler
   serve                       Run the scheduler until SIGINT / SIGTERM
   runners
   submit [--runner RUNNER] [--mandate JSON] [--subscription KEY] <prompt>
@@ -38,6 +41,7 @@ async function main() {
     allowPositionals: true,
     options: {
       connect: { type: 'string' },
+      standalone: { type: 'boolean' },
       token: { type: 'string' },
       port: { type: 'string' },
       root: { type: 'string' },
@@ -70,6 +74,7 @@ async function main() {
     }
   }
   const url = values.connect ?? process.env.ORCH_SERVICE_URL;
+  if (values.standalone && (url || command === 'serve' || command === 'stop')) throw new Error('--standalone cannot use --connect, serve or stop');
   if (values.port !== undefined && command !== 'serve') throw new Error('--port is only valid for serve');
   if (command === 'serve' && url) throw new Error('serve cannot use --connect / ORCH_SERVICE_URL');
   if (url && ['root', 'store', 'runners', 'models', 'role-command', 'opencode', 'max-concurrency', 'max-operations'].some(key => values[key] !== undefined)) {
@@ -90,7 +95,7 @@ async function main() {
       ...((values.token ?? process.env.ORCH_SERVICE_TOKEN) === undefined ? {} : { token: values.token ?? process.env.ORCH_SERVICE_TOKEN }),
     });
     process.stdout.write(JSON.stringify({ url: service.url, token: service.token }) + '\n');
-    await new Promise(resolve => {
+    await Promise.race([service.closed, new Promise(resolve => {
       const stop = () => {
         process.removeListener('SIGINT', stop);
         process.removeListener('SIGTERM', stop);
@@ -98,11 +103,16 @@ async function main() {
       };
       process.once('SIGINT', stop);
       process.once('SIGTERM', stop);
-    });
+    })]);
     await service.close();
     return;
   }
-  const host = url ? createRemoteHost({ url, token: values.token ?? process.env.ORCH_SERVICE_TOKEN }) : await createHost(options);
+  if (command === 'stop') {
+    if (args.length || url) throw new Error("stop uses this project service; do not pass arguments or --connect");
+    process.stdout.write(JSON.stringify(await stopAutoService(options)) + '\n');
+    return;
+  }
+  const host = url ? createRemoteHost({ url, token: values.token ?? process.env.ORCH_SERVICE_TOKEN }) : values.standalone ? await createHost(options) : await createAutoHost(options);
   try {
     const tools = createTools(host);
     const run = (name, args) => tools.get(`orch_${name}`).execute(args);

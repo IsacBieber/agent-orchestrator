@@ -1,0 +1,113 @@
+import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { createRemoteHost } from './local-service.mjs';
+import { readDescriptor, serviceSettings } from './service-discovery.mjs';
+import { acquireStoreLease } from '../src/core/store-lease.mjs';
+
+async function discover(settings) {
+  const descriptor = await readDescriptor(settings.file);
+  if (!descriptor) return;
+  if (descriptor.status === 'stopping') {
+    try {
+      const lease = await acquireStoreLease(settings.launch.store);
+      await lease.release();
+      return; // A crashed shutdown left stale discovery; the OS lease is authoritative.
+    } catch (error) {
+      if (error.code === 'STORE_BUSY') return { stopping: true, descriptor };
+      throw error;
+    }
+  }
+  let remote;
+  try { remote = createRemoteHost(descriptor); } catch { return; }
+  let response;
+  try {
+    response = await fetch(new URL('/health', descriptor.url), { redirect: 'error', signal: AbortSignal.timeout(1500),
+      headers: { Authorization: `Bearer ${descriptor.token}` } });
+  } catch { return; }
+  if (!response.ok) return;
+  const health = await response.json();
+  if (health.instanceId !== descriptor.instanceId) return;
+  if (health.status !== 'ready') return { stopping: true, descriptor };
+  for (const key of settings.explicit) {
+    if (descriptor.hashes?.[key] !== settings.hashes[key]) throw new Error(`Shared scheduler already running with different ${key}; stop it before changing execution settings`);
+  }
+  return { remote, descriptor };
+}
+
+function launch(options) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [fileURLToPath(new URL('./service-worker.mjs', import.meta.url))], {
+      detached: true, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    });
+    const timer = setTimeout(() => complete(new Error('Background scheduler startup timed out')), 30_000);
+    let settled = false;
+    const complete = error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (child.connected) child.disconnect();
+      child.unref();
+      error ? reject(error) : resolve();
+    };
+    child.once('error', complete);
+    child.once('exit', (code, signal) => complete(new Error(`Background scheduler exited during startup (${code ?? signal})`)));
+    child.once('message', message => complete(message.ready ? undefined : Object.assign(new Error(message.error ?? 'Service startup failed'), { code: message.code })));
+    child.send(options, error => { if (error) complete(error); });
+  });
+}
+
+/** One-window entry: discover or start a single detached scheduler, then use its tools. */
+export async function createAutoHost(options = {}) {
+  const url = options.url ?? process.env.ORCH_SERVICE_URL;
+  if (url) return createRemoteHost({ url, token: options.token ?? process.env.ORCH_SERVICE_TOKEN });
+  if (options.roleExecutor) throw new TypeError('Background hosts require roleCommand or opencode, not an in-memory roleExecutor; use createHost for embedding');
+  const settings = await serviceSettings(options);
+  let pending;
+  let closed = false;
+  const connect = () => pending ??= (async () => {
+    const existing = await discover(settings);
+    if (existing?.stopping) throw new Error('Shared scheduler is stopping; wait for its current work to finish');
+    if (existing) return existing.remote;
+    try { await launch(settings.launch); }
+    catch (error) {
+      if (error.code !== 'STORE_BUSY') throw error;
+      // Another window may be between ownership acquisition and descriptor publication.
+      for (let attempt = 0; attempt < 60; attempt++) {
+        const winner = await discover(settings);
+        if (winner?.stopping) throw new Error('Shared scheduler is stopping; wait for its current work to finish');
+        if (winner) return winner.remote;
+        await delay(100);
+      }
+      throw new Error('Store is owned by an embedded/standalone host or its service has not become ready; close that host first');
+    }
+    const started = await discover(settings);
+    if (started?.stopping) throw new Error('Shared scheduler is stopping; wait for its current work to finish');
+    if (!started) throw new Error('Background scheduler started but discovery failed');
+    return started.remote;
+  })().finally(() => { pending = undefined; });
+  return {
+    async call(name, args) {
+      if (closed) throw new Error('Host is closing');
+      const remote = await connect();
+      // Never retry a submitted call: delivery may have succeeded even if the connection failed.
+      return remote.call(name, args);
+    },
+    async close() { closed = true; if (pending) await pending.catch(() => {}); },
+  };
+}
+
+/** Stop only an already discovered scheduler. Never start one just to stop it. */
+export async function stopAutoService(options = {}) {
+  const settings = await serviceSettings(options);
+  const found = await discover({ ...settings, explicit: ['root', 'store'] });
+  if (!found) return { running: false };
+  if (found.stopping) return { running: true, stopping: true };
+  const response = await fetch(new URL('/shutdown', found.descriptor.url), {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+    headers: { Authorization: `Bearer ${found.descriptor.token}` },
+  });
+  if (!response.ok) throw new Error(`Scheduler stop failed (${response.status})`);
+  await response.json();
+  return { running: true, stopping: true };
+}

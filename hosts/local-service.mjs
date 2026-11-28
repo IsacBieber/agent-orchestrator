@@ -1,6 +1,7 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import { createHost, createTools } from './mcp-server.mjs';
+import { serviceSettings, writeDescriptor, removeDescriptor } from './service-discovery.mjs';
 
 const maxBody = 1024 * 1024;
 const digest = text => createHash('sha256').update(text).digest();
@@ -9,7 +10,13 @@ const digest = text => createHash('sha256').update(text).digest();
 export async function startLocalService({ port = 0, token = randomBytes(32).toString('hex'), ...options } = {}) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Port must be an integer from 0 to 65535');
   if (typeof token !== 'string' || token.length < 32 || /\s/.test(token)) throw new TypeError('Service token must have at least 32 characters and no whitespace');
-  const host = await createHost({ ...options, autoPump: true });
+  const settings = await serviceSettings(options);
+  const host = await createHost({ ...options, ...settings.launch, autoPump: true });
+  const instanceId = randomUUID();
+  let descriptor;
+  let closing;
+  let finish;
+  const closed = new Promise(resolve => { finish = resolve; });
   const tools = createTools(host);
   const auth = digest(`Bearer ${token}`);
   const server = http.createServer(async (req, res) => {
@@ -25,9 +32,17 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       return;
     }
     if (req.method === 'GET' && req.url === '/health') {
-      send(200, { status: 'ready' });
+      send(200, { status: closing ? 'stopping' : 'ready', instanceId });
       return;
     }
+    if (req.method === 'POST' && req.url === '/shutdown') {
+      req.resume();
+      res.setHeader('Connection', 'close');
+      send(202, { stopping: true });
+      void close().catch(() => {});
+      return;
+    }
+    if (closing) { req.resume(); send(503, { error: 'Service is stopping' }); return; }
     if (req.method !== 'POST' || req.url !== '/tools/call') {
       req.resume();
       send(404, { error: 'Not found' });
@@ -64,23 +79,33 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       server.once('error', reject);
       server.listen({ host: '127.0.0.1', port, exclusive: true }, resolve);
     });
+    descriptor = { version: 1, status: 'ready', url: `http://127.0.0.1:${server.address().port}`,
+      token, instanceId, pid: process.pid, hashes: settings.hashes };
+    await writeDescriptor(settings.file, descriptor);
     // Also resume work persisted by a previous process, even when no new input arrives.
     await host.engine.pump();
   } catch (error) {
     server.close();
-    await host.close({ drain: false });
+    try { await removeDescriptor(settings.file, instanceId); }
+    finally { await host.close({ drain: false }); }
     throw error;
   }
-  let closing;
-  return {
-    url: `http://127.0.0.1:${server.address().port}`, token,
-    close() {
-      return closing ??= (async () => {
-        await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-        await host.close();
-      })();
-    },
-  };
+  function close() {
+    return closing ??= (async () => {
+      try {
+        try { await writeDescriptor(settings.file, { ...descriptor, status: 'stopping' }); }
+        finally { await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+      } finally {
+        try { await host.close(); }
+        finally {
+          try { await removeDescriptor(settings.file, instanceId); }
+          finally { finish(); }
+        }
+      }
+    })();
+  }
+  return { url: `http://127.0.0.1:${server.address().port}`, token, instanceId, closed, close };
+
 }
 
 /** A remote host has the same tool definitions but no engine, workspace or store. */

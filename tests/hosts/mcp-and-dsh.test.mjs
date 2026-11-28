@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { apply, inject, name } from '../../hosts/dsh-bundle/index.js';
 import { createHost } from '../../hosts/mcp-server.mjs';
+import { stopAutoService } from '../../hosts/auto-host.mjs';
+import { readDescriptor, serviceSettings } from '../../hosts/service-discovery.mjs';
 
 const exec = promisify(execFile);
 const at = relative => fileURLToPath(new URL(relative, import.meta.url));
@@ -24,8 +26,14 @@ const names = [
 
 async function environment(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'orch-host-'));
-  t.after(() => rm(root, { force: true, recursive: true }));
-  return { root, store: path.join(root, '.agent-orchestrator', 'store.json'), runners: runner };
+  const config = { root, store: path.join(root, '.agent-orchestrator', 'store.json'), runners: runner };
+  t.after(async () => {
+    await stopAutoService(config);
+    const { file } = await serviceSettings(config);
+    for (let attempt = 0; attempt < 200 && await readDescriptor(file); attempt++) await new Promise(resolve => setTimeout(resolve, 25));
+    await rm(root, { force: true, recursive: true });
+  });
+  return config;
 }
 
 test('stdio MCP negotiates a session and exposes the complete orchestration surface', { timeout: 45_000 }, async t => {
@@ -108,7 +116,7 @@ test('stdio MCP negotiates a session and exposes the complete orchestration surf
 
 test('CLI reopens a custom store across invocations and approves a mock ticket', { timeout: 35_000 }, async t => {
   const { root, store, runners } = await environment(t);
-  const args = ['--root', root, '--store', store, '--runners', runners];
+  const args = ['--standalone', '--root', root, '--store', store, '--runners', runners];
   const run = async (...command) => JSON.parse((await exec(process.execPath, [cli, ...args, ...command], {
     encoding: 'utf8', windowsHide: true, timeout: 20_000,
   })).stdout);
@@ -202,7 +210,7 @@ process.stdin.on('end', () => {
 
 test('CLI message ingress persists receipts and exposes a compact inbox', { timeout: 35_000 }, async t => {
   const { root, store, runners } = await environment(t);
-  const args = ['--root', root, '--store', store, '--runners', runners, '--max-concurrency', '1'];
+  const args = ['--standalone', '--root', root, '--store', store, '--runners', runners, '--max-concurrency', '1'];
   const run = async (...command) => JSON.parse((await exec(process.execPath, [cli, ...args, ...command], {
     encoding: 'utf8', windowsHide: true, timeout: 20_000,
   })).stdout);

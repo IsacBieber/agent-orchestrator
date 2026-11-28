@@ -89,7 +89,7 @@ Runner SPI（start / step / role / followup / decide / checkpoint）
 
 ### 明确没有解决的风险
 
-1. **单机宿主所有权已补上，使用范围仍有限。** `createHost` 取得独占 OS lease，`serve` 常驻服务让多个 CLI/MCP/Cordis 客户端共享引擎，第二个本地宿主会拒绝启动。原始 store/engine 基础组件、多机共享存储、硬链接/命名空间隔离不在保护范围；详见[服务指南](local-service.zh-CN.md)。
+1. **单机宿主所有权已补上，使用范围仍有限。** `createHost` 取得独占 OS lease，默认入口自动发现/后台启动常驻服务，让多个 CLI/MCP/Cordis 客户端共享引擎，无须第二个窗口或复制令牌，第二个本地宿主会拒绝启动。原始 store/engine 基础组件、多机共享存储、硬链接/命名空间隔离不在保护范围；详见[服务指南](local-service.zh-CN.md)。
 2. **数据交接必须显式声明，Git 集成必须显式声明。** DAG 已支持按名称 exports/imports，哈希快照会复制到下游独立工作区；单纯 dependsOn 仍只表达先后。另有 publishCommit / integrate 将干净的固定 SHA 合并到下游独立 worktree，冲突中止并进入 attention；不会自动更新源分支，也不能把合并成功等同于集成验收。见[交接指南](artifact-handoff.zh-CN.md)。
 3. **操作可重放不等于外部副作用 exactly-once。** 模型、发布 API、发送消息等仍需 executor 按 operationId 缓存、查询或业务幂等。未知是否执行成功时不能盲目重试。
 4. **followup 不是实时 steer。** 运行中角色不会被本次输入中途打断，Runner 到可接受阶段后才消费；没有提供取消和抢占 API。
@@ -112,7 +112,7 @@ Runner SPI（start / step / role / followup / decide / checkpoint）
 
 ### P0：单宿主写入与持续服务（本次已落地单机版本）
 
-已增加 OS 管理的独占 lease、带令牌的 loopback 常驻服务、CLI/MCP/Cordis 代理和宿主关闭生命周期。不依赖 PID 文件或强抢过期锁。真实子进程测试覆盖双进程竞争、强杀后重新取得所有权和原 operationId 恢复；多客户端测试覆盖消息接收去重。接收去重不代表外部副作用恰好一次。未安装开机自启、未提供手机跨网连接、未监管孤儿进程。见[服务指南](local-service.zh-CN.md)。
+已增加 OS 管理的独占 lease、带令牌的 loopback 常驻服务、CLI/MCP/Cordis 代理和宿主关闭生命周期；默认入口进一步自动发现/后台启动该服务，客户端退出不带停其他任务，支持 stop 收尾和崩溃后按需重启。serve/--connect 仅保留为高级用法。不依赖 PID 文件或强抢过期锁。真实子进程测试覆盖双进程竞争、强杀后重新取得所有权和原 operationId 恢复；多客户端测试覆盖消息接收去重。接收去重不代表外部副作用恰好一次。未安装开机自启、未提供手机跨网连接、未监管孤儿进程。见[服务指南](local-service.zh-CN.md)。
 
 ### P1：DAG 产物交接与显式 Git 集成门禁（已落地）
 

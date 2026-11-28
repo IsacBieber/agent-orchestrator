@@ -4,31 +4,31 @@ Run multiple agent tasks with a persistent ticket store, per-ticket workspaces, 
 
 Requires Node.js 22+. Git provides worktrees for repository tickets. The Harness adapter requires Python 3.9+ and a source checkout containing Harness 2.2.2. No npm or pip dependencies are required.
 
+## One-window startup
+
+Configure the [OpenCode MCP pack](hosts/opencode-pack/README.md) or [DSH Cordis bundle](hosts/dsh-bundle/README.md) once, then send tasks in your normal Agent window. **No second terminal, manual `serve`, URL copying or token setup is required.** The first tool call starts a private background scheduler; other windows discover and share it. Closing a client does not stop other clients' work.
+
+For another MCP client, use `node /path/to/bin/orch.mjs --root /path/to/project mcp` as its stdio command. The client launches it for you. Real work still requires runner installation and a configured role/model executor; automatic startup does not provide model credentials or bypass Harness checks.
+
 ## CLI quickstart
 
 ```sh
-node bin/orch.mjs runners
-node bin/orch.mjs submit --runner simple-v3-mock "Echo this task"
-node bin/orch.mjs pump
-node bin/orch.mjs status
-node bin/orch.mjs checkpoint <ticket-id>
+node bin/orch.mjs --root /path/to/project submit --runner simple-v3-mock "Echo this task"
+node bin/orch.mjs --root /path/to/project inbox
+node bin/orch.mjs --root /path/to/project status
+# Optional: wait until currently runnable tasks finish or pause.
+node bin/orch.mjs --root /path/to/project pump
+# Gracefully stop the background scheduler when desired.
+node bin/orch.mjs --root /path/to/project stop
 ```
 
-`submit` and `decide` queue work. `pump` drains runnable tickets and returns when they finish or pause. Use `--root` to select a source checkout, `--store` for an explicit store file, and repeat `--runners` to add discovery locations. When omitted, discovery uses the bundled runners. Hosts accept `ORCH_ROOT`, `ORCH_STORE`, and `ORCH_RUNNERS` as defaults (`ORCH_RUNNERS` uses the OS path-list separator). Each host takes an exclusive OS-owned lease for its store file. A second local host fails with `STORE_BUSY`; use the local service and remote clients for multiple windows or sessions. Embedded callers must `await host.close()` after use.
+Default CLI commands automatically discover/start the same scheduler and new work advances automatically. Use `--store` for an explicit store file, repeat `--runners` for discovery locations, or configure `ORCH_ROOT`, `ORCH_STORE`, `ORCH_RUNNERS` (OS path-list separator), models and role execution. Execution settings explicitly supplied by a later client must match the running scheduler; they never silently reconfigure active tasks. Stop the scheduler before changing settings or upgrading its code, then the next call starts it again.
 
-## Local scheduler service (multiple windows / MCP sessions)
+Discovery credentials live outside the project under `~/.agent-orchestrator/services/` (override with `ORCH_SERVICE_DIRECTORY` pointing to a private directory). They are loopback-only, instance-verified and user-private, not a public API. A crashed scheduler restarts on the next call without breaking the OS lease. Calls with uncertain delivery are **not** automatically resent; use message IDs for safe ingress retries. See the [one-window/lifecycle guide (中文)](docs/local-service.zh-CN.md).
 
-```sh
-# Keep this process running. It prints a loopback URL and a newly generated token.
-node bin/orch.mjs --root /path/to/source --max-concurrency 2 serve
-# In other terminals: supply ORCH_SERVICE_TOKEN from that output.
-node bin/orch.mjs --connect http://127.0.0.1:PORT message --mode new --runner simple-v3-mock --message-id msg-001 "Task A"
-node bin/orch.mjs --connect http://127.0.0.1:PORT inbox
-# Other MCP clients can use this command as a stdio proxy to the same scheduler.
-node bin/orch.mjs --connect http://127.0.0.1:PORT mcp
-```
+### Advanced hosting
 
-`ORCH_SERVICE_URL` is an alternative to `--connect`; `ORCH_SERVICE_TOKEN` supplies authentication. The service auto-pumps new and persisted work. Configure runners, models and role execution on the service, not the remote clients. `--port N` selects a fixed listening port. This is a foreground loopback-only service, not an installed OS daemon or a public HTTP API. See the [service guide (中文)](docs/local-service.zh-CN.md) for Windows commands, lifecycle, safety and recovery limits.
+`serve` remains available for an explicitly foreground service; it prints `{url,token}`. `--connect URL` / `ORCH_SERVICE_URL` plus `ORCH_SERVICE_TOKEN` select a specific instance. These are advanced options, not normal prerequisites. Use `--standalone` for the old exclusive in-process CLI behavior (`submit` only queues; `pump` executes). Raw embedded `createHost` also remains exclusive and requires `await host.close()`; use `roleCommand` or OpenCode rather than an in-memory executor function for background sharing. No OS daemon or boot autostart is installed.
 
 ## Single-user message inbox
 
@@ -40,11 +40,11 @@ node bin/orch.mjs message --mode new --runner simple-v3-mock --subscription pers
 node bin/orch.mjs message --mode new --runner simple-v3-mock --subscription personal --message-id msg-002 "Task B"
 # Continue A explicitly, even though the conversation now points to B.
 node bin/orch.mjs message --mode followup --ticket <task-a-id> --message-id msg-003 "Extra requirement for A"
-node bin/orch.mjs --max-concurrency 2 pump
+node bin/orch.mjs pump
 node bin/orch.mjs inbox
 ```
 
-`message` queues input; use `pump` to execute it in CLI mode. A live MCP/Cordis host auto-pumps instead. `simple-v3-mock` only echoes inputs, not real coding work.
+`message` queues input and the shared scheduler advances it automatically. Only explicit `--standalone` CLI mode needs `pump` to execute queued work. `simple-v3-mock` only echoes inputs, not real coding work.
 
 - `mode: new` always creates an independent ticket and requires `runnerId`. A supplied subscription is rebound to the new ticket.
 - `mode: followup` requires an existing open ticket selected by `ticketId` or `subscriptionKey`. Unknown or closed targets fail, rather than silently creating work. Completed tickets accept followups; failed/blocked/handback tickets do not.
@@ -70,7 +70,7 @@ Copy [the adapter's manifest and script](runners/agent-task-harness-2.2.2/) into
 
 Configure role execution with `ORCH_MODELS` (two or more comma-separated model IDs) and either `ORCH_ROLE_COMMAND` (a JSON array with a program and arguments) or `ORCH_OPENCODE` (an OpenCode V1 executable). A custom program consumes a JSON role request and returns JSON. For embedded hosts, pass `roleExecutor` to `createHost`. Keep role side effects replay-safe by `operationId`.
 
-After the runner requests human input, use `checkpoint` to inspect the review. Use `decide <ticket-id> approve` for a PASS review, or `decide <ticket-id> reject "feedback"` to open a new input revision. Pump again to process the decision. An approval creates the release in its worktree. Commit the reviewed output and merge the ticket branch into the source checkout when ready.
+After the runner requests human input, use `checkpoint` to inspect the review. Use `decide <ticket-id> approve` for a PASS review, or `decide <ticket-id> reject "feedback"` to open a new input revision. The shared scheduler processes the decision automatically (`--standalone` requires another pump). An approval creates the release in its worktree. Commit the reviewed output and merge the ticket branch into the source checkout when ready.
 
 ## Host quickstarts
 

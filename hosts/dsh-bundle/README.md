@@ -16,6 +16,8 @@ For an embedded integration, call `ctx.get('agentOrchestrator').call(toolName, a
 
 See the [DSH bundle installation guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md).
 
-## Share a running local scheduler
+## Automatic shared scheduler
 
-Set `ORCH_SERVICE_URL` and `ORCH_SERVICE_TOKEN`, or provide bundle configuration `{ "url": "http://127.0.0.1:PORT", "token": "..." }`. The bundle becomes a proxy and does not open another engine/store. Without a URL it acquires an exclusive local store lease. Unloading the plugin closes its local host; closing a proxy does not stop the shared service. Embedded consumers can explicitly `await service.close()`. See the [local service guide](../../docs/local-service.zh-CN.md).
+No separate service terminal is needed. On the first tool call the bundle starts or discovers the project's background scheduler, shared automatically with other DSH/OpenCode/CLI windows. Unloading the plugin only closes that client; it does not stop other sessions or their tasks. For graceful shutdown use `node /path/to/bin/orch.mjs --root /path/to/project stop`.
+
+Explicit `ORCH_SERVICE_URL` / `ORCH_SERVICE_TOKEN` or bundle config `{ "url": "http://127.0.0.1:PORT", "token": "..." }` remain available for advanced hosting. `{ standalone: true }` retains exclusive in-process embedding (required for an in-memory `roleExecutor` function); close that local host explicitly after use. See the [one-window lifecycle guide](../../docs/local-service.zh-CN.md).

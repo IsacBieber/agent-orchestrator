@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createAutoHost, stopAutoService } from '../../hosts/auto-host.mjs';
+import { readDescriptor, serviceSettings } from '../../hosts/service-discovery.mjs';
+import { createHost } from '../../hosts/mcp-server.mjs';
+import { startLocalService } from '../../hosts/local-service.mjs';
+
+const exec = promisify(execFile);
+const cli = fileURLToPath(new URL('../../bin/orch.mjs', import.meta.url));
+const runnerId = 'simple-v3-mock';
+async function until(predicate) {
+  for (let attempt = 0; attempt < 300; attempt++) { if (await predicate()) return; await delay(25); }
+  assert.fail('Timed out waiting for automatic scheduler lifecycle');
+}
+async function setup(t) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'orch one window '));
+  const options = { root, serviceDirectory: path.join(root, '.agent-orchestrator/discovery') };
+  const settings = await serviceSettings(options);
+  t.after(async () => {
+    await stopAutoService(options);
+    await until(async () => !await readDescriptor(settings.file));
+    await rm(root, { force: true, recursive: true });
+  });
+  return { options, settings };
+}
+
+test('two independent CLI processes auto-start one scheduler and tasks survive client exits', { timeout: 30_000 }, async t => {
+  const { options, settings } = await setup(t);
+  const env = { ...process.env, ORCH_SERVICE_DIRECTORY: options.serviceDirectory, ORCH_SERVICE_URL: '' };
+  const run = async (...args) => JSON.parse((await exec(process.execPath, [cli, '--root', options.root, ...args], { windowsHide: true, env })).stdout);
+  const tickets = await Promise.all([run('submit', '--runner', runnerId, 'first window'), run('submit', '--runner', runnerId, 'second window')]);
+  const descriptor = await readDescriptor(settings.file);
+  assert.notEqual(descriptor.pid, process.pid);
+  assert.ok(tickets[0].id !== tickets[1].id);
+  await until(async () => (await run('inbox')).counts.done === 2);
+  assert.equal((await readDescriptor(settings.file)).instanceId, descriptor.instanceId);
+  const host = await createAutoHost(options);
+  t.after(() => host.close());
+  assert.equal((await host.call('orch_status', {})).tickets.length, 2);
+  if (process.platform !== 'win32') assert.equal((await stat(settings.file)).mode & 0o077, 0);
+  assert.ok((await readFile(settings.file, 'utf8')).includes('token'));
+  assert.deepEqual(await run('stop'), { running: true, stopping: true });
+  await until(async () => !await readDescriptor(settings.file));
+  assert.deepEqual(await run('stop'), { running: false });
+});
+
+test('discovery overwrites a dead instance only after reacquiring the store and retains message receipts', { timeout: 30_000 }, async t => {
+  const { options, settings } = await setup(t);
+  const host = await createAutoHost(options);
+  t.after(() => host.close());
+  const message = { runnerId, mode: 'new', prompt: 'survive crash', messageId: 'stable-message' };
+  const first = await host.call('orch_route_message', message);
+  await host.call('orch_pump', { wait: true });
+  const original = await readDescriptor(settings.file);
+  process.kill(original.pid, 'SIGKILL');
+  await until(async () => {
+    try { process.kill(original.pid, 0); return false; } catch { return true; }
+  });
+  assert.deepEqual(await host.call('orch_route_message', message), first);
+  assert.notEqual((await readDescriptor(settings.file)).instanceId, original.instanceId);
+  assert.equal((await host.call('orch_status', {})).tickets.length, 1);
+});
+
+test('an existing manually started service is discovered, not duplicated or reconfigured', async t => {
+  const { options } = await setup(t);
+  const service = await startLocalService({ ...options, maxConcurrency: 1 });
+  t.after(() => service.close());
+  const host = await createAutoHost(options);
+  assert.equal((await host.call('orch_inbox', {})).maxConcurrency, 1);
+  const mismatch = await createAutoHost({ ...options, maxConcurrency: 2 });
+  await assert.rejects(mismatch.call('orch_inbox', {}), /different maxConcurrency/);
+  await host.close();
+  assert.equal((await fetch(service.url + '/health', { headers: { Authorization: `Bearer ${service.token}` } })).status, 200);
+});
+
+test('stale discovery never permits stealing a live embedded host lease', { timeout: 15_000 }, async t => {
+  const { options, settings } = await setup(t);
+  const host = await createHost({ ...options, autoPump: false });
+  t.after(() => host.close());
+  const auto = await createAutoHost(options);
+  await assert.rejects(auto.call('orch_inbox', {}), /embedded\/standalone host/);
+  await host.close();
+  assert.equal((await auto.call('orch_inbox', {})).counts.done, 0);
+});
+
+test('invalid background configuration fails without leaving an owned store or live worker', async t => {
+  const { options, settings } = await setup(t);
+  await assert.rejects(createAutoHost({ ...options, maxConcurrency: 0 }), /positive integer/);
+  const bad = await createAutoHost({ ...options, runners: path.join(options.root, 'missing-runner') });
+  await assert.rejects(bad.call('orch_inbox', {}));
+  assert.equal(await readDescriptor(settings.file), undefined);
+  const good = await createAutoHost(options);
+  assert.equal((await good.call('orch_inbox', {})).counts.done, 0);
+});
+
+test('MCP and Cordis automatically share the CLI-started scheduler with no URL or token configuration', { timeout: 20_000 }, async t => {
+  const { options, settings } = await setup(t);
+  const host = await createAutoHost(options);
+  const ticket = await host.call('orch_submit_task', { runnerId, prompt: 'single window' });
+  await host.call('orch_pump', { wait: true });
+  const descriptor = await readDescriptor(settings.file);
+  const pending = exec(process.execPath, [fileURLToPath(new URL('../../hosts/mcp-server.mjs', import.meta.url))], {
+    windowsHide: true, timeout: 10_000,
+    env: { ...process.env, ORCH_ROOT: options.root, ORCH_SERVICE_DIRECTORY: options.serviceDirectory, ORCH_SERVICE_URL: '' },
+  });
+  pending.child.stdin.end([
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'orch_status', arguments: { ticketId: ticket.id } } },
+  ].map(value => JSON.stringify(value)).join('\n') + '\n');
+  const output = await pending;
+  assert.equal(output.stderr, '');
+  assert.equal(JSON.parse(output.stdout.trim().split('\n')[1]).result.structuredContent.status, 'completed');
+  const { apply } = await import('../../hosts/dsh-bundle/index.js');
+  let plugin;
+  apply({ provide(_name, value) { plugin = value; }, tools: { register() {} } }, options);
+  assert.equal((await plugin.call('orch_inbox', {})).counts.done, 1);
+  await plugin.close();
+  await host.close();
+  assert.equal((await readDescriptor(settings.file)).instanceId, descriptor.instanceId);
+});
+
+test('graceful stop reports draining, holds ownership and does not launch a competing worker', async t => {
+  const { options, settings } = await setup(t);
+  const seed = await createHost({ ...options, autoPump: false });
+  const ticket = await seed.engine.submitTask({ runnerId, prompt: 'long role' });
+  await seed.store.update(state => Object.assign(state.tickets[ticket.id], {
+    status: 'needs_role', workspace: { kind: 'directory', path: options.root },
+    roleRequest: { role: 'work', input: null },
+  }));
+  await seed.close();
+  let release;
+  let entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  const service = await startLocalService({ ...options, roleExecutor: () => {
+    entered(); return new Promise(resolve => { release = resolve; });
+  } });
+  await started;
+  const auto = await createAutoHost(options);
+  try {
+    assert.deepEqual(await stopAutoService(options), { running: true, stopping: true });
+    await until(async () => (await readDescriptor(settings.file))?.status === 'stopping');
+    await assert.rejects(auto.call('orch_inbox', {}), /scheduler is stopping/);
+    assert.deepEqual(await stopAutoService(options), { running: true, stopping: true });
+    assert.equal((await readDescriptor(settings.file)).instanceId, service.instanceId);
+  } finally { release({ done: true }); await service.closed; }
+});

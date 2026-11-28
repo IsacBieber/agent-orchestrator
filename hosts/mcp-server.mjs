@@ -296,11 +296,13 @@ export async function serveMcp(host, { input = process.stdin, output = process.s
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    const host = await createHost();
+  // Do not top-level-await a dynamic import that itself imports this tool implementation.
+  void (async () => {
+    const { createAutoHost } = await import('./auto-host.mjs');
+    const host = await createAutoHost();
     try { await serveMcp(host); } finally { await host.close(); }
-  } catch (error) {
+  })().catch(error => {
     process.stderr.write(`${error.message}\n`);
     process.exitCode = 1;
-  }
+  });
 }

@@ -1,5 +1,6 @@
 import { createHost, createTools } from '../mcp-server.mjs';
 import { createRemoteHost } from '../local-service.mjs';
+import { createAutoHost } from '../auto-host.mjs';
 
 export const name = 'agent-orchestrator';
 export const inject = ['tools'];
@@ -12,7 +13,7 @@ export function apply(ctx, config = {}) {
   const getTools = () => {
     if (closing) throw new Error('Orchestrator plugin is closing');
     const url = config.url ?? process.env.ORCH_SERVICE_URL;
-    activeHost ??= url ? Promise.resolve(createRemoteHost({ url, token: config.token ?? process.env.ORCH_SERVICE_TOKEN })) : createHost(config);
+    activeHost ??= url ? Promise.resolve(createRemoteHost({ url, token: config.token ?? process.env.ORCH_SERVICE_TOKEN })) : config.standalone ? createHost(config) : createAutoHost(config);
     return activeTools ??= activeHost.then(createTools);
   };
   // Tool metadata is independent of the engine and can be registered synchronously.

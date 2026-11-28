@@ -11,6 +11,8 @@ The server runs each requested Harness role in its ticket directory via `opencod
 
 See the OpenCode references for the [V1 MCP configuration](https://opencode.ai/v1/docs/mcp-servers/), [agent files](https://opencode.ai/v1/docs/agents/) and [headless CLI](https://opencode.ai/v1/docs/cli/#run).
 
-## Multiple lead sessions
+## One window or multiple lead sessions
 
-Start one `orch serve` with the source root, runners and execution/model settings. Configure each lead's MCP command as `node /path/to/bin/orch.mjs --connect http://127.0.0.1:PORT mcp`, with `ORCH_SERVICE_TOKEN` in that MCP process environment. Do not pass `--root` or executor flags to a remote proxy: configure them on the service. This lets several lead sessions share the same inbox and scheduler without competing store writers. See the [local service guide](../../docs/local-service.zh-CN.md).
+The existing MCP snippet is enough. The first tool call starts the scheduler in the background and subsequent sessions discover it automatically. Do not open another terminal for `serve` or copy a token between windows. Closing one OpenCode session only closes its proxy; the scheduler and other sessions continue.
+
+Configure execution/model settings in the snippet environment as before. Later sessions with explicit conflicting settings fail instead of changing active tasks. To change settings or upgrade the scheduler code, run `node /path/to/bin/orch.mjs --root /path/to/source stop`, wait for it to finish draining, then use the tools again. Explicit `serve` / `--connect` remain available for advanced hosting. See the [one-window lifecycle guide](../../docs/local-service.zh-CN.md).

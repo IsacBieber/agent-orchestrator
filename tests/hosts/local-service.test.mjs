@@ -80,7 +80,7 @@ test('loopback API authenticates all calls, rejects browser origins and invalid 
   assert.equal((await fetch(service.url + '/health')).status, 401);
   assert.equal((await fetch(service.url + '/health', { headers: { Authorization: 'Bearer wrong' } })).status, 401);
   assert.equal((await fetch(service.url + '/health', { headers: { ...headers, Origin: 'https://example.test' } })).status, 401);
-  assert.deepEqual(await (await fetch(service.url + '/health', { headers })).json(), { status: 'ready' });
+  assert.deepEqual(await (await fetch(service.url + '/health', { headers })).json(), { status: 'ready', instanceId: service.instanceId });
   for (const body of ['not-json', '{}', JSON.stringify({ name: 'orch_submit_task', arguments: {} })]) {
     assert.equal((await fetch(service.url + '/tools/call', { method: 'POST', headers, body })).status, 400);
   }
@@ -134,7 +134,7 @@ test('two actual service processes cannot own one store; crash releases ownershi
   const base = ['--connect', started[winnerIndex].value.url, '--token', token];
   const reply = await exec(process.execPath, [cli, ...base, 'message', '--mode', 'new', '--runner', runnerId, 'from second window'], { windowsHide: true });
   assert.equal(JSON.parse(reply.stdout).kind, 'ticket');
-  await assert.rejects(exec(process.execPath, [cli, '--root', config.root, '--store', config.store, 'pump']), /Store already owned/);
+  await assert.rejects(exec(process.execPath, [cli, '--standalone', '--root', config.root, '--store', config.store, 'pump']), /Store already owned/);
   // Kill rather than gracefully closing: no stale PID file or lock timeout is involved.
   await remote.call('orch_pump', { wait: true });
   winner.child.kill('SIGKILL');
