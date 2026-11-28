@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { artifactName, artifactPath, validateExports, publishArtifacts, materializeImports } from './artifacts.mjs';
 
 const terminal = new Set(['completed', 'failed', 'handback', 'blocked']);
 const closedToFollowups = new Set(['failed', 'handback', 'blocked']);
@@ -24,6 +26,8 @@ function addTicket(state, input, { goalId = null, dependsOn = [] } = {}) {
     ...input,
     goalId,
     dependsOn,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
     status: 'queued',
     outcome: null,
     ticketModels: {},
@@ -99,7 +103,8 @@ function nextOperation(ticket, state) {
 }
 
 function promote(state, source, message, prompt = message.prompt) {
-  const ticket = addTicket(state, { prompt, runnerId: message.runnerId, mandate: message.mandate });
+  const { subscriptionKey, ...input } = message;
+  const ticket = addTicket(state, { ...input, prompt });
   if (lookup(state.subscriptions, message.subscriptionKey)?.ticketId === source.id) {
     bindSubscription(state, message.subscriptionKey, ticket.id);
   }
@@ -115,15 +120,18 @@ function promoteQueuedFollowups(state, source, replacements = new Map()) {
 }
 
 function blockDependents(state) {
+  let changed = 0;
   for (const ticket of Object.values(state.tickets)) {
     if (ticket.status !== 'queued' || ticket.operation) continue;
     const blockedBy = ticket.dependsOn.find(id => closedToFollowups.has(state.tickets[id].outcome));
     if (!blockedBy) continue;
     ticket.status = ticket.outcome = 'blocked';
+    changed++;
     ticket.blockedBy = blockedBy;
     addNotice(state, ticket.id, { code: 'DEPENDENCY_BLOCKED', message: `Dependency ${blockedBy} did not complete` });
     promoteQueuedFollowups(state, ticket);
   }
+  return changed;
 }
 
 /** Persist and advance task tickets and goal DAGs through the runner SPI. */
@@ -134,6 +142,7 @@ export class OrchestratorEngine {
   #router;
   #roleExecutor;
   #slots;
+  #maxOperations;
   #autoPump;
   #clientOptions;
   #dispatchTail = Promise.resolve();
@@ -143,11 +152,13 @@ export class OrchestratorEngine {
 
   constructor({
     store, registry, workspaceManager, roleRouter, roleExecutor, maxConcurrency = 2,
-    autoPump = true, clientOptions,
+    autoPump = true, clientOptions, maxOperations = 200,
   }) {
     if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) {
       throw new RangeError('maxConcurrency must be a positive integer');
     }
+    if (!Number.isSafeInteger(maxOperations) || maxOperations < 1) throw new RangeError('maxOperations must be a positive integer');
+    this.#maxOperations = maxOperations;
     if (typeof roleExecutor !== 'function') throw new TypeError('roleExecutor must be a function');
     this.#store = store;
     this.#registry = registry;
@@ -161,6 +172,8 @@ export class OrchestratorEngine {
 
   /** Persist a queued ticket and optionally subscribe a conversation key to it. */
   async submitTask(task) {
+    if (task?.integrate !== undefined) throw new TypeError('Commit integration is only supported in goal DAG tasks');
+    if (task?.imports !== undefined) throw new TypeError('Imports are only supported in goal DAG tasks');
     const input = this.#taskInput(task);
     const key = task.subscriptionKey;
     if (key !== undefined) requireText(key, 'Subscription key');
@@ -180,11 +193,30 @@ export class OrchestratorEngine {
       ...node,
       input: this.#taskInput(node.task, goal),
     }));
+    const nodes = new Map(ordered.map(node => [node.task.id, node]));
+    for (const node of ordered) {
+      const imports = node.task.imports ?? [];
+      if (!Array.isArray(imports) || imports.length > 32) throw new TypeError('Imports must be an array with at most 32 entries');
+      node.integrate = node.task.integrate ?? [];
+      if (!Array.isArray(node.integrate) || node.integrate.length > 32 || new Set(node.integrate).size !== node.integrate.length) throw new TypeError('Invalid integrate dependency list');
+      for (const from of node.integrate) {
+        if (!node.dependsOn.includes(from) || !nodes.get(from)?.input.publishCommit) throw new Error('Integration requires a direct dependency with publishCommit: true');
+      }
+      node.imports = imports.map(spec => {
+        requireObject(spec, 'Import');
+        if (Object.keys(spec).some(key => !['from', 'artifact', 'to'].includes(key))) throw new TypeError('Unknown import field');
+        if (!node.dependsOn.includes(spec.from)) throw new Error('An artifact import must name a direct dependency');
+        const artifact = artifactName(spec.artifact);
+        if (!nodes.get(spec.from).input.exports?.some(item => item.name === artifact)) throw new Error(`Dependency does not export ${artifact}`);
+        return { from: spec.from, artifact, to: artifactPath(spec.to) };
+      });
+    }
     const created = await this.#store.update(state => {
       const id = randomUUID();
       const tickets = new Map();
-      for (const { task, dependsOn, input } of ordered) {
-        const ticket = addTicket(state, input, { goalId: id, dependsOn: dependsOn.map(key => tickets.get(key)) });
+      for (const { task, dependsOn, input, imports, integrate } of ordered) {
+        const bound = imports.map(spec => ({ ...spec, from: tickets.get(spec.from) }));
+        const ticket = addTicket(state, { ...input, ...(bound.length ? { imports: bound } : {}), ...(integrate.length ? { integrate: integrate.map(from => tickets.get(from)) } : {}) }, { goalId: id, dependsOn: dependsOn.map(key => tickets.get(key)) });
         tickets.set(task.id, ticket.id);
       }
       const record = { id, ticketIds: Object.fromEntries(tickets) };
@@ -205,25 +237,77 @@ export class OrchestratorEngine {
     });
   }
 
-  /** Queue a subscription followup or create a new ticket for an unbound conversation. */
+  /** Route explicit new tasks or followups; optional message IDs deduplicate ingress retries. */
   async routeMessage(message) {
     requireObject(message, 'Message');
-    const key = message.subscriptionKey;
+    requireText(message.prompt, 'Prompt');
+    const { subscriptionKey: key, ticketId, messageId, mode = 'auto' } = message;
     if (key !== undefined) requireText(key, 'Subscription key');
+    if (ticketId !== undefined) requireText(ticketId, 'Ticket ID');
+    if (messageId !== undefined) requireText(messageId, 'Message ID');
+    if (!['auto', 'new', 'followup'].includes(mode)) throw new TypeError('Mode must be auto, new, or followup');
+    if (mode === 'new' && ticketId !== undefined) throw new TypeError('A new task cannot target a ticket');
+    // Include the exact caller input, not subscription defaults which can change after delivery.
+    const receiptKey = JSON.stringify([key ?? null, messageId]);
+    const payload = JSON.parse(JSON.stringify({ ...message, mode }));
     const routed = await this.#store.update(state => {
-      const targetId = key === undefined ? undefined : lookup(state.subscriptions, key)?.ticketId;
-      const target = targetId === undefined ? undefined : lookup(state.tickets, targetId);
-      const input = this.#taskInput(message, target);
-      if (target && !closedToFollowups.has(target.status)) {
-        target.followups.push({ ...input, subscriptionKey: key });
-        return { kind: 'followup', ticketId: target.id };
+      const receipt = messageId === undefined ? undefined : lookup(state.messageReceipts ?? {}, receiptKey);
+      if (receipt) {
+        if (!isDeepStrictEqual(receipt.payload, payload)) throw new Error('Message ID already used with different input');
+        return receipt.result;
       }
-      const ticket = addTicket(state, input);
-      if (key !== undefined) bindSubscription(state, key, ticket.id);
-      return { kind: 'ticket', ticketId: ticket.id };
+      const targetId = ticketId ?? (key === undefined ? undefined : lookup(state.subscriptions, key)?.ticketId);
+      const target = targetId === undefined ? undefined : lookup(state.tickets, targetId);
+      if (ticketId !== undefined && !target) throw new Error(`Unknown ticket: ${ticketId}`);
+      if ((mode === 'followup' || ticketId !== undefined) && (!target || closedToFollowups.has(target.status))) {
+        throw new Error('Followup requires an existing ticket open to followups');
+      }
+      const input = this.#taskInput(message, mode === 'new' ? {} : target);
+      let result;
+      if (mode !== 'new' && target && !closedToFollowups.has(target.status)) {
+        target.followups.push({ ...input, subscriptionKey: key });
+        target.updatedAt = new Date().toISOString();
+        if (key !== undefined) bindSubscription(state, key, target.id);
+        result = { kind: 'followup', ticketId: target.id };
+      } else {
+        const ticket = addTicket(state, input);
+        if (key !== undefined) bindSubscription(state, key, ticket.id);
+        result = { kind: 'ticket', ticketId: ticket.id };
+      }
+      if (messageId !== undefined) {
+        state.messageReceipts ??= {};
+        state.messageReceipts[receiptKey] = { payload, result, receivedAt: new Date().toISOString() };
+      }
+      return result;
     });
     this.#kick();
     return routed;
+  }
+
+  /** A small read-only projection: attention first, no opaque runner tokens or role payloads. */
+  async getInbox() {
+    const state = await this.#store.read();
+    const groups = { attention: [], active: [], queued: [], done: [] };
+    for (const ticket of Object.values(state.tickets).sort((a, b) => b.turn - a.turn)) {
+      const waitingOn = ticket.dependsOn.filter(id => state.tickets[id].outcome !== 'completed');
+      const pending = nextOperation(ticket, state);
+      let group = 'active';
+      if (ticket.status === 'completed' && !pending) group = 'done';
+      else if ((ticket.status === 'awaiting_human' && !pending) || closedToFollowups.has(ticket.status)) group = 'attention';
+      else if (ticket.status === 'queued' && !ticket.operation) group = 'queued';
+      groups[group].push({
+        id: ticket.id, prompt: ticket.prompt.slice(0, 160), runnerId: ticket.runnerId,
+        status: ticket.status, goalId: ticket.goalId, waitingOn,
+        operations: ticket.operationCount ?? 0, maxOperations: ticket.maxOperations ?? this.#maxOperations,
+        pendingFollowups: ticket.followups.length + (ticket.activeFollowup ? 1 : 0),
+        ...(ticket.operation ? { operation: ticket.operation.kind } : {}),
+        ...(ticket.error ? { error: ticket.error } : {}),
+        ...(ticket.workspace ? { workspace: ticket.workspace.path } : {}),
+        ...(ticket.updatedAt ? { updatedAt: ticket.updatedAt } : {}),
+      });
+    }
+    return { maxConcurrency: this.#slots, counts: Object.fromEntries(
+      Object.entries(groups).map(([name, tickets]) => [name, tickets.length])), ...groups };
   }
 
   /** Read a ticket and its most recently committed runner state. */
@@ -259,6 +343,13 @@ export class OrchestratorEngine {
     }
   }
 
+  /** Stop background dispatch and wait for operations already in flight, without starting queued work. */
+  async stop() {
+    this.#autoPump = false;
+    await this.#dispatchTail;
+    await Promise.all(this.#inFlight.values());
+  }
+
   /** Ask the runner for a checkpoint of the ticket's committed opaque token. */
   async getCheckpoint(ticketId) {
     const ticket = this.#requireTicket(await this.#store.read(), ticketId);
@@ -288,7 +379,11 @@ export class OrchestratorEngine {
     const runnerId = requireText(input.runnerId ?? defaults.runnerId, 'Runner ID');
     if (!this.#registry.has(runnerId)) throw new Error(`Unknown runner: ${runnerId}`);
     const mandate = input.mandate === undefined ? defaults.mandate ?? null : input.mandate;
-    return { prompt, runnerId, mandate };
+    if (input.publishCommit !== undefined && typeof input.publishCommit !== 'boolean') throw new TypeError('publishCommit must be a boolean');
+    const maxOperations = input.maxOperations ?? defaults.maxOperations ?? this.#maxOperations;
+    if (!Number.isSafeInteger(maxOperations) || maxOperations < 1) throw new RangeError('maxOperations must be a positive integer');
+    const exports = input.exports === undefined ? undefined : validateExports(input.exports);
+    return { prompt, runnerId, mandate, maxOperations, ...(input.publishCommit === undefined ? {} : { publishCommit: input.publishCommit }), ...(exports === undefined ? {} : { exports }) };
   }
 
   #requireTicket(state, id) {
@@ -307,8 +402,8 @@ export class OrchestratorEngine {
     if (this.#backgroundError) throw this.#backgroundError;
     const available = this.#slots - this.#inFlight.size;
     if (!available) return 0;
-    const selected = await this.#store.update(state => {
-      blockDependents(state);
+    const { jobs: selected, transitions } = await this.#store.update(state => {
+      let transitions = blockDependents(state);
       const tickets = Object.values(state.tickets)
         .filter(ticket => !this.#inFlight.has(ticket.id))
         .sort((a, b) => a.turn - b.turn);
@@ -317,19 +412,40 @@ export class OrchestratorEngine {
         const kind = nextOperation(ticket, state);
         if (!kind) continue;
         if (!ticket.operation) {
+          const limit = ticket.maxOperations ?? this.#maxOperations;
+          if ((ticket.operationCount ?? 0) >= limit) {
+            ticket.status = 'blocked';
+            transitions++;
+            ticket.outcome ??= 'blocked';
+            ticket.error = `Operation budget exhausted (${limit}); submit a new task with an appropriate budget`;
+            ticket.updatedAt = new Date().toISOString();
+            addNotice(state, ticket.id, { code: 'OPERATION_LIMIT', message: ticket.error, quiet: false });
+            promoteQueuedFollowups(state, ticket);
+            continue;
+          }
+          ticket.operationCount = (ticket.operationCount ?? 0) + 1;
           const operation = { id: randomUUID(), kind };
           if (kind === 'followup') ticket.activeFollowup = ticket.followups.shift();
           if (kind === 'decide') {
             operation.decision = ticket.decision;
             delete ticket.decision;
           }
+          if (kind === 'start' && ticket.integrate?.length) {
+            ticket.integrationSources ??= ticket.integrate.map(from => state.tickets[from].commitPublication ?? null);
+          }
+          if (kind === 'start' && ticket.imports?.length) {
+            ticket.importSources ??= ticket.imports.map(spec => ({ ...spec, publication: state.tickets[spec.from].publication ?? null }));
+          }
           ticket.operation = operation;
         }
         jobs.push(ticket);
         if (jobs.length === available) break;
       }
-      return jobs;
+      transitions += blockDependents(state);
+      return { jobs, transitions };
     });
+    this.#finished += transitions;
+    if (transitions && !selected.length) this.#kick();
     for (const ticket of selected) {
       const work = this.#advance(ticket)
         .catch(error => { this.#backgroundError ??= error; })
@@ -353,6 +469,8 @@ export class OrchestratorEngine {
       operationId: operation.id,
       workspace: ticket.workspace.path,
       mandate: ticket.mandate,
+      ...(ticket.inputs?.length ? { inputs: ticket.inputs } : {}),
+      ...(ticket.integration ? { integration: ticket.integration } : {}),
       ...(Object.hasOwn(ticket, 'opaqueToken') ? { opaqueToken: ticket.opaqueToken } : {}),
     };
   }
@@ -360,6 +478,8 @@ export class OrchestratorEngine {
   async #advance(ticket) {
     const operation = ticket.operation;
     let result;
+    let publication;
+    let commitPublication;
     if (operation.kind === 'start' && !ticket.workspace) {
       try {
         ticket.workspace = await this.#workspaces.create(ticket.id);
@@ -370,8 +490,38 @@ export class OrchestratorEngine {
         await this.#store.update(state => { state.tickets[ticket.id].workspace = ticket.workspace; });
       }
     }
+    if (!result && operation.kind === 'start' && ticket.integrate?.length && !ticket.integration) {
+      try {
+        if (typeof this.#workspaces.integrate !== 'function') throw new Error('Git commit integration requires Git workspaces');
+        ticket.integration = await this.#workspaces.integrate(ticket.id, { operationId: operation.id, sources: ticket.integrationSources });
+        await this.#store.update(state => { state.tickets[ticket.id].integration = ticket.integration; });
+      } catch (error) { result = { ...this.#failure(error), status: 'blocked' }; }
+    }
+    if (!result && operation.kind === 'start' && ticket.imports?.length && !ticket.inputs) {
+      try {
+        ticket.inputs = await materializeImports(ticket.workspace.path, ticket.importSources);
+        await this.#store.update(state => { state.tickets[ticket.id].inputs = ticket.inputs; });
+      } catch (error) {
+        result = { ...this.#failure(error), status: 'blocked' };
+      }
+    }
     result ??= await this.#execute(ticket, operation).catch(error => this.#failure(error));
-    await this.#store.update(state => this.#commit(state, state.tickets[ticket.id], result));
+    if (result.status === 'completed' && ticket.exports?.length && !ticket.publication) {
+      try {
+        publication = await publishArtifacts(ticket.workspace.path, {
+          ticketId: ticket.id, operationId: operation.id, exports: ticket.exports,
+        });
+      } catch (error) {
+        result = { ...this.#failure(error), ...(Object.hasOwn(result, 'opaqueToken') ? { opaqueToken: result.opaqueToken } : {}) };
+      }
+    }
+    if (result.status === 'completed' && ticket.publishCommit && !ticket.commitPublication) {
+      try {
+        if (typeof this.#workspaces.captureCommit !== 'function') throw new Error('Publishing commits requires Git workspaces');
+        commitPublication = await this.#workspaces.captureCommit(ticket.id, { operationId: operation.id });
+      } catch (error) { result = { ...this.#failure(error), ...(Object.hasOwn(result, 'opaqueToken') ? { opaqueToken: result.opaqueToken } : {}) }; }
+    }
+    await this.#store.update(state => this.#commit(state, state.tickets[ticket.id], result, publication, commitPublication));
   }
 
   #failure(error) {
@@ -409,11 +559,12 @@ export class OrchestratorEngine {
     }
   }
 
-  #commit(state, ticket, result) {
+  #commit(state, ticket, result, publication, commitPublication) {
     const operation = ticket.operation.kind;
     delete ticket.operation;
     delete ticket.roleRequest;
     ticket.status = result.status;
+    ticket.updatedAt = new Date().toISOString();
     ticket.turn = ++state.turn;
     if (Object.hasOwn(result, 'opaqueToken')) ticket.opaqueToken = result.opaqueToken;
     if (Object.hasOwn(result, 'output')) ticket.output = result.output;
@@ -423,7 +574,11 @@ export class OrchestratorEngine {
       ticket.ticketModels[result.roleResult.role] = result.roleResult.model;
     }
     if (result.status === 'needs_role') ticket.roleRequest = { role: result.role, input: result.input ?? null };
-    if (result.status === 'failed') ticket.error = result.error;
+    if (result.error !== undefined) ticket.error = result.error;
+    if (result.status === 'completed') {
+      if (publication) ticket.publication = publication;
+      if (commitPublication) ticket.commitPublication = commitPublication;
+    }
     for (const notice of result.notices ?? []) addNotice(state, ticket.id, notice);
     if (!terminal.has(result.status)) return;
 

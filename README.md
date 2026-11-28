@@ -14,7 +14,55 @@ node bin/orch.mjs status
 node bin/orch.mjs checkpoint <ticket-id>
 ```
 
-`submit` and `decide` queue work. `pump` drains runnable tickets and returns when they finish or pause. Use `--root` to select a source checkout, `--store` for an explicit store file, and repeat `--runners` to add discovery locations. When omitted, discovery uses the bundled runners. Hosts accept `ORCH_ROOT`, `ORCH_STORE`, and `ORCH_RUNNERS` as defaults (`ORCH_RUNNERS` uses the OS path-list separator). Run one active host process per store file.
+`submit` and `decide` queue work. `pump` drains runnable tickets and returns when they finish or pause. Use `--root` to select a source checkout, `--store` for an explicit store file, and repeat `--runners` to add discovery locations. When omitted, discovery uses the bundled runners. Hosts accept `ORCH_ROOT`, `ORCH_STORE`, and `ORCH_RUNNERS` as defaults (`ORCH_RUNNERS` uses the OS path-list separator). Each host takes an exclusive OS-owned lease for its store file. A second local host fails with `STORE_BUSY`; use the local service and remote clients for multiple windows or sessions. Embedded callers must `await host.close()` after use.
+
+## Local scheduler service (multiple windows / MCP sessions)
+
+```sh
+# Keep this process running. It prints a loopback URL and a newly generated token.
+node bin/orch.mjs --root /path/to/source --max-concurrency 2 serve
+# In other terminals: supply ORCH_SERVICE_TOKEN from that output.
+node bin/orch.mjs --connect http://127.0.0.1:PORT message --mode new --runner simple-v3-mock --message-id msg-001 "Task A"
+node bin/orch.mjs --connect http://127.0.0.1:PORT inbox
+# Other MCP clients can use this command as a stdio proxy to the same scheduler.
+node bin/orch.mjs --connect http://127.0.0.1:PORT mcp
+```
+
+`ORCH_SERVICE_URL` is an alternative to `--connect`; `ORCH_SERVICE_TOKEN` supplies authentication. The service auto-pumps new and persisted work. Configure runners, models and role execution on the service, not the remote clients. `--port N` selects a fixed listening port. This is a foreground loopback-only service, not an installed OS daemon or a public HTTP API. See the [service guide (中文)](docs/local-service.zh-CN.md) for Windows commands, lifecycle, safety and recovery limits.
+
+## Single-user message inbox
+
+The orchestrator is the cross-task control plane; Agent Task Harness remains the single-task execution and verification plane. See [the research and architecture plan (中文)](docs/single-user-orchestration.zh-CN.md) for the boundaries and remaining work.
+
+```sh
+# Two independent tasks in the same conversation (use the real runner ID for real work).
+node bin/orch.mjs message --mode new --runner simple-v3-mock --subscription personal --message-id msg-001 "Task A"
+node bin/orch.mjs message --mode new --runner simple-v3-mock --subscription personal --message-id msg-002 "Task B"
+# Continue A explicitly, even though the conversation now points to B.
+node bin/orch.mjs message --mode followup --ticket <task-a-id> --message-id msg-003 "Extra requirement for A"
+node bin/orch.mjs --max-concurrency 2 pump
+node bin/orch.mjs inbox
+```
+
+`message` queues input; use `pump` to execute it in CLI mode. A live MCP/Cordis host auto-pumps instead. `simple-v3-mock` only echoes inputs, not real coding work.
+
+- `mode: new` always creates an independent ticket and requires `runnerId`. A supplied subscription is rebound to the new ticket.
+- `mode: followup` requires an existing open ticket selected by `ticketId` or `subscriptionKey`. Unknown or closed targets fail, rather than silently creating work. Completed tickets accept followups; failed/blocked/handback tickets do not.
+- `mode: auto` preserves the old subscription routing behavior. Without a subscription or explicit ticket, each message creates a task and needs a runner. Hosts should choose an explicit mode when they know the user's intent; the engine does not guess it with an LLM.
+- An explicit `ticketId` takes precedence over a subscription. When both are supplied, the subscription is rebound to that ticket. New tasks cannot specify `ticketId`.
+- Optional `messageId` deduplicates `routeMessage` retries in the same subscription scope (or one unscoped namespace). Reuse returns the original routing receipt even after subscription rebinding/restart; changed input with the same ID is rejected. This is ingress deduplication, **not** exactly-once external execution. Keep the entire original request stable when retrying. Receipts currently remain in the store indefinitely.
+- Followups are queued until the runner can consume them, not injected into a running role. They preserve the ticket's runner and mandate; changing a task boundary should use a new task. A followup is not a human decision.
+- `inbox` / `orch_inbox` groups small ticket summaries into `attention`, `active`, `queued`, and `done`, including dependency IDs and pending followup counts. It omits opaque tokens and large role payloads; use `status` and `checkpoint` for details. It does not mark notifications as read or push them to a UI.
+
+Set `ORCH_MAX_CONCURRENCY` (default `2`), pass `--max-concurrency N`, or supply `maxConcurrency` to `createHost` to bound simultaneous runner/role operations. This is an operation limit, not a limit on the number of queued or paused tasks. Node/Python tests use mocks and local role executors, not paid live models.
+
+## Explicit artifact handoff between DAG tasks
+
+Declare `exports: [{ name, path }]` on a producer and `imports: [{ from, artifact, to }]` on its dependent. The host snapshots completed outputs, pins their identities, verifies hashes and materializes copies in the dependent's own workspace before calling its runner. Missing outputs fail the producer; tampering or destination conflicts block the consumer instead of overwriting data. Control-only `dependsOn` edges still do not copy files or Git commits.
+
+Submit a JSON DAG with `node bin/orch.mjs goal goal.json` (or use `--connect URL goal goal.json` for the shared service). See the [handoff guide (中文)](docs/artifact-handoff.zh-CN.md) and [Harness goal example](examples/harness-artifact-goal.json). For Git-aware runners, `publishCommit: true` plus a dependent `integrate: ["producer-id"]` explicitly merges pinned clean commits in the consumer worktree before its runner starts verification. Merge conflicts block that consumer and abort the active merge; the source checkout stays untouched. This never implicitly updates the source branch.
+
+New tickets have a persistent **200-operation default budget** to stop runaway loops. Configure `ORCH_MAX_OPERATIONS`, `--max-operations`, the host option, or a task/goal's `maxOperations`. Replay of a persisted operation does not spend another slot; exhausting the limit blocks that ticket without stopping unrelated work. Inbox summaries include usage. This is not a token/currency budget or an in-flight cancellation mechanism.
 
 ## Agent Task Harness drop-in
 
@@ -28,7 +76,7 @@ After the runner requests human input, use `checkpoint` to inspect the review. U
 
 - **OpenCode V1.** Merge the local MCP snippet, copy the agents and skill into the source project, and select `orch-lead`. See the [OpenCode pack](hosts/opencode-pack/README.md).
 - **DeepSeek Harness.** Link the [Cordis bundle](hosts/dsh-bundle/README.md) to the target profile, set `ORCH_ROOT`, and call `orch_list_runners` in that profile.
-- **Other MCP clients.** Launch `node bin/orch.mjs --root /path/to/source mcp` as a stdio command. The server lists eight tools for runner discovery, task and goal submission, conversation routing, status, checkpoint, decisions and pumping.
+- **Other MCP clients.** Launch `node bin/orch.mjs --root /path/to/source mcp` as a stdio command. The server lists nine tools for runner discovery, task and goal submission, conversation routing, status, checkpoint, decisions and pumping.
 
 ## Verification
 

@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, open, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { artifactPath, materializeImports, publishArtifacts, validateExports } from '../../src/core/artifacts.mjs';
+
+async function setup(t) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'orch-artifacts-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const producer = path.join(root, 'producer');
+  const consumer = path.join(root, 'consumer');
+  await mkdir(path.join(producer, 'out', 'empty'), { recursive: true });
+  await mkdir(consumer);
+  await writeFile(path.join(producer, 'out', 'report.txt'), 'original 结果');
+  const spec = { ticketId: 'producer', operationId: 'operation-1', exports: [{ name: 'report', path: 'out' }] };
+  return { root, producer, consumer, spec };
+}
+
+const source = publication => [{ from: 'producer', artifact: 'report', to: 'inputs/report', publication }];
+
+test('portable artifact paths reject traversal runtime state ADS and Windows aliases', () => {
+  for (const value of ['', '.', '../outside', '/absolute', 'a//b', 'a/./b', 'a/../b', 'C:/abs', 'a\\b', '.git/config', 'a/.agent-orchestrator/cache', 'NUL.txt', 'a/b.', 'a/b ', 'a:b', 'a\0b']) {
+    assert.throws(() => artifactPath(value), /Unsafe/);
+  }
+  assert.equal(artifactPath('输出/nested/report.txt'), '输出/nested/report.txt');
+  assert.throws(() => validateExports([{ name: 'a', path: 'one' }, { name: 'a', path: 'two' }]), /Duplicate/);
+});
+
+test('publication snapshots are stable on replay and consumer copies do not mutate the producer', async t => {
+  const { producer, consumer, spec } = await setup(t);
+  const publication = await publishArtifacts(producer, spec);
+  await writeFile(path.join(producer, 'out', 'report.txt'), 'changed later');
+  assert.deepEqual(await publishArtifacts(producer, spec), publication);
+  const inputs = await materializeImports(consumer, source(publication));
+  assert.equal(inputs[0].publication.sha256, publication.sha256);
+  assert.equal(await readFile(path.join(consumer, 'inputs/report/report.txt'), 'utf8'), 'original 结果');
+  await materializeImports(consumer, source(publication));
+  await writeFile(path.join(consumer, 'inputs/report/report.txt'), 'consumer change');
+  assert.equal(await readFile(path.join(producer, 'out/report.txt'), 'utf8'), 'changed later');
+  await assert.rejects(materializeImports(consumer, source(publication)), /overwrite/);
+});
+
+test('hash mismatch blocks delivery before any consumer files are written', async t => {
+  const { producer, consumer, spec } = await setup(t);
+  const publication = await publishArtifacts(producer, spec);
+  await writeFile(path.join(publication.path, 'files/report/report.txt'), 'tampered');
+  await assert.rejects(materializeImports(consumer, source(publication)), /hash mismatch/);
+  await assert.rejects(readFile(path.join(consumer, 'inputs/report/report.txt')), { code: 'ENOENT' });
+  await assert.rejects(publishArtifacts(producer, spec), /hash mismatch/);
+});
+
+test('destination conflicts and overlapping file-directory imports never clobber existing content', async t => {
+  const { producer, consumer, spec } = await setup(t);
+  const publication = await publishArtifacts(producer, spec);
+  await mkdir(path.join(consumer, 'inputs/report'), { recursive: true });
+  await writeFile(path.join(consumer, 'inputs/report/report.txt'), 'keep me');
+  await assert.rejects(materializeImports(consumer, source(publication)), /overwrite/);
+  assert.equal(await readFile(path.join(consumer, 'inputs/report/report.txt'), 'utf8'), 'keep me');
+  const filePub = await publishArtifacts(producer, { ...spec, operationId: 'file-export', exports: [{ name: 'single', path: 'out/report.txt' }] });
+  await assert.rejects(materializeImports(consumer, [
+    { from: 'producer', artifact: 'single', to: 'new-file', publication: filePub },
+    { from: 'producer', artifact: 'single', to: 'new-file/child', publication: filePub },
+  ]), /parent is a file/);
+  await assert.rejects(readFile(path.join(consumer, 'new-file')), { code: 'ENOENT' });
+});
+
+test('manifest tampering and mismatched replay identity are rejected', async t => {
+  const { producer, consumer, spec } = await setup(t);
+  const publication = await publishArtifacts(producer, spec);
+  await assert.rejects(publishArtifacts(producer, { ...spec, ticketId: 'other' }), /identity mismatch/);
+  await writeFile(path.join(publication.path, 'manifest.json'), '{}');
+  await assert.rejects(materializeImports(consumer, source(publication)), /manifest hash mismatch/);
+});
+
+test('symlink exports and destination junctions cannot escape the workspace', async t => {
+  const { root, producer, consumer, spec } = await setup(t);
+  const outside = path.join(root, 'outside');
+  await mkdir(outside);
+  try { await symlink(outside, path.join(producer, 'link'), 'junction'); }
+  catch (error) { if (['EPERM', 'EACCES'].includes(error.code)) return t.skip('Host does not permit symlinks'); throw error; }
+  await assert.rejects(publishArtifacts(producer, { ...spec, exports: [{ name: 'escape', path: 'link' }] }), /Symbolic links/);
+  const publication = await publishArtifacts(producer, spec);
+  await symlink(outside, path.join(consumer, 'inputs'), 'junction');
+  await assert.rejects(materializeImports(consumer, source(publication)), /Symbolic links/);
+});
+
+test('oversized exports fail before loading the entire file', async t => {
+  const { producer, spec } = await setup(t);
+  const file = await open(path.join(producer, 'large.bin'), 'w');
+  try { await file.truncate(64 * 1024 * 1024 + 1); }
+  finally { await file.close(); }
+  await assert.rejects(publishArtifacts(producer, { ...spec, exports: [{ name: 'large', path: 'large.bin' }] }), /byte limit/);
+});

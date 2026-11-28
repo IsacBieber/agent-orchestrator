@@ -19,7 +19,7 @@ const runner = at('../../runners/simple-v3-mock/runner.manifest.json');
 const runnerId = 'simple-v3-mock';
 const names = [
   'orch_list_runners', 'orch_submit_task', 'orch_submit_goal_dag', 'orch_route_message',
-  'orch_status', 'orch_checkpoint', 'orch_decide', 'orch_pump',
+  'orch_inbox', 'orch_status', 'orch_checkpoint', 'orch_decide', 'orch_pump',
 ];
 
 async function environment(t) {
@@ -85,6 +85,7 @@ test('stdio MCP negotiates a session and exposes the complete orchestration surf
   });
   assert.equal((await tool('orch_pump', { wait: true })).drained, true);
   assert.equal((await tool('orch_status', { ticketId: ticket.id })).status, 'awaiting_human');
+  assert.equal((await tool('orch_inbox')).attention[0].id, ticket.id);
   assert.equal((await tool('orch_checkpoint', { ticketId: ticket.id })).checkpoint.echoed, '需要验收');
   await tool('orch_decide', { ticketId: ticket.id, decision: { action: 'approve' } });
   await tool('orch_pump', { wait: true });
@@ -197,4 +198,29 @@ process.stdin.on('end', () => {
   assert.equal(result.status, 'awaiting_human', result.error);
   assert.deepEqual(result.ticketModels, { gate: 'example/worker' });
   assert.deepEqual((await engine.getCheckpoint(ticket.id)).allowedDecisions, ['reject']);
+});
+
+test('CLI message ingress persists receipts and exposes a compact inbox', { timeout: 35_000 }, async t => {
+  const { root, store, runners } = await environment(t);
+  const args = ['--root', root, '--store', store, '--runners', runners, '--max-concurrency', '1'];
+  const run = async (...command) => JSON.parse((await exec(process.execPath, [cli, ...args, ...command], {
+    encoding: 'utf8', windowsHide: true, timeout: 20_000,
+  })).stdout);
+  const input = ['message', '--mode', 'new', '--runner', runnerId, '--subscription', 'thread',
+    '--message-id', 'mobile-1', 'new task'];
+  const first = await run(...input);
+  assert.deepEqual(await run(...input), first);
+  const second = await run('message', '--mode', 'new', '--runner', runnerId, '--subscription', 'thread', 'another task');
+  assert.notEqual(second.ticketId, first.ticketId);
+  await run('message', '--mode', 'followup', '--ticket', first.ticketId, 'extra requirement');
+  const inbox = await run('inbox');
+  assert.equal(inbox.maxConcurrency, 1);
+  assert.equal(inbox.counts.queued, 2);
+  assert.equal(inbox.queued.find(ticket => ticket.id === first.ticketId).pendingFollowups, 1);
+  await run('pump');
+  assert.equal((await run('inbox')).counts.done, 2);
+  for (const invalid of ['0', '-1', '1.5', 'nope']) {
+    await assert.rejects(exec(process.execPath, [cli, '--root', root, `--max-concurrency=${invalid}`, 'inbox']), /positive integer/);
+  }
+  await assert.rejects(run('message', '--mode', 'guess', '--runner', runnerId, 'bad'), /must be one of/);
 });

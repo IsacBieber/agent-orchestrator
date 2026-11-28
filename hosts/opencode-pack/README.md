@@ -10,3 +10,7 @@ This pack targets the OpenCode V1 CLI and its local MCP configuration. Use Node 
 The server runs each requested Harness role in its ticket directory via `opencode run`, using the exact model selected by the engine. The supplied role definitions return the adapter's JSON contract. The lead session uses MCP for task control.
 
 See the OpenCode references for the [V1 MCP configuration](https://opencode.ai/v1/docs/mcp-servers/), [agent files](https://opencode.ai/v1/docs/agents/) and [headless CLI](https://opencode.ai/v1/docs/cli/#run).
+
+## Multiple lead sessions
+
+Start one `orch serve` with the source root, runners and execution/model settings. Configure each lead's MCP command as `node /path/to/bin/orch.mjs --connect http://127.0.0.1:PORT mcp`, with `ORCH_SERVICE_TOKEN` in that MCP process environment. Do not pass `--root` or executor flags to a remote proxy: configure them on the service. This lets several lead sessions share the same inbox and scheduler without competing store writers. See the [local service guide](../../docs/local-service.zh-CN.md).

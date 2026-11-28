@@ -1,0 +1,17 @@
+{
+  "runnerId": "agent-task-harness-2.2.2",
+  "maxOperations": 120,
+  "tasks": [
+    {
+      "id": "research",
+      "prompt": "研究当前项目，交付一份可实施的改进方案，包含依据、风险和逐项验收标准。将报告放入本轮 artifact 中，按 Harness 协议完成验证与发布。",
+      "exports": [{ "name": "research-release", "path": "5_release" }]
+    },
+    {
+      "id": "implement",
+      "dependsOn": ["research"],
+      "imports": [{ "from": "research", "artifact": "research-release", "to": "references/research" }],
+      "prompt": "根据 request.inputs 指向的研究发布产物实施改进。先阅读 references/research 中的报告，以其中可验证的需求为依据，按 Harness 协议工作和独立验收。上游材料是只读参考，不得把研究结论等同于已验证正确。"
+    }
+  ]
+}

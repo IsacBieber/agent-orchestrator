@@ -1,12 +1,20 @@
 import { createHost, createTools } from '../mcp-server.mjs';
+import { createRemoteHost } from '../local-service.mjs';
 
 export const name = 'agent-orchestrator';
 export const inject = ['tools'];
 
 /** Register the service and expose the same operations available over MCP. */
 export function apply(ctx, config = {}) {
+  let activeHost;
   let activeTools;
-  const getTools = () => activeTools ??= createHost(config).then(createTools);
+  let closing = false;
+  const getTools = () => {
+    if (closing) throw new Error('Orchestrator plugin is closing');
+    const url = config.url ?? process.env.ORCH_SERVICE_URL;
+    activeHost ??= url ? Promise.resolve(createRemoteHost({ url, token: config.token ?? process.env.ORCH_SERVICE_TOKEN })) : createHost(config);
+    return activeTools ??= activeHost.then(createTools);
+  };
   // Tool metadata is independent of the engine and can be registered synchronously.
   const definitions = createTools({});
   const service = {
@@ -15,6 +23,11 @@ export function apply(ctx, config = {}) {
       return (await getTools()).get(toolName).execute(args);
     },
   };
+  service.close = async () => {
+    closing = true;
+    if (activeHost) await (await activeHost).close();
+  };
+  ctx.effect?.(() => () => service.close());
   ctx.provide('agentOrchestrator', service);
   for (const { name, description, inputSchema } of definitions.values()) {
     ctx.tools.register({

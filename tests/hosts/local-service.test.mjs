@@ -1,0 +1,233 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { test } from 'node:test';
+import { createHost, createTools } from '../../hosts/mcp-server.mjs';
+import { createRemoteHost, startLocalService } from '../../hosts/local-service.mjs';
+
+const cli = fileURLToPath(new URL('../../bin/orch.mjs', import.meta.url));
+const exec = promisify(execFile);
+const token = 'local-test-token-with-at-least-32-characters';
+const runnerId = 'simple-v3-mock';
+
+async function setup(t) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'orch service '));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return { root, store: path.join(root, '.agent-orchestrator', 'state.json') };
+}
+
+async function until(predicate) {
+  for (let index = 0; index < 200; index++) {
+    if (await predicate()) return;
+    await delay(25);
+  }
+  assert.fail('Timed out waiting for background work');
+}
+
+function launch(t, config) {
+  const child = spawn(process.execPath, [cli, '--root', config.root, '--store', config.store, 'serve'], {
+    windowsHide: true, stdio: 'pipe',
+    env: { ...process.env, ORCH_SERVICE_URL: '', ORCH_SERVICE_TOKEN: token },
+  });
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  const exited = once(child, 'close');
+  const lines = createInterface({ input: child.stdout });
+  const ready = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Service startup timed out')), 10_000);
+    lines.once('line', line => { clearTimeout(timer); resolve(JSON.parse(line)); });
+    void exited.then(() => { clearTimeout(timer); reject(new Error(stderr)); });
+    child.once('error', reject);
+  });
+  // A losing contender may exit before the test awaits its readiness.
+  void ready.catch(() => {});
+  t.after(async () => { if (child.exitCode === null) child.kill(); await exited; lines.close(); });
+  return { child, ready, exited };
+}
+
+test('host ownership is exclusive, canonical, released on close and on initialization errors', async t => {
+  const config = await setup(t);
+  const host = await createHost({ ...config, autoPump: false });
+  try {
+    await assert.rejects(createHost({ ...config, autoPump: false }), { code: 'STORE_BUSY' });
+    await assert.rejects(createHost({ ...config, store: path.join(config.root, '.agent-orchestrator', '..', '.agent-orchestrator', 'state.json') }), { code: 'STORE_BUSY' });
+    const queued = await host.engine.submitTask({ runnerId, prompt: 'must stay queued' });
+    await host.close();
+    await host.close();
+    await assert.rejects(host.engine.pump(), /closing/);
+    await assert.rejects(host.store.update(state => { state.turn++; }), /closed/);
+    const reopened = await createHost({ ...config, autoPump: false });
+    try { assert.equal((await reopened.engine.getTicket(queued.id)).status, 'queued'); }
+    finally { await reopened.close(); }
+    await assert.rejects(createHost({ ...config, maxConcurrency: 0 }), /positive integer/);
+    const recovered = await createHost({ ...config, autoPump: false });
+    await recovered.close();
+  } finally { await host.close(); }
+});
+
+test('loopback API authenticates all calls, rejects browser origins and invalid requests', async t => {
+  const config = await setup(t);
+  const service = await startLocalService({ ...config, token });
+  t.after(() => service.close());
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+  assert.equal((await fetch(service.url + '/health')).status, 401);
+  assert.equal((await fetch(service.url + '/health', { headers: { Authorization: 'Bearer wrong' } })).status, 401);
+  assert.equal((await fetch(service.url + '/health', { headers: { ...headers, Origin: 'https://example.test' } })).status, 401);
+  assert.deepEqual(await (await fetch(service.url + '/health', { headers })).json(), { status: 'ready' });
+  for (const body of ['not-json', '{}', JSON.stringify({ name: 'orch_submit_task', arguments: {} })]) {
+    assert.equal((await fetch(service.url + '/tools/call', { method: 'POST', headers, body })).status, 400);
+  }
+  assert.equal((await fetch(service.url + '/tools/call', { method: 'POST', headers, body: 'x'.repeat(1024 * 1024 + 1) })).status, 413);
+  const remote = createRemoteHost({ url: service.url, token });
+  const tools = createTools(remote);
+  assert.equal((await tools.get('orch_inbox').execute()).counts.queued, 0);
+  for (const url of ['https://127.0.0.1:123', 'http://example.com', 'http://127.0.0.1:12/path', 'http://user@127.0.0.1:12']) {
+    assert.throws(() => createRemoteHost({ url, token }), /Service URL/);
+  }
+  await assert.rejects(createRemoteHost({ url: service.url, token: 'wrong' }).call('orch_inbox', {}), /Unauthorized/);
+});
+
+test('multiple clients share one scheduler and preserve ingress receipts across service restarts', async t => {
+  const config = await setup(t);
+  let service = await startLocalService({ ...config, token, maxConcurrency: 1 });
+  t.after(() => service.close());
+  let remote = createRemoteHost({ url: service.url, token });
+  const message = { mode: 'new', runnerId, prompt: 'mobile retry', subscriptionKey: 'personal', messageId: 'mobile-1' };
+  const results = await Promise.all(Array.from({ length: 12 }, () => remote.call('orch_route_message', message)));
+  assert.ok(results.every(value => value.ticketId === results[0].ticketId));
+  const tickets = await Promise.all(Array.from({ length: 5 }, (_, index) => remote.call('orch_submit_task', { runnerId, prompt: `task ${index}` })));
+  await remote.call('orch_pump', { wait: true });
+  assert.equal((await remote.call('orch_inbox', {})).counts.done, 6);
+  assert.equal((await remote.call('orch_inbox', {})).maxConcurrency, 1);
+  await service.close();
+  service = await startLocalService({ ...config, token });
+  remote = createRemoteHost({ url: service.url, token });
+  assert.deepEqual(await remote.call('orch_route_message', message), results[0]);
+  assert.equal((await remote.call('orch_status', {})).tickets.length, tickets.length + 1);
+});
+
+test('two actual service processes cannot own one store; crash releases ownership and queued operations replay', { timeout: 30_000 }, async t => {
+  const config = await setup(t);
+  const seed = await createHost({ ...config, autoPump: false });
+  const ticket = await seed.engine.submitTask({ runnerId, prompt: 'resume persisted operation' });
+  await seed.store.update(state => { state.tickets[ticket.id].operation = { id: 'stable-before-crash', kind: 'start' }; });
+  await seed.close();
+  const contenders = [launch(t, config), launch(t, config)];
+  const started = await Promise.allSettled(contenders.map(value => value.ready));
+  assert.equal(started.filter(value => value.status === 'fulfilled').length, 1);
+  const winnerIndex = started.findIndex(value => value.status === 'fulfilled');
+  const winner = contenders[winnerIndex];
+  const loser = contenders[1 - winnerIndex];
+  assert.equal((await loser.exited)[0], 1);
+  const remote = createRemoteHost({ ...started[winnerIndex].value });
+  await until(async () => (await remote.call('orch_status', { ticketId: ticket.id })).status === 'completed');
+  const status = await remote.call('orch_status', { ticketId: ticket.id });
+  const record = JSON.parse(await readFile(path.join(status.workspace.path, '.agent-orchestrator', 'mock-v3.json'), 'utf8'));
+  assert.equal(record.entries[0].request.operationId, 'stable-before-crash');
+  const base = ['--connect', started[winnerIndex].value.url, '--token', token];
+  const reply = await exec(process.execPath, [cli, ...base, 'message', '--mode', 'new', '--runner', runnerId, 'from second window'], { windowsHide: true });
+  assert.equal(JSON.parse(reply.stdout).kind, 'ticket');
+  await assert.rejects(exec(process.execPath, [cli, '--root', config.root, '--store', config.store, 'pump']), /Store already owned/);
+  // Kill rather than gracefully closing: no stale PID file or lock timeout is involved.
+  await remote.call('orch_pump', { wait: true });
+  winner.child.kill('SIGKILL');
+  await winner.exited;
+  const restarted = launch(t, config);
+  const restartedRemote = createRemoteHost(await restarted.ready);
+  assert.equal((await restartedRemote.call('orch_status', {})).tickets.length, 2);
+});
+
+test('host close retains ownership until an in-flight role finishes', async t => {
+  const config = await setup(t);
+  let release;
+  let entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  const host = await createHost({ ...config, autoPump: false,
+    roleExecutor: () => { entered(); return new Promise(resolve => { release = resolve; }); },
+  });
+  const ticket = await host.engine.submitTask({ runnerId, prompt: 'slow role' });
+  await host.store.update(state => {
+    const row = state.tickets[ticket.id];
+    row.status = 'needs_role';
+    row.workspace = { path: config.root, kind: 'directory' };
+    row.roleRequest = { role: 'work', input: null };
+  });
+  await host.engine.pump();
+  await started;
+  const closing = host.close();
+  try { await assert.rejects(createHost({ ...config, autoPump: false }), { code: 'STORE_BUSY' }); }
+  finally { release({ done: true }); await closing; }
+  const reopened = await createHost({ ...config, autoPump: false });
+  await reopened.close();
+});
+
+test('MCP and Cordis can proxy the same live service without acquiring another lease', { timeout: 20_000 }, async t => {
+  const config = await setup(t);
+  const service = await startLocalService({ ...config, token });
+  t.after(() => service.close());
+  const input = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'orch_submit_task', arguments: { runnerId, prompt: 'MCP proxy task' } } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'orch_pump', arguments: { wait: true } } },
+  ];
+  const result = exec(process.execPath, [cli, '--connect', service.url, '--token', token, 'mcp'], { windowsHide: true });
+  result.child.stdin.end(input.map(value => JSON.stringify(value)).join('\n') + '\n');
+  const replies = (await result).stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(replies[1].result.structuredContent.status, 'queued');
+  assert.equal(replies[2].result.structuredContent.drained, true);
+  const { apply } = await import('../../hosts/dsh-bundle/index.js');
+  let registered;
+  let cleanup;
+  apply({
+    provide(_name, value) { registered = value; },
+    tools: { register() {} },
+    effect(effect) { cleanup = effect(); },
+  }, { url: service.url, token });
+  assert.equal((await registered.call('orch_inbox', {})).counts.done, 1);
+  await cleanup();
+  await assert.rejects(registered.call('orch_inbox', {}), /closing/);
+  // Disconnecting either proxy must not shut down the shared scheduler.
+  assert.equal((await createRemoteHost({ url: service.url, token }).call('orch_inbox', {})).counts.done, 1);
+});
+
+test('failed service bind releases ownership without executing queued tasks', async t => {
+  const config = await setup(t);
+  const occupied = await startLocalService({ ...config, token });
+  t.after(() => occupied.close());
+  const other = await setup(t);
+  const seed = await createHost({ ...other, autoPump: false });
+  const ticket = await seed.engine.submitTask({ runnerId, prompt: 'do not execute on failed startup' });
+  await seed.close();
+  await assert.rejects(startLocalService({ ...other, token, port: Number(new URL(occupied.url).port) }), { code: 'EADDRINUSE' });
+  const recovered = await createHost({ ...other, autoPump: false });
+  try { assert.equal((await recovered.engine.getTicket(ticket.id)).status, 'queued'); }
+  finally { await recovered.close(); }
+});
+
+
+test('CLI submits an artifact goal file through the shared service', async t => {
+  const config = await setup(t);
+  await writeFile(path.join(config.root, 'seed.txt'), 'input artifact');
+  const service = await startLocalService({ ...config, token });
+  t.after(() => service.close());
+  const file = path.join(config.root, 'goal.json');
+  await writeFile(file, JSON.stringify({ runnerId, tasks: [
+    { id: 'a', prompt: 'publish seed', exports: [{ name: 'seed', path: 'seed.txt' }] },
+    { id: 'b', prompt: 'read seed', dependsOn: ['a'], imports: [{ from: 'a', artifact: 'seed', to: 'inputs/seed.txt' }] },
+  ] }));
+  const output = await exec(process.execPath, [cli, '--connect', service.url, '--token', token, 'goal', file], { windowsHide: true });
+  const goal = JSON.parse(output.stdout);
+  const remote = createRemoteHost({ url: service.url, token });
+  await remote.call('orch_pump', { wait: true });
+  assert.equal((await remote.call('orch_status', { goalId: goal.id })).status, 'completed');
+  const consumer = await remote.call('orch_status', { ticketId: goal.ticketIds.b });
+  assert.equal(await readFile(path.join(consumer.workspace.path, 'inputs/seed.txt'), 'utf8'), 'input artifact');
+});

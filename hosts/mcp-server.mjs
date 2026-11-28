@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { acquireStoreLease } from '../src/core/store-lease.mjs';
 import {
   AtomicFileStore, createWorkspaceManager, OrchestratorEngine, RoleRouter, RunnerRegistry,
 } from '../src/index.mjs';
@@ -14,7 +15,10 @@ const flag = { type: 'boolean' };
 const schema = (properties = {}, required = []) => ({
   type: 'object', properties, required, additionalProperties: false,
 });
-const task = { prompt: text, runnerId: text, mandate: {} };
+const task = { prompt: text, runnerId: text, mandate: {},
+  maxOperations: { type: 'number' }, publishCommit: flag,
+  exports: { type: 'array', items: schema({ name: text, path: text }, ['name', 'path']) },
+};
 
 function execute(command, args, input, { cwd, env } = {}) {
   return new Promise((resolve, reject) => {
@@ -78,7 +82,8 @@ export async function createHost({
   models = process.env.ORCH_MODELS?.split(',').map(model => model.trim()),
   policies, roleExecutor, roleCommand = process.env.ORCH_ROLE_COMMAND && JSON.parse(process.env.ORCH_ROLE_COMMAND),
   opencode = process.env.ORCH_OPENCODE,
-  autoPump = true,
+  autoPump = true, maxConcurrency = Number(process.env.ORCH_MAX_CONCURRENCY ?? 2),
+  maxOperations = Number(process.env.ORCH_MAX_OPERATIONS ?? 200),
 } = {}) {
   const [registry, workspaceManager] = await Promise.all([
     RunnerRegistry.discover(runners), createWorkspaceManager(root),
@@ -90,22 +95,65 @@ export async function createHost({
   if (!roleExecutor && (roleCommand || opencode) && !models) {
     throw new Error('Set ORCH_MODELS or --models when using a role process');
   }
-  const store = new AtomicFileStore(storePath);
-  const engine = new OrchestratorEngine({
-    store, registry, workspaceManager, autoPump,
-    roleRouter: new RoleRouter({ models: models ?? ['unconfigured'], policies }),
-    roleExecutor: roleExecutor ?? (roleCommand ? async request => {
-      const [program, ...args] = roleCommand;
-      return JSON.parse(await execute(program, args, JSON.stringify(request) + '\n', { cwd: request.workspace }));
-    } : opencode ? openCodeExecutor(opencode) : async ({ role }) => {
-      throw new Error(`No executor configured for ${role}. Set ORCH_ROLE_COMMAND or ORCH_OPENCODE`);
-    }),
-  });
-  return { engine, registry, store, workspaceManager };
+  const lease = await acquireStoreLease(storePath);
+  try {
+    let writable = true;
+    const store = new AtomicFileStore(lease.file, { assertWritable() {
+      if (!writable) throw new Error('Host store is closed');
+    } });
+    const engine = new OrchestratorEngine({
+      store, registry, workspaceManager, autoPump, maxConcurrency, maxOperations,
+      roleRouter: new RoleRouter({ models: models ?? ['unconfigured'], policies }),
+      roleExecutor: roleExecutor ?? (roleCommand ? async request => {
+        const [program, ...args] = roleCommand;
+        return JSON.parse(await execute(program, args, JSON.stringify(request) + '\n', { cwd: request.workspace }));
+      } : opencode ? openCodeExecutor(opencode) : async ({ role }) => {
+        throw new Error(`No executor configured for ${role}. Set ORCH_ROLE_COMMAND or ORCH_OPENCODE`);
+      }),
+    });
+    let closing = false;
+    const calls = new Set();
+    const run = action => {
+      if (closing) return Promise.reject(new Error('Host is closing'));
+      const call = Promise.resolve().then(action);
+      calls.add(call);
+      void call.finally(() => calls.delete(call)).catch(() => {});
+      return call;
+    };
+    // Bind methods to the actual instance so private engine fields stay private.
+    const publicEngine = new Proxy(engine, { get(target, key) {
+      const value = Reflect.get(target, key);
+      return typeof value === 'function' ? (...args) => run(() => value.apply(target, args)) : value;
+    } });
+    let closed;
+    return { engine: publicEngine, registry, store, workspaceManager,
+      close({ drain = autoPump } = {}) {
+        if (closed) return closed;
+        closing = true;
+        closed = (async () => {
+          await Promise.allSettled([...calls]);
+          // Keep ownership while runners/roles are still executing. Paused tickets remain persisted.
+          try {
+            if (drain) await engine.waitForIdle();
+          } finally {
+            await engine.stop();
+            writable = false;
+            await store.flush();
+            await lease.release();
+          }
+        })();
+        return closed;
+      },
+    };
+  } catch (error) {
+    await lease.release();
+    throw error;
+  }
 }
 
 function validate(value, rule, label) {
   const { type } = rule;
+  if (rule.enum && !rule.enum.includes(value)) throw new TypeError(`${label} must be one of ${rule.enum.join(', ')}`);
   if (type === 'object') {
     if (!object(value)) throw new TypeError(`${label} must be an object`);
     for (const key of rule.required ?? []) {
@@ -127,14 +175,14 @@ function validate(value, rule, label) {
 }
 
 /** Share the same tool contract between CLI, MCP and Cordis. */
-export function createTools({ engine, registry, store }) {
+export function createTools({ engine, registry, store, call }) {
   const tools = new Map();
   function register(name, description, inputSchema, handler) {
     tools.set(name, {
       name, description, inputSchema,
       execute(args = {}) {
         validate(args, inputSchema, 'arguments');
-        return handler(args);
+        return call ? call(name, args) : handler(args);
       },
     });
   }
@@ -142,11 +190,17 @@ export function createTools({ engine, registry, store }) {
   register('orch_submit_task', 'Queue a single task ticket.', schema({ ...task, subscriptionKey: text }, ['prompt', 'runnerId']),
     args => engine.submitTask(args));
   register('orch_submit_goal_dag', 'Queue a goal with task dependencies.', schema({
-    runnerId: text, mandate: {},
-    tasks: { type: 'array', items: schema({ ...task, id: text, dependsOn: { type: 'array', items: text } }, ['id', 'prompt']) },
+    runnerId: text, mandate: {}, maxOperations: { type: 'number' },
+    tasks: { type: 'array', items: schema({ ...task, id: text, dependsOn: { type: 'array', items: text },
+      integrate: { type: 'array', items: text },
+      imports: { type: 'array', items: schema({ from: text, artifact: text, to: text }, ['from', 'artifact', 'to']) },
+    }, ['id', 'prompt']) },
   }, ['tasks']), args => engine.submitGoalDag(args));
   register('orch_route_message', 'Route input to a subscribed ticket or create a new ticket.',
-    schema({ ...task, subscriptionKey: text }, ['prompt']), args => engine.routeMessage(args));
+    schema({ ...task, subscriptionKey: text, ticketId: text, messageId: text,
+      mode: { type: 'string', enum: ['auto', 'new', 'followup'] } }, ['prompt']), args => engine.routeMessage(args));
+  register('orch_inbox', 'Summarize attention, active, queued and completed tickets without runner payloads.',
+    schema(), () => engine.getInbox());
   register('orch_status', 'Inspect one ticket, one goal, or the current ticket and goal lists.',
     schema({ ticketId: text, goalId: text }), async ({ ticketId, goalId }) => {
       if (ticketId && goalId) throw new TypeError('Supply at most one of ticketId or goalId');
@@ -243,7 +297,8 @@ export async function serveMcp(host, { input = process.stdin, output = process.s
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    await serveMcp(await createHost());
+    const host = await createHost();
+    try { await serveMcp(host); } finally { await host.close(); }
   } catch (error) {
     process.stderr.write(`${error.message}\n`);
     process.exitCode = 1;

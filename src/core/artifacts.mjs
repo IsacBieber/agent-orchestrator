@@ -1,0 +1,191 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+const maxFiles = 1000;
+const maxBytes = 64 * 1024 * 1024;
+const fail = message => Object.assign(new Error(message), { code: 'ARTIFACT_INVALID' });
+
+/** Portable relative paths only: no traversal, runtime state, Windows aliases or ADS. */
+export function artifactPath(value) {
+  if (typeof value !== 'string' || !value || value.length > 240 || value.split('/').some(part =>
+    !part || part === '.' || part === '..' || /[\\\x00-\x1f:*?"<>|]/.test(part) || /[. ]$/.test(part) ||
+    /^(\.git|\.agent-orchestrator)$/i.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part))) {
+    throw fail(`Unsafe artifact path: ${value}`);
+  }
+  return value;
+}
+
+export function artifactName(value) {
+  if (typeof value !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(value)) throw fail('Artifact name must be lowercase ASCII, starting with a letter');
+  return value;
+}
+
+export function validateExports(exports = []) {
+  if (!Array.isArray(exports) || exports.length > 32) throw fail('Exports must be an array with at most 32 entries');
+  const names = new Set();
+  return exports.map(item => {
+    if (!item || Object.keys(item).some(key => !['name', 'path'].includes(key))) throw fail('Invalid export');
+    const name = artifactName(item.name);
+    if (names.has(name)) throw fail(`Duplicate export: ${name}`);
+    names.add(name);
+    return { name, path: artifactPath(item.path) };
+  });
+}
+
+async function info(file) {
+  try { return await lstat(file); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
+// Check every existing path component; never follow a symlink or junction.
+async function safeTarget(root, relative) {
+  let current = root;
+  if (!(await lstat(current)).isDirectory() || (await lstat(current)).isSymbolicLink()) throw fail('Unsafe workspace root');
+  for (const part of relative.split('/')) {
+    current = path.join(current, part);
+    const entry = await info(current);
+    if (entry?.isSymbolicLink()) throw fail(`Symbolic links are not artifact inputs: ${relative}`);
+  }
+  return current;
+}
+
+async function collect(root, relative, budget, files, prefix = '') {
+  const file = await safeTarget(root, relative);
+  const entry = await lstat(file);
+  if (++budget.entries > maxFiles) throw fail('Artifact entry limit exceeded');
+  if (entry.isDirectory()) {
+    files.push({ path: prefix, kind: 'directory' });
+    const children = (await readdir(file)).sort();
+    for (const child of children) {
+      artifactPath(child);
+      await collect(root, `${relative}/${child}`, budget, files, prefix ? `${prefix}/${child}` : child);
+    }
+  } else if (entry.isFile()) {
+    if ((budget.bytes += entry.size) > maxBytes) throw fail('Artifact byte limit exceeded');
+    const bytes = await readFile(file);
+    if (bytes.length !== entry.size) throw fail('Artifact changed during publication');
+    files.push({ path: prefix, kind: 'file', size: bytes.length, sha256: hash(bytes), bytes });
+  } else throw fail(`Unsupported artifact entry: ${relative}`);
+}
+
+async function loadPublication(publication) {
+  const bytes = await readFile(await safeTarget(publication.path, 'manifest.json'));
+  if (hash(bytes) !== publication.sha256) throw fail('Artifact manifest hash mismatch');
+  const manifest = JSON.parse(bytes);
+  if (manifest.ticketId !== publication.ticketId || manifest.operationId !== publication.operationId || manifest.version !== 1) throw fail('Artifact identity mismatch');
+  return manifest;
+}
+
+/** Publish an operation-bound snapshot before exposing a completed dependency. */
+export async function publishArtifacts(workspace, { ticketId, operationId, exports }) {
+  exports = validateExports(exports);
+  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(operationId)) throw fail('Invalid publication operation ID');
+  const base = await safeTarget(workspace, '.agent-orchestrator');
+  await mkdir(base, { recursive: true });
+  const exportBase = await safeTarget(base, 'exports');
+  await mkdir(exportBase, { recursive: true });
+  const destination = await safeTarget(exportBase, operationId);
+  if (await info(destination)) {
+    const bytes = await readFile(await safeTarget(destination, 'manifest.json'));
+    const manifest = JSON.parse(bytes);
+    if (manifest.ticketId !== ticketId || manifest.operationId !== operationId || JSON.stringify(manifest.exports) !== JSON.stringify(exports)) throw fail('Publication replay identity mismatch');
+    const publication = { path: destination, sha256: hash(bytes), ticketId, operationId };
+    await verifyPublication(publication);
+    return publication;
+  }
+  const stage = await mkdtemp(path.join(exportBase, '.stage-'));
+  try {
+    const budget = { entries: 0, bytes: 0 };
+    const artifacts = [];
+    for (const spec of exports) {
+      const files = [];
+      await collect(workspace, spec.path, budget, files);
+      const names = files.map(entry => entry.path.toLowerCase());
+      if (new Set(names).size !== names.length) throw fail('Artifact paths collide on case-insensitive filesystems');
+      for (const entry of files) {
+        const target = path.join(stage, 'files', spec.name, entry.path);
+        if (entry.kind === 'directory') await mkdir(target, { recursive: true });
+        else {
+          await mkdir(path.dirname(target), { recursive: true });
+          await writeFile(target, entry.bytes, { flag: 'wx' });
+        }
+      }
+      artifacts.push({ name: spec.name, files: files.map(({ bytes, ...entry }) => entry) });
+    }
+    const bytes = Buffer.from(JSON.stringify({ version: 1, ticketId, operationId, exports, artifacts }));
+    await writeFile(path.join(stage, 'manifest.json'), bytes, { flag: 'wx' });
+    await rename(stage, destination);
+    return { path: destination, sha256: hash(bytes), ticketId, operationId };
+  } finally { await rm(stage, { force: true, recursive: true }); }
+}
+
+async function verifyPublication(publication) {
+  const manifest = await loadPublication(publication);
+  for (const artifact of manifest.artifacts) {
+    artifactName(artifact.name);
+    for (const entry of artifact.files) {
+      if (entry.path) artifactPath(entry.path);
+      const target = await safeTarget(publication.path, `files/${artifact.name}${entry.path ? '/' + entry.path : ''}`);
+      const stat = await lstat(target);
+      if (entry.kind === 'directory' ? !stat.isDirectory() : !stat.isFile()) throw fail('Artifact entry kind mismatch');
+      if (entry.kind === 'file' && (stat.size !== entry.size || hash(await readFile(target)) !== entry.sha256)) throw fail('Artifact content hash mismatch');
+    }
+  }
+  return manifest;
+}
+
+/** Verified copy-on-input. Never overwrite differing files or modify the producer workspace. */
+export async function materializeImports(workspace, sources) {
+  const plan = new Map();
+  const inputs = [];
+  const verified = new Map();
+  const budget = { entries: 0, bytes: 0 };
+  for (const source of sources) {
+    if (!source.publication) throw fail(`Dependency ${source.from} has no published artifacts`);
+    const identity = JSON.stringify(source.publication);
+    if (!verified.has(identity)) verified.set(identity, await verifyPublication(source.publication));
+    const manifest = verified.get(identity);
+    const artifact = manifest.artifacts.find(item => item.name === source.artifact);
+    if (!artifact) throw fail(`Unknown published artifact: ${source.artifact}`);
+    for (const entry of artifact.files) {
+      const relative = artifactPath(source.to + (entry.path ? '/' + entry.path : ''));
+      const key = relative.toLowerCase(); // portable collision semantics, even on case-sensitive systems
+      const previous = plan.get(key);
+      if (previous && (previous.kind !== entry.kind || previous.sha256 !== entry.sha256 || previous.relative !== relative)) throw fail(`Conflicting imports: ${relative}`);
+      if (++budget.entries > maxFiles || (budget.bytes += entry.size ?? 0) > maxBytes) throw fail('Import size limit exceeded');
+      const src = await safeTarget(source.publication.path, `files/${source.artifact}${entry.path ? '/' + entry.path : ''}`);
+      plan.set(key, { ...entry, relative, bytes: entry.kind === 'file' ? await readFile(src) : null });
+    }
+    inputs.push({ from: source.from, artifact: source.artifact, path: path.join(workspace, source.to), publication: source.publication });
+  }
+  // Complete preflight before writing any imported file.
+  for (const entry of plan.values()) {
+    const parts = entry.relative.split('/');
+    for (let count = 1; count < parts.length; count++) {
+      const ancestor = parts.slice(0, count).join('/');
+      if (plan.get(ancestor.toLowerCase())?.kind === 'file') throw fail(`Import parent is a file: ${ancestor}`);
+      const stat = await info(await safeTarget(workspace, ancestor));
+      if (stat && !stat.isDirectory()) throw fail(`Import parent is not a directory: ${ancestor}`);
+    }
+    const target = await safeTarget(workspace, entry.relative);
+    const existing = await info(target);
+    if (existing && (entry.kind === 'directory' ? !existing.isDirectory() :
+      !existing.isFile() || hash(await readFile(target)) !== entry.sha256)) throw fail(`Import would overwrite existing content: ${entry.relative}`);
+    if (entry.kind === 'file' && hash(entry.bytes) !== entry.sha256) throw fail('Artifact changed while reading');
+  }
+  for (const entry of plan.values()) {
+    const target = await safeTarget(workspace, entry.relative);
+    if (entry.kind === 'directory') await mkdir(target, { recursive: true });
+    else if (!(await info(target))) {
+      await mkdir(path.dirname(target), { recursive: true });
+      const temp = path.join(path.dirname(target), `.input-${randomUUID()}.tmp`);
+      try {
+        await writeFile(temp, entry.bytes, { flag: 'wx' });
+        await rename(temp, target);
+      } finally { await rm(temp, { force: true }); }
+    }
+  }
+  return inputs;
+}

@@ -1,20 +1,32 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
+import { readFile } from 'node:fs/promises';
 import { createHost, createTools, serveMcp } from '../hosts/mcp-server.mjs';
+import { createRemoteHost, startLocalService } from '../hosts/local-service.mjs';
 
 const usage = `Usage: orch [options] <command>
 
 Options:
+  --connect URL               Send commands to a running loopback service
+  --token TOKEN               Service token (or ORCH_SERVICE_TOKEN)
+  --port N                    Listening port for serve (default: random available port)
   --root PATH                 Source checkout or directory
   --store PATH                Engine store file
   --runners PATH              Runner directory or manifest (repeatable)
   --models ID,ID               Ordered role model pool
   --role-command JSON          Role executable and arguments as a JSON array
+  --max-operations N          Per-ticket operation budget (default 200)
+  --max-concurrency N         Maximum simultaneous runner / role operations (default 2)
   --opencode EXECUTABLE        Use an OpenCode V1 executable for roles
 
 Commands:
+  serve                       Run the scheduler until SIGINT / SIGTERM
   runners
   submit [--runner RUNNER] [--mandate JSON] [--subscription KEY] <prompt>
+  message [--mode auto|new|followup] [--ticket ID] [--subscription KEY]
+          [--message-id ID] [--runner RUNNER] [--mandate JSON] <prompt>
+  goal <goal.json>            Queue a DAG with explicit artifact imports / exports
+  inbox
   status [ticket-id | --goal goal-id]
   checkpoint <ticket-id>
   decide <ticket-id> <approve|reject> [feedback]  (or pass a JSON decision)
@@ -25,6 +37,9 @@ async function main() {
   const { values, positionals: [command, ...args] } = parseArgs({
     allowPositionals: true,
     options: {
+      connect: { type: 'string' },
+      token: { type: 'string' },
+      port: { type: 'string' },
       root: { type: 'string' },
       store: { type: 'string' },
       runners: { type: 'string', multiple: true },
@@ -35,6 +50,11 @@ async function main() {
       mandate: { type: 'string' },
       subscription: { type: 'string' },
       goal: { type: 'string' },
+      mode: { type: 'string' },
+      ticket: { type: 'string' },
+      'message-id': { type: 'string' },
+      'max-concurrency': { type: 'string' },
+      'max-operations': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -42,71 +62,122 @@ async function main() {
     process.stdout.write(usage + '\n');
     return;
   }
-  const commandOptions = { submit: ['runner', 'mandate', 'subscription'], status: ['goal'] };
-  for (const name of ['runner', 'mandate', 'subscription', 'goal']) {
+  const commandOptions = { submit: ['runner', 'mandate', 'subscription'], status: ['goal'],
+    message: ['runner', 'mandate', 'subscription', 'mode', 'ticket', 'message-id'] };
+  for (const name of ['runner', 'mandate', 'subscription', 'goal', 'mode', 'ticket', 'message-id']) {
     if (values[name] !== undefined && !commandOptions[command]?.includes(name)) {
       throw new Error(`--${name} is invalid for ${command}`);
     }
   }
-  const host = await createHost({
+  const url = values.connect ?? process.env.ORCH_SERVICE_URL;
+  if (values.port !== undefined && command !== 'serve') throw new Error('--port is only valid for serve');
+  if (command === 'serve' && url) throw new Error('serve cannot use --connect / ORCH_SERVICE_URL');
+  if (url && ['root', 'store', 'runners', 'models', 'role-command', 'opencode', 'max-concurrency', 'max-operations'].some(key => values[key] !== undefined)) {
+    throw new Error('Remote commands cannot configure the service root, store, runners or execution policy');
+  }
+  const options = {
     root: values.root, store: values.store, runners: values.runners,
     models: values.models?.split(',').map(model => model.trim()),
     roleCommand: values['role-command'] === undefined ? undefined : JSON.parse(values['role-command']),
+    ...(values['max-concurrency'] === undefined ? {} : { maxConcurrency: Number(values['max-concurrency']) }),
+    ...(values['max-operations'] === undefined ? {} : { maxOperations: Number(values['max-operations']) }),
     opencode: values.opencode, autoPump: command === 'mcp',
-  });
-  const tools = createTools(host);
-  const run = (name, args) => tools.get(`orch_${name}`).execute(args);
-  const arity = (min, max = min) => {
-    if (args.length < min || args.length > max) throw new Error(`Invalid arguments for ${command}. See orch --help`);
   };
-  let result;
-  switch (command) {
-    case 'runners':
-      arity(0);
-      result = await run('list_runners');
-      break;
-    case 'submit': {
-      const runnerId = values.runner ?? args.shift();
-      arity(1, Infinity);
-      result = await run('submit_task', {
-        runnerId, prompt: args.join(' '),
-        ...(values.mandate === undefined ? {} : { mandate: JSON.parse(values.mandate) }),
-        ...(values.subscription === undefined ? {} : { subscriptionKey: values.subscription }),
-      });
-      break;
-    }
-    case 'status':
-      arity(0, 1);
-      result = await run('status', {
-        ...(args.length ? { ticketId: args[0] } : {}),
-        ...(values.goal === undefined ? {} : { goalId: values.goal }),
-      });
-      break;
-    case 'checkpoint':
-      arity(1);
-      result = await run('checkpoint', { ticketId: args[0] });
-      break;
-    case 'decide': {
-      arity(2, Infinity);
-      const [ticketId, action, ...feedback] = args;
-      const decision = feedback.length || !action.trimStart().startsWith('{')
-        ? { action, ...(feedback.length ? { feedback: feedback.join(' ') } : {}) }
-        : JSON.parse(action);
-      result = await run('decide', { ticketId, decision });
-      break;
-    }
-    case 'pump':
-      arity(0);
-      result = await run('pump', { wait: true });
-      break;
-    case 'mcp':
-      arity(0);
-      await serveMcp(host);
-      return;
-    default:
-      throw new Error(`Unknown command: ${command}. See orch --help`);
+  if (command === 'serve') {
+    if (args.length) throw new Error('serve takes no positional arguments');
+    const service = await startLocalService({ ...options,
+      port: values.port === undefined ? 0 : Number(values.port),
+      ...((values.token ?? process.env.ORCH_SERVICE_TOKEN) === undefined ? {} : { token: values.token ?? process.env.ORCH_SERVICE_TOKEN }),
+    });
+    process.stdout.write(JSON.stringify({ url: service.url, token: service.token }) + '\n');
+    await new Promise(resolve => {
+      const stop = () => {
+        process.removeListener('SIGINT', stop);
+        process.removeListener('SIGTERM', stop);
+        resolve();
+      };
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+    });
+    await service.close();
+    return;
   }
-  process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+  const host = url ? createRemoteHost({ url, token: values.token ?? process.env.ORCH_SERVICE_TOKEN }) : await createHost(options);
+  try {
+    const tools = createTools(host);
+    const run = (name, args) => tools.get(`orch_${name}`).execute(args);
+    const arity = (min, max = min) => {
+      if (args.length < min || args.length > max) throw new Error(`Invalid arguments for ${command}. See orch --help`);
+    };
+    let result;
+    switch (command) {
+      case 'runners':
+        arity(0);
+        result = await run('list_runners');
+        break;
+      case 'submit': {
+        const runnerId = values.runner ?? args.shift();
+        arity(1, Infinity);
+        result = await run('submit_task', {
+          runnerId, prompt: args.join(' '),
+          ...(values.mandate === undefined ? {} : { mandate: JSON.parse(values.mandate) }),
+          ...(values.subscription === undefined ? {} : { subscriptionKey: values.subscription }),
+        });
+        break;
+      }
+      case 'message':
+        arity(1, Infinity);
+        result = await run('route_message', {
+          prompt: args.join(' '),
+          ...(values.runner === undefined ? {} : { runnerId: values.runner }),
+          ...(values.mandate === undefined ? {} : { mandate: JSON.parse(values.mandate) }),
+          ...(values.subscription === undefined ? {} : { subscriptionKey: values.subscription }),
+          ...(values.ticket === undefined ? {} : { ticketId: values.ticket }),
+          ...(values.mode === undefined ? {} : { mode: values.mode }),
+          ...(values['message-id'] === undefined ? {} : { messageId: values['message-id'] }),
+        });
+        break;
+      case 'goal':
+        arity(1);
+        result = await run('submit_goal_dag', JSON.parse(await readFile(args[0], 'utf8')));
+        break;
+      case 'inbox':
+        arity(0);
+        result = await run('inbox');
+        break;
+      case 'status':
+        arity(0, 1);
+        result = await run('status', {
+          ...(args.length ? { ticketId: args[0] } : {}),
+          ...(values.goal === undefined ? {} : { goalId: values.goal }),
+        });
+        break;
+      case 'checkpoint':
+        arity(1);
+        result = await run('checkpoint', { ticketId: args[0] });
+        break;
+      case 'decide': {
+        arity(2, Infinity);
+        const [ticketId, action, ...feedback] = args;
+        const decision = feedback.length || !action.trimStart().startsWith('{')
+          ? { action, ...(feedback.length ? { feedback: feedback.join(' ') } : {}) }
+          : JSON.parse(action);
+        result = await run('decide', { ticketId, decision });
+        break;
+      }
+      case 'pump':
+        arity(0);
+        result = await run('pump', { wait: true });
+        break;
+      case 'mcp':
+        arity(0);
+        await serveMcp(host);
+        return;
+      default:
+        throw new Error(`Unknown command: ${command}. See orch --help`);
+    }
+    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+  } finally { await host.close(); }
 }
 
 try {

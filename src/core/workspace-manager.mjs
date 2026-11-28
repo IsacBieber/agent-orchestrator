@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
+import { replaceFile } from './atomic-file.mjs';
 import { execFile } from 'node:child_process';
-import { copyFile, lstat, mkdir, mkdtemp, readdir, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -91,6 +93,113 @@ export class GitWorktreeManager {
       }
       return (await git(this.#root, 'rev-parse', 'HEAD')).stdout.trim();
     });
+  }
+
+  /** Freeze a clean, committed producer HEAD for DAG integration. */
+  captureCommit(id, { operationId }) {
+    return this.#run(async () => {
+      const workspace = this.#workspace(id);
+      if (!(await this.#isRegistered(workspace))) throw new Error(`No worktree for ticket ${id}`);
+      const file = await this.#journal(workspace, 'commits', operationId);
+      const existing = await this.#readJournal(file);
+      if (existing) {
+        if (existing.ticketId !== id || existing.operationId !== operationId) throw new Error('Commit publication identity mismatch');
+        await this.#verifyCommit(existing.commit);
+        return existing;
+      }
+      await this.#requireClean(workspace.path);
+      const commit = (await git(workspace.path, 'rev-parse', 'HEAD')).stdout.trim();
+      const publication = { kind: 'git-commit', ticketId: id, operationId, commit };
+      await this.#writeJournal(file, publication);
+      return publication;
+    });
+  }
+
+  /** Serial, replayable integration into the consumer worktree only. Never touch source HEAD. */
+  integrate(id, { operationId, sources }) {
+    return this.#run(async () => {
+      const workspace = this.#workspace(id);
+      if (!(await this.#isRegistered(workspace))) throw new Error(`No worktree for ticket ${id}`);
+      if (!sources.length || sources.some(source => !source || source.kind !== 'git-commit')) throw new Error('Dependency has no published Git commit');
+      for (const source of sources) await this.#verifyCommit(source.commit);
+      const file = await this.#journal(workspace, 'integrations', operationId);
+      let journal = await this.#readJournal(file);
+      if (journal && (journal.ticketId !== id || journal.operationId !== operationId || JSON.stringify(journal.sources) !== JSON.stringify(sources))) {
+        throw new Error('Integration replay identity mismatch');
+      }
+      await this.#requireClean(workspace.path);
+      const head = (await git(workspace.path, 'rev-parse', 'HEAD')).stdout.trim();
+      if (journal?.result) {
+        if (head !== journal.result.commit) throw new Error('Integration workspace HEAD changed after preparation');
+        return journal.result;
+      }
+      if (!journal) {
+        journal = { ticketId: id, operationId, sources, baseCommit: head };
+        await this.#writeJournal(file, journal);
+      }
+      for (const source of sources) {
+        const included = await git(workspace.path, 'merge-base', '--is-ancestor', source.commit, 'HEAD').then(() => true, error => {
+          if (error.code === 1) return false;
+          throw error;
+        });
+        if (included) continue;
+        try {
+          await git(workspace.path, '-c', 'user.name=Agent Orchestrator', '-c', 'user.email=orchestrator@localhost',
+            '-c', 'commit.gpgsign=false', 'merge', '--no-ff', '--no-edit', source.commit);
+        } catch (error) {
+          const merging = await git(workspace.path, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD').then(() => true, () => false);
+          if (merging) {
+            const conflicts = (await git(workspace.path, 'diff', '--name-only', '--diff-filter=U')).stdout.trim();
+            try { await git(workspace.path, 'merge', '--abort'); }
+            catch (abortError) { throw new AggregateError([error, abortError], 'Integration failed and merge could not be aborted; worktree retained'); }
+            throw Object.assign(new Error(`Integration conflict from ${source.ticketId}: ${conflicts || error.message.slice(0, 1500)}`), { code: 'INTEGRATION_CONFLICT' });
+          }
+          throw error;
+        }
+      }
+      await this.#requireClean(workspace.path);
+      journal.result = { operationId, baseCommit: journal.baseCommit, commit: (await git(workspace.path, 'rev-parse', 'HEAD')).stdout.trim(), sources };
+      await this.#writeJournal(file, journal);
+      return journal.result;
+    });
+  }
+
+  async #verifyCommit(commit) {
+    if (typeof commit !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new Error('Invalid published commit SHA');
+    await git(this.#root, 'cat-file', '-e', `${commit}^{commit}`);
+  }
+
+  async #requireClean(root) {
+    const dirty = (await git(root, 'status', '--porcelain', '--untracked-files=all', '--', '.', ':(top,exclude).agent-orchestrator')).stdout;
+    const merging = await git(root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD').then(() => true, error => {
+      if (error.code === 1) return false;
+      throw error;
+    });
+    if (dirty || merging) throw new Error('Git handoff requires a clean committed worktree with no merge in progress');
+  }
+
+  async #journal(workspace, kind, operationId) {
+    if (typeof operationId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(operationId)) throw new Error('Invalid integration operation ID');
+    let target = workspace.path;
+    for (const part of [runtimeDir, kind, `${operationId}.json`]) {
+      target = path.join(target, part);
+      if ((await fileInfo(target))?.isSymbolicLink()) throw new Error('Git handoff journal path contains a symbolic link');
+    }
+    return target;
+  }
+
+  async #readJournal(file) {
+    try { return JSON.parse(await readFile(file, 'utf8')); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+
+  async #writeJournal(file, value) {
+    await mkdir(path.dirname(file), { recursive: true });
+    const temp = `${file}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temp, JSON.stringify(value), { flag: 'wx' });
+      await replaceFile(temp, file);
+    } finally { await rm(temp, { force: true }); }
   }
 
   /** Remove a clean worktree. The ticket branch remains available. */

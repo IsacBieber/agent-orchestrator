@@ -1,6 +1,6 @@
 # DeepSeek Harness Cordis bundle
 
-This bundle targets DSH `>=0.2.1-rc.3 <0.3.0`. It provides the `agentOrchestrator` service and registers the same eight `orch_*` tools as the stdio host.
+This bundle targets DSH `>=0.2.1-rc.3 <0.3.0`. It provides the `agentOrchestrator` service and registers the same nine `orch_*` tools as the stdio host.
 
 Keep the orchestrator checkout available and link the local bundle into the chosen profile. The linked entry point imports the common host from that checkout.
 
@@ -15,3 +15,7 @@ Harness execution uses the configured host role executor. Set `ORCH_ROLE_COMMAND
 For an embedded integration, call `ctx.get('agentOrchestrator').call(toolName, args)`. The bundle resolves its host lazily on the first tool call.
 
 See the [DSH bundle installation guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md).
+
+## Share a running local scheduler
+
+Set `ORCH_SERVICE_URL` and `ORCH_SERVICE_TOKEN`, or provide bundle configuration `{ "url": "http://127.0.0.1:PORT", "token": "..." }`. The bundle becomes a proxy and does not open another engine/store. Without a URL it acquires an exclusive local store lease. Unloading the plugin closes its local host; closing a proxy does not stop the shared service. Embedded consumers can explicitly `await service.close()`. See the [local service guide](../../docs/local-service.zh-CN.md).

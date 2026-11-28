@@ -365,3 +365,158 @@ test('strict model separation fails with a quiet policy notice before executing 
   assert.deepEqual(await store.listNotices(), []);
   assert.equal((await store.listNotices({ includeQuiet: true }))[0].code, 'MODEL_SEPARATION');
 });
+
+test('explicit message intent separates tasks in one conversation and targets older tickets', async t => {
+  const { engine, store } = await setup(t);
+  const first = await engine.routeMessage({ ...task('first'), subscriptionKey: 'chat' });
+  const second = await engine.routeMessage({ ...task('second'), subscriptionKey: 'chat', mode: 'new' });
+  assert.notEqual(first.ticketId, second.ticketId);
+  assert.equal((await store.read()).subscriptions.chat.ticketId, second.ticketId);
+  const routed = await engine.routeMessage({ prompt: 'extra for first', ticketId: first.ticketId, mode: 'followup' });
+  assert.deepEqual(routed, { kind: 'followup', ticketId: first.ticketId });
+  assert.equal((await store.read()).subscriptions.chat.ticketId, second.ticketId);
+  await engine.waitForIdle();
+  assert.deepEqual((await engine.getTicket(first.ticketId)).output, { prompt: 'extra for first', mandate: null });
+  assert.equal((await engine.getTicket(second.ticketId)).output, 'second');
+});
+
+test('message receipts deduplicate concurrent retries and survive restarts and subscription rebinding', async t => {
+  const { engine, store, config } = await setup(t);
+  const message = { ...task('original'), subscriptionKey: '__proto__', messageId: '__proto__', mode: 'new' };
+  const results = await Promise.all(Array.from({ length: 8 }, () => engine.routeMessage(message)));
+  assert.ok(results.every(result => result.ticketId === results[0].ticketId));
+  assert.equal(Object.keys((await store.read()).tickets).length, 1);
+  const second = await engine.routeMessage({ ...message, prompt: 'second', messageId: '2' });
+  const reopened = new OrchestratorEngine(config);
+  assert.deepEqual(await reopened.routeMessage(message), results[0]);
+  assert.equal((await store.read()).subscriptions.__proto__.ticketId, second.ticketId);
+  await assert.rejects(reopened.routeMessage({ ...message, prompt: 'changed' }), /different input/);
+  // IDs are scoped to the conversation, not globally.
+  const other = await reopened.routeMessage({ ...message, subscriptionKey: 'other' });
+  assert.notEqual(other.ticketId, results[0].ticketId);
+  await reopened.waitForIdle();
+});
+
+test('followup retry is stored only once and never reapplies after completion', async t => {
+  const { engine, calls } = await setup(t);
+  const target = await engine.submitTask(task('first'));
+  const message = { prompt: 'append once', ticketId: target.id, messageId: 'one', mode: 'followup' };
+  await Promise.all([engine.routeMessage(message), engine.routeMessage(message)]);
+  assert.equal((await engine.getTicket(target.id)).followups.length, 1);
+  await engine.waitForIdle();
+  await engine.routeMessage(message);
+  await engine.waitForIdle();
+  assert.deepEqual((await calls(target.id)).map(call => call.subcommand), ['start', 'followup']);
+});
+
+test('invalid routing is atomic and explicit followups never silently become new tasks', async t => {
+  const { engine, store } = await setup(t);
+  const before = await store.read();
+  for (const message of [
+    { ...task('bad'), mode: 'guess' },
+    { ...task('bad'), mode: 'new', ticketId: 'missing' },
+    { ...task('bad'), mode: 'followup' },
+    { ...task('bad'), ticketId: 'missing' },
+    { ...task('bad'), messageId: '' },
+  ]) await assert.rejects(engine.routeMessage(message));
+  assert.deepEqual(await store.read(), before);
+  const failed = await engine.submitTask(task('fail'));
+  await engine.waitForIdle();
+  const snapshot = await store.read();
+  await assert.rejects(engine.routeMessage({ prompt: 'extra', ticketId: failed.id }), /open to followups/);
+  // New tasks must choose a runner rather than accidentally inheriting the old mandate.
+  await engine.subscribe('chat', failed.id);
+  await assert.rejects(engine.routeMessage({ prompt: 'new', mode: 'new', subscriptionKey: 'chat' }), /Runner ID/);
+  assert.equal(Object.keys((await store.read()).tickets).length, Object.keys(snapshot.tickets).length);
+});
+
+test('inbox distinguishes attention, queued dependencies, pending decisions and completed tickets', async t => {
+  const { engine, store } = await setup(t, { maxConcurrency: 3 });
+  const goal = await engine.submitGoalDag({ runnerId: 'test-runner', tasks: [
+    { id: 'approval', prompt: 'pause' }, { id: 'dependent', prompt: 'next', dependsOn: ['approval'] },
+  ] });
+  const done = await engine.submitTask(task('done'));
+  const failed = await engine.submitTask(task('fail'));
+  await engine.waitForIdle();
+  // Simulate a version-1 snapshot without newly introduced timestamps or receipt collection.
+  await store.update(state => { delete state.tickets[done.id].updatedAt; });
+  const inbox = await engine.getInbox();
+  assert.equal(inbox.maxConcurrency, 3);
+  assert.deepEqual(inbox.counts, { attention: 2, active: 0, queued: 1, done: 1 });
+  assert.deepEqual(new Set(inbox.attention.map(ticket => ticket.id)), new Set([failed.id, goal.ticketIds.approval]));
+  assert.deepEqual(inbox.queued[0].waitingOn, [goal.ticketIds.approval]);
+  assert.equal(inbox.done[0].id, done.id);
+  assert.equal(JSON.stringify(inbox).includes('opaqueToken'), false);
+  await engine.submitDecision(goal.ticketIds.approval, { accept: true });
+  assert.equal((await engine.getInbox()).active[0].id, goal.ticketIds.approval);
+  await engine.waitForIdle();
+  assert.deepEqual((await engine.getInbox()).counts, { attention: 1, active: 0, queued: 0, done: 3 });
+});
+
+test('inbox treats a dispatched start as active and an undeliverable followup as attention', async t => {
+  const { engine, store } = await setup(t);
+  const starting = await engine.submitTask(task('starting'));
+  const paused = await engine.submitTask(task('pause'));
+  await store.update(state => {
+    state.tickets[starting.id].operation = { kind: 'start', id: 'persisted-start' };
+    const ticket = state.tickets[paused.id];
+    ticket.status = 'awaiting_human';
+    ticket.activeFollowup = task('current followup waiting for input');
+    ticket.followups.push(task('later followup'));
+  });
+  const inbox = await engine.getInbox();
+  assert.equal(inbox.active[0].id, starting.id);
+  assert.equal(inbox.active[0].operation, 'start');
+  assert.equal(inbox.attention[0].id, paused.id);
+  assert.equal(inbox.attention[0].pendingFollowups, 2);
+  assert.equal(inbox.counts.queued, 0);
+});
+
+test('operation budget blocks runaway work without starving unrelated tasks or its descendants', async t => {
+  const { engine, store, calls } = await setup(t, { maxOperations: 2 });
+  const goal = await engine.submitGoalDag({ runnerId: 'test-runner', tasks: [
+    { id: 'loop', prompt: 'review-flow' },
+    { id: 'dependent', prompt: 'never run', dependsOn: ['loop'] },
+    { id: 'unrelated', prompt: 'done' },
+  ] });
+  await engine.waitForIdle();
+  const limited = await engine.getTicket(goal.ticketIds.loop);
+  assert.equal(limited.status, 'blocked');
+  assert.equal(limited.operationCount, 2);
+  assert.match(limited.error, /budget exhausted/);
+  assert.equal((await calls(limited.id)).length, 2);
+  assert.equal((await engine.getTicket(goal.ticketIds.dependent)).status, 'blocked');
+  assert.equal((await engine.getTicket(goal.ticketIds.unrelated)).status, 'completed');
+  assert.equal((await store.listNotices()).some(notice => notice.code === 'OPERATION_LIMIT'), true);
+});
+
+test('persisted operation replay does not spend another budget slot', async t => {
+  const { engine, store, config, calls } = await setup(t, { maxOperations: 1 });
+  const ticket = await engine.submitTask(task('resume'));
+  await store.update(state => {
+    const row = state.tickets[ticket.id];
+    row.operationCount = 1;
+    row.operation = { kind: 'start', id: 'replay-at-limit' };
+  });
+  const reopened = new OrchestratorEngine(config);
+  await reopened.waitForIdle();
+  const done = await reopened.getTicket(ticket.id);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.operationCount, 1);
+  assert.equal((await calls(ticket.id))[0].request.operationId, 'replay-at-limit');
+  await assert.rejects(engine.submitTask({ ...task('invalid'), maxOperations: 0 }), /positive integer/);
+});
+
+
+test('budget-blocked queued followups are promoted and drained without an extra manual pump', async t => {
+  const { engine, store } = await setup(t, { maxOperations: 1 });
+  const ticket = await engine.submitTask({ ...task('review-flow'), subscriptionKey: 'budget-followup' });
+  await engine.routeMessage({ ticketId: ticket.id, subscriptionKey: 'budget-followup', prompt: 'independent followup' });
+  await engine.waitForIdle();
+  const state = await store.read();
+  const promotedId = state.subscriptions['budget-followup'].ticketId;
+  assert.notEqual(promotedId, ticket.id);
+  assert.equal(state.tickets[ticket.id].status, 'blocked');
+  assert.equal(state.tickets[promotedId].status, 'completed');
+  assert.equal((await engine.getInbox()).counts.queued, 0);
+});

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { mkdir, open, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { replaceFile } from './atomic-file.mjs';
 
 const writes = new Map();
 
@@ -11,9 +12,20 @@ function emptyState() {
 /** Single-process JSON store with atomic snapshots and serialized updates per file. */
 export class AtomicFileStore {
   #file;
+  #assertWritable;
 
-  constructor(file) {
+  constructor(file, { assertWritable = () => {} } = {}) {
     this.#file = path.resolve(file);
+    this.#assertWritable = assertWritable;
+  }
+
+  #key() {
+    return process.platform === 'win32' ? this.#file.toLowerCase() : this.#file;
+  }
+
+  /** Wait for already queued writes; reads remain available after a host closes. */
+  async flush() {
+    await writes.get(this.#key());
   }
 
   /** Read the latest committed snapshot. */
@@ -32,8 +44,9 @@ export class AtomicFileStore {
 
   /** Commit the changes made by a synchronous mutator and return its result. */
   update(mutator) {
-    const key = process.platform === 'win32' ? this.#file.toLowerCase() : this.#file;
+    const key = this.#key();
     const pending = (writes.get(key) ?? Promise.resolve()).then(async () => {
+      this.#assertWritable();
       const state = await this.read();
       const before = JSON.stringify(state);
       const result = mutator(state);
@@ -73,7 +86,7 @@ export class AtomicFileStore {
       } finally {
         await file.close();
       }
-      await rename(temp, this.#file);
+      await replaceFile(temp, this.#file);
     } catch (error) {
       await rm(temp, { force: true }).catch(() => {});
       throw error;
