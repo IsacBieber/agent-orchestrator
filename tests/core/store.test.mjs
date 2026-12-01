@@ -69,6 +69,6 @@ test('failed mutations keep the previous snapshot and allow later writes', async
   assert.equal(await readFile(file, 'utf8'), before);
   await store.update(state => { state.turn++; });
   assert.equal((await store.read()).turn, 2);
-  await writeFile(file, '{"version":2}');
+  await writeFile(file, '{"version":3}');
   await assert.rejects(store.read(), /Unsupported store version/);
 });

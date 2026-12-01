@@ -72,11 +72,19 @@ Configure role execution with `ORCH_MODELS` (two or more comma-separated model I
 
 After the runner requests human input, use `checkpoint` to inspect the review. Use `decide <ticket-id> approve` for a PASS review, or `decide <ticket-id> reject "feedback"` to open a new input revision. The shared scheduler processes the decision automatically (`--standalone` requires another pump). An approval creates the release in its worktree. Commit the reviewed output and merge the ticket branch into the source checkout when ready.
 
+## Pause, resume or cancel one task
+
+In your Agent window, ask to pause A while B continues; the lead uses `orch_control_task({ ticketId, action: "pause" | "resume" | "cancel", reason?, requestId? })`. CLI equivalents are `pause TICKET_ID [reason]`, `resume TICKET_ID` and `cancel TICKET_ID [reason]`, optionally with `--request-id ID`.
+
+Controls are durable and do not stop unrelated tickets. Queued work stops immediately; a dispatched operation must settle (or replay under its original ID after a crash) before pause/cancellation becomes effective. Inbox distinguishes `pausing`, `paused`, `cancelling` and final `cancelled`; it never claims the model process was instantly killed. Resume does not approve a Harness checkpoint or reset budgets. Cancelled queued inputs are archived, never silently promoted to replacement jobs. Stable request IDs prevent stale retries from overriding later user intent.
+
+Existing version-1 stores remain readable; using task controls atomically opts into **store version 2**, so older hosts reject the state rather than ignore a safety-critical pause/cancel. Runner SPI remains 1.0. Cancellation does not roll back external side effects or previously delivered artifacts. See the [task-controls guide (中文)](docs/task-controls.zh-CN.md).
+
 ## Host quickstarts
 
 - **OpenCode V1.** Merge the local MCP snippet, copy the agents and skill into the source project, and select `orch-lead`. See the [OpenCode pack](hosts/opencode-pack/README.md).
 - **DeepSeek Harness.** Link the [Cordis bundle](hosts/dsh-bundle/README.md) to the target profile, set `ORCH_ROOT`, and call `orch_list_runners` in that profile.
-- **Other MCP clients.** Launch `node bin/orch.mjs --root /path/to/source mcp` as a stdio command. The server lists nine tools for runner discovery, task and goal submission, conversation routing, status, checkpoint, decisions and pumping.
+- **Other MCP clients.** Launch `node bin/orch.mjs --root /path/to/source mcp` as a stdio command. The server lists ten tools for runner discovery, task and goal submission, conversation routing, status, checkpoint, decisions, per-ticket controls and pumping.
 
 ## Verification
 

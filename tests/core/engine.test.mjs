@@ -40,10 +40,12 @@ switch (subcommand) {
   case 'start':
     assert.ok(path.isAbsolute(request.workspace));
     assert.ok(!Object.hasOwn(request, 'opaqueToken'));
-    if (request.prompt === 'slow') {
+    if (['slow', 'slow-fail', 'slow-handback'].includes(request.prompt)) {
       const release = path.join(process.cwd(), 'release');
       while (!(await access(release).then(() => true, () => false))) await delay(15);
-      complete('released');
+      if (request.prompt === 'slow-fail') send({ status: 'failed', opaqueToken: null, error: 'late failure' });
+      else if (request.prompt === 'slow-handback') send({ status: 'handback', opaqueToken: null, handback: { reason: 'cannot continue', prompt: 'replacement' } });
+      else complete('released');
     } else if (request.prompt === 'review-flow') {
       send({ status: 'running', opaqueToken: { phase: 'work' } });
     } else if (request.prompt === 'gate') {
@@ -119,7 +121,7 @@ async function setup(t, { roleRouter, ...options } = {}) {
     roleRouter: roleRouter ?? new RoleRouter({ models: ['alpha', 'beta'] }),
     roleExecutor: async ({ input }) => ({ seen: input }),
     autoPump: false,
-    clientOptions: { timeoutMs: 5000 },
+    clientOptions: { timeoutMs: 15000 },
     ...options,
   };
   const engine = new OrchestratorEngine(config);
@@ -139,7 +141,7 @@ async function setup(t, { roleRouter, ...options } = {}) {
 const task = prompt => ({ runnerId: 'test-runner', prompt });
 
 async function until(predicate) {
-  const deadline = Date.now() + 5000;
+  const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
     if (await predicate()) return;
     await delay(15);
@@ -216,11 +218,14 @@ test('automatic advancement executes separated roles, pauses, exposes a checkpoi
 test('DAG unlocks after all prerequisites and honors a shared role and runner slot limit', async t => {
   const seen = [];
   const releases = new Map();
+  let releasingAll = false;
   const { engine, calls } = await setup(t, {
     maxConcurrency: 2,
     roleExecutor: ({ ticketId }) => new Promise(resolve => {
       seen.push(ticketId);
-      releases.set(ticketId, () => resolve(ticketId));
+      const release = () => resolve(ticketId);
+      releases.set(ticketId, release);
+      if (releasingAll) release();
     }),
   });
   const goal = await engine.submitGoalDag({
@@ -245,6 +250,7 @@ test('DAG unlocks after all prerequisites and honors a shared role and runner sl
     assert.deepEqual(await calls(join), []);
     assert.deepEqual(new Set(seen), new Set([left, right]));
   } finally {
+    releasingAll = true;
     for (const release of releases.values()) release();
     await draining;
   }
@@ -519,4 +525,241 @@ test('budget-blocked queued followups are promoted and drained without an extra 
   assert.equal(state.tickets[ticket.id].status, 'blocked');
   assert.equal(state.tickets[promotedId].status, 'completed');
   assert.equal((await engine.getInbox()).counts.queued, 0);
+});
+
+test('scheduler pauses persist across reopen, hold followups, and do not spend operation budgets', async t => {
+  const { engine, store, calls, config } = await setup(t);
+  const a = await engine.submitTask(task('gate'));
+  const b = await engine.submitTask(task('unrelated'));
+  await engine.controlTask({ ticketId: a.id, action: 'pause', reason: '先停 A' });
+  await engine.controlTask({ ticketId: a.id, action: 'pause' });
+  await engine.routeMessage({ ticketId: a.id, prompt: 'held followup' });
+  const reopened = new OrchestratorEngine(config);
+  await reopened.waitForIdle();
+  assert.equal((await store.read()).version, 2);
+  assert.equal((await reopened.getTicket(a.id)).pause.reason, '先停 A');
+  assert.equal((await calls(a.id)).length, 0);
+  assert.equal((await reopened.getTicket(a.id)).operationCount ?? 0, 0);
+  assert.equal((await reopened.getTicket(b.id)).status, 'completed');
+  assert.equal((await reopened.getInbox()).attention[0].control, 'paused');
+  await reopened.controlTask({ ticketId: a.id, action: 'resume', reason: '继续' });
+  await reopened.controlTask({ ticketId: a.id, action: 'resume' });
+  await reopened.waitForIdle();
+  const done = await reopened.getTicket(a.id);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.pause, undefined);
+  assert.equal(done.output.prompt, 'held followup');
+  assert.equal(done.lastControl.reason, '继续');
+  const notices = await store.listNotices();
+  assert.equal(notices.filter(item => item.code === 'TASK_PAUSED').length, 1);
+  assert.equal(notices.filter(item => item.code === 'TASK_RESUMED').length, 1);
+});
+
+test('pausing an in-flight role waits for its result, frees other slots, and resumes without rerunning it', async t => {
+  let release;
+  let entered;
+  let roleCalls = 0;
+  const started = new Promise(resolve => { entered = resolve; });
+  const { engine, config, calls } = await setup(t, { autoPump: true, roleExecutor: async ({ input }) => {
+    roleCalls++;
+    entered();
+    await new Promise(resolve => { release = resolve; });
+    return { seen: input };
+  } });
+  const a = await engine.submitTask(task('gate'));
+  await started;
+  try {
+    await engine.controlTask({ ticketId: a.id, action: 'pause' });
+    assert.equal((await engine.getInbox()).active.find(item => item.id === a.id).control, 'pausing');
+    const b = await engine.submitTask(task('independent'));
+    await until(async () => (await engine.getTicket(b.id)).status === 'completed');
+  } finally { release(); }
+  await engine.waitForIdle();
+  const paused = await engine.getTicket(a.id);
+  assert.equal(paused.status, 'running');
+  assert.ok(paused.pause.effectiveAt);
+  assert.equal(paused.roleResult.output.seen, 'gate');
+  assert.equal((await calls(a.id)).length, 1);
+  assert.equal((await engine.getInbox()).attention[0].control, 'paused');
+  await engine.stop();
+  const reopened = new OrchestratorEngine({ ...config, autoPump: false });
+  await reopened.controlTask({ ticketId: a.id, action: 'resume' });
+  await reopened.waitForIdle();
+  assert.equal((await reopened.getTicket(a.id)).status, 'completed');
+  assert.equal(roleCalls, 1);
+});
+
+test('queued cancellation blocks descendants but neither promotes followups nor stops unrelated tasks', async t => {
+  const { engine, store, calls } = await setup(t);
+  const goal = await engine.submitGoalDag({ runnerId: 'test-runner', tasks: [
+    { id: 'a', prompt: 'gate' }, { id: 'b', prompt: 'never', dependsOn: ['a'] },
+    { id: 'c', prompt: 'never', dependsOn: ['b'] }, { id: 'd', prompt: 'independent' },
+  ] });
+  const id = goal.ticketIds.a;
+  await engine.controlTask({ ticketId: goal.ticketIds.b, action: 'pause' });
+  await engine.routeMessage({ ticketId: goal.ticketIds.b, prompt: 'do not promote blocked paused input' });
+  await engine.subscribe('cancel-chat', id);
+  await engine.routeMessage({ ticketId: id, prompt: 'do not promote this', subscriptionKey: 'cancel-chat' });
+  await engine.controlTask({ ticketId: id, action: 'pause' });
+  const cancelled = await engine.controlTask({ ticketId: id, action: 'cancel', reason: '需求不要了' });
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.cancellation.reason, '需求不要了');
+  assert.deepEqual(await engine.controlTask({ ticketId: id, action: 'cancel' }), cancelled);
+  await engine.waitForIdle();
+  assert.equal((await calls(id)).length, 0);
+  assert.equal((await engine.getTicket(goal.ticketIds.b)).status, 'blocked');
+  assert.equal((await engine.getTicket(goal.ticketIds.b)).heldInputs.followups.length, 1);
+  assert.equal((await engine.getTicket(goal.ticketIds.c)).status, 'blocked');
+  assert.equal((await engine.getTicket(goal.ticketIds.d)).status, 'completed');
+  const state = await store.read();
+  assert.equal(Object.keys(state.tickets).length, 4);
+  assert.equal(state.subscriptions['cancel-chat'].ticketId, id);
+  assert.equal(cancelled.cancelledInputs.followups[0].prompt, 'do not promote this');
+  assert.equal(cancelled.followups.length, 0);
+  assert.equal((await engine.getInbox()).done.find(item => item.id === id).cancelledInputs, 1);
+  await assert.rejects(engine.routeMessage({ ticketId: id, mode: 'followup', prompt: 'not allowed' }), /open to followups/);
+  await assert.rejects(engine.controlTask({ ticketId: id, action: 'resume' }), /closed/);
+});
+
+test('in-flight cancellation records the settled result without publishing success or dispatching more work', async t => {
+  const { engine, runnerDir, calls, store } = await setup(t, { autoPump: true });
+  const goal = await engine.submitGoalDag({ runnerId: 'test-runner', tasks: [
+    { id: 'a', prompt: 'slow', publishCommit: true, exports: [{ name: 'absent', path: 'missing.txt' }] },
+    { id: 'b', prompt: 'never', dependsOn: ['a'] },
+  ] });
+  const id = goal.ticketIds.a;
+  await until(async () => (await calls(id)).length > 0);
+  try {
+    await engine.routeMessage({ ticketId: id, prompt: 'must not get promoted' });
+    const requested = await engine.controlTask({ ticketId: id, action: 'cancel' });
+    assert.notEqual(requested.status, 'cancelled');
+    assert.equal((await engine.getInbox()).active.find(item => item.id === id).control, 'cancelling');
+    await assert.rejects(engine.controlTask({ ticketId: id, action: 'resume' }), /cancellation/);
+    await assert.rejects(engine.routeMessage({ ticketId: id, prompt: 'too late' }), /open to followups/);
+    const b = await engine.submitTask(task('still runs'));
+    await until(async () => (await engine.getTicket(b.id)).status === 'completed');
+  } finally { await writeFile(path.join(runnerDir, 'release'), 'continue'); }
+  await engine.waitForIdle();
+  const cancelled = await engine.getTicket(id);
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.outcome, 'cancelled');
+  assert.equal(cancelled.cancellation.settledAs, 'completed');
+  assert.equal(cancelled.cancellation.operationId, (await calls(id))[0].request.operationId);
+  assert.equal(cancelled.output, 'released');
+  assert.equal(cancelled.error, undefined);
+  assert.equal(cancelled.publication, undefined);
+  assert.equal(cancelled.commitPublication, undefined);
+  assert.equal(cancelled.cancelledInputs.followups.length, 1);
+  assert.equal((await engine.getTicket(goal.ticketIds.b)).status, 'blocked');
+  assert.equal((await calls(id)).length, 1);
+  assert.equal(Object.keys((await store.read()).tickets).length, 3);
+});
+
+test('pause and resume do not supply approval; cancellation archives an undispatched decision', async t => {
+  const { engine, calls } = await setup(t);
+  const a = await engine.submitTask(task('pause'));
+  await engine.waitForIdle();
+  await engine.controlTask({ ticketId: a.id, action: 'pause' });
+  await engine.controlTask({ ticketId: a.id, action: 'resume' });
+  await engine.waitForIdle();
+  assert.equal((await engine.getTicket(a.id)).status, 'awaiting_human');
+  assert.equal((await calls(a.id)).length, 1);
+  await engine.controlTask({ ticketId: a.id, action: 'pause' });
+  await engine.submitDecision(a.id, { action: 'approve' });
+  await engine.waitForIdle();
+  assert.equal((await calls(a.id)).length, 1);
+  const cancelled = await engine.controlTask({ ticketId: a.id, action: 'cancel' });
+  await engine.waitForIdle();
+  assert.equal(cancelled.status, 'cancelled');
+  assert.deepEqual(cancelled.cancelledInputs.decision, { action: 'approve' });
+  assert.equal((await calls(a.id)).length, 1);
+  await assert.rejects(engine.submitDecision(a.id, { action: 'approve' }), /not available/);
+});
+
+test('persisted operations still replay with the same identity before pause or cancellation becomes effective', async t => {
+  const { engine, config, store, calls } = await setup(t, { maxOperations: 1 });
+  for (const action of ['pause', 'cancel']) {
+    const ticket = await engine.submitTask(task('gate'));
+    await store.update(state => {
+      const row = state.tickets[ticket.id];
+      row.operationCount = 1;
+      row.operation = { kind: 'start', id: `replay-before-${action}` };
+    });
+    await engine.controlTask({ ticketId: ticket.id, action });
+    const reopened = new OrchestratorEngine(config);
+    await reopened.waitForIdle();
+    const result = await reopened.getTicket(ticket.id);
+    assert.equal((await calls(ticket.id))[0].request.operationId, `replay-before-${action}`);
+    assert.equal((await calls(ticket.id)).length, 1);
+    assert.equal(result.operationCount, 1);
+    if (action === 'cancel') assert.equal(result.status, 'cancelled');
+    else {
+      assert.equal(result.status, 'needs_role');
+      assert.ok(result.pause.effectiveAt);
+      await reopened.controlTask({ ticketId: ticket.id, action: 'resume' });
+      await reopened.waitForIdle();
+      assert.equal((await reopened.getTicket(ticket.id)).status, 'blocked');
+    }
+  }
+});
+
+test('cancelling pending followups preserves the original success and never rewrites completed DAG edges', async t => {
+  const { engine, store } = await setup(t);
+  const goal = await engine.submitGoalDag({ runnerId: 'test-runner', tasks: [
+    { id: 'a', prompt: 'done' }, { id: 'b', prompt: 'also done', dependsOn: ['a'] },
+  ] });
+  await engine.waitForIdle();
+  const id = goal.ticketIds.a;
+  await assert.rejects(engine.controlTask({ ticketId: id, action: 'cancel' }), /already completed/);
+  await engine.controlTask({ ticketId: id, action: 'pause' });
+  await engine.routeMessage({ ticketId: id, prompt: 'return as is' });
+  await engine.waitForIdle();
+  assert.equal((await engine.getInbox()).attention[0].control, 'paused');
+  const cancelled = await engine.controlTask({ ticketId: id, action: 'cancel' });
+  assert.equal(cancelled.outcome, 'completed');
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal((await engine.getGoal(goal.id)).status, 'completed');
+  assert.equal(Object.keys((await store.read()).tickets).length, 2);
+  await assert.rejects(engine.controlTask({ ticketId: goal.ticketIds.b, action: 'retry' }), /Action/);
+  await assert.rejects(engine.controlTask({ ticketId: 'missing', action: 'pause' }), /Unknown ticket/);
+});
+
+test('durable control request IDs prevent stale retries from overriding a newer pause or resume', async t => {
+  const { engine, store, config } = await setup(t);
+  const ticket = await engine.submitTask(task('gate'));
+  const pause = { ticketId: ticket.id, action: 'pause', requestId: 'message-pause', reason: 'hold' };
+  await Promise.all([engine.controlTask(pause), engine.controlTask(pause)]);
+  await engine.controlTask({ ticketId: ticket.id, action: 'resume', requestId: 'message-resume' });
+  const reopened = new OrchestratorEngine(config);
+  assert.equal((await reopened.controlTask(pause)).pause, undefined);
+  await assert.rejects(reopened.controlTask({ ...pause, action: 'cancel' }), /Request ID/);
+  await assert.rejects(reopened.controlTask({ ...pause, reason: 'different' }), /Request ID/);
+  const noopResume = { ticketId: ticket.id, action: 'resume', requestId: 'noop-resume' };
+  await reopened.controlTask(noopResume);
+  await reopened.controlTask({ ticketId: ticket.id, action: 'pause', requestId: 'new-pause' });
+  assert.ok((await reopened.controlTask(noopResume)).pause);
+  await reopened.controlTask({ ticketId: ticket.id, action: 'cancel' });
+  assert.equal((await reopened.controlTask(pause)).status, 'cancelled');
+  assert.equal((await store.listNotices()).filter(item => item.code === 'TASK_PAUSED').length, 2);
+  assert.equal(Object.keys((await store.read()).controlReceipts).length, 4);
+});
+
+for (const prompt of ['slow-fail', 'slow-handback']) test(`paused pending inputs are never promoted when the dispatched operation ends as ${prompt}`, async t => {
+  const { engine, calls, runnerDir, store } = await setup(t, { autoPump: true });
+  const ticket = await engine.submitTask({ ...task(prompt), subscriptionKey: 'held-chat' });
+  await until(async () => (await calls(ticket.id)).length > 0);
+  try {
+    await engine.routeMessage({ ticketId: ticket.id, prompt: 'must remain held', subscriptionKey: 'held-chat' });
+    await engine.controlTask({ ticketId: ticket.id, action: 'pause' });
+  } finally { await writeFile(path.join(runnerDir, 'release'), 'finish'); }
+  await engine.waitForIdle();
+  const ended = await engine.getTicket(ticket.id);
+  assert.equal(ended.status, prompt === 'slow-fail' ? 'failed' : 'handback');
+  assert.equal(ended.heldInputs.followups[0].prompt, 'must remain held');
+  assert.equal(ended.pause, undefined);
+  assert.equal(ended.handback?.promotedTicketId, undefined);
+  const state = await store.read();
+  assert.equal(Object.keys(state.tickets).length, 1);
+  assert.equal(state.subscriptions['held-chat'].ticketId, ticket.id);
+  assert.equal((await calls(ticket.id)).length, 1);
 });

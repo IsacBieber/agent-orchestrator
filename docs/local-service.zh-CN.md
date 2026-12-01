@@ -34,6 +34,10 @@ node bin/orch.mjs --root "D:/project" inbox
 - 改执行配置或升级宿主代码时，在同一个终端执行 `node bin/orch.mjs --root "D:/project" stop`。它停止接收新请求并等待当前可运行工作收尾；不是强制取消。等退出后，下一次工具调用会用新配置启动。
 - `stop` 不会为了关服务而启动一个；没有服务时返回 `running: false`。重启电脑后不会自动执行任务，直到再次打开客户端/调用工具；未安装 OS 服务或开机自启。
 
+## 只停一个任务
+
+“先停 A，B 继续”使用 `orch_control_task`，或 CLI 的 `pause / resume / cancel TICKET_ID`，而不是 stop 整个服务。控制持久化；已派发操作先收尾，inbox 区分 pausing / paused / cancelling 和最终 cancelled；不强杀模型进程、不绕过 Harness 决定。详见[任务控制](task-controls.zh-CN.md)。
+
 ## 自动发现与安全
 
 发现文件默认位于用户主目录的 `.agent-orchestrator/services/<store-hash>.json`，不放在项目仓库。`ORCH_SERVICE_DIRECTORY` 可为受控环境指定另外的**私有**目录；所有共享客户端与服务应使用同一目录。发现身份基于规范化后的 store 路径，包含随机实例 ID、loopback 地址、token、PID 和配置哈希；PID 只作诊断，不用于自动杀进程或抢锁。

@@ -134,3 +134,7 @@ Runner SPI（start / step / role / followup / decide / checkpoint）
 自动测试覆盖：既有 Runner SPI / DAG / worktree / 模型隔离 / MCP / Cordis / Harness 集成，以及新增的新旧任务路由、并发重投去重、重启后回执、补充不重复、无效请求原子失败、旧状态兼容收件箱和 CLI 并发配置。
 
 没有用真实付费模型做端到端验证。已经测试同机双进程经 createHost 的所有权排斥与常驻服务接入，但不保证绕开该入口的原始 store 写入、多机共享文件系统或外部副作用恰好一次。产物交接已有自动回归；前端、自动更新主分支、进程树监管和真实付费模型验证仍未实现。
+
+## 后续落地：单任务控制
+
+已增加 `orch_control_task` 和 CLI pause/resume/cancel：调度控制持久化，已派发操作先提交结果，其他任务继续；取消不会把积压跟进自动提升成新任务，稳定 requestId 防止旧请求重试覆盖新意图。恢复不等于 Harness approve，也不重置预算。首次使用控制原子升级到 store version 2，旧宿主拒绝而不忽略控制；仍能读取既有 version-1 状态，SPI 保持 1.0。详见[任务控制](task-controls.zh-CN.md)。完整进程树取消、通知订阅和实际 token/费用预算仍未实现。

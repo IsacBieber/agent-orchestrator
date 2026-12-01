@@ -199,7 +199,7 @@ export function createTools({ engine, registry, store, call }) {
   register('orch_route_message', 'Route input to a subscribed ticket or create a new ticket.',
     schema({ ...task, subscriptionKey: text, ticketId: text, messageId: text,
       mode: { type: 'string', enum: ['auto', 'new', 'followup'] } }, ['prompt']), args => engine.routeMessage(args));
-  register('orch_inbox', 'Summarize attention, active, queued and completed tickets without runner payloads.',
+  register('orch_inbox', 'Summarize attention, active, queued and finished tickets with pause/cancel controls, without runner payloads.',
     schema(), () => engine.getInbox());
   register('orch_status', 'Inspect one ticket, one goal, or the current ticket and goal lists.',
     schema({ ticketId: text, goalId: text }), async ({ ticketId, goalId }) => {
@@ -217,6 +217,9 @@ export function createTools({ engine, registry, store, call }) {
   register('orch_decide', 'Queue an explicit human decision for a paused ticket.',
     schema({ ticketId: text, decision: { type: 'object' } }, ['ticketId', 'decision']),
     ({ ticketId, decision }) => engine.submitDecision(ticketId, decision));
+  register('orch_control_task', 'Pause, resume or cancel one ticket. Dispatched operations settle before the control takes effect; no process killing or rollback. Use a stable requestId for delivery retries.',
+    schema({ ticketId: text, action: { type: 'string', enum: ['pause', 'resume', 'cancel'] }, reason: text, requestId: text }, ['ticketId', 'action']),
+    args => engine.controlTask(args));
   register('orch_pump', 'Dispatch available work. Set wait to drain runnable tickets.',
     schema({ wait: flag }), async ({ wait = false }) => {
       const dispatched = await engine.pump();

@@ -103,3 +103,11 @@ Goal tasks can declare `exports: [{ name, path }]` and `imports: [{ from, artifa
 ## Default client startup
 
 CLI, stdio MCP and Cordis entry points automatically discover or launch a user-private detached scheduler. They do not require a separate `serve` terminal or manually copied credentials. Client disconnect does not shut down shared execution. `orch stop` requests a graceful drain; the next tool call restarts as needed. Explicit `serve`/`--connect` and `--standalone` remain advanced options. This changes default entry-point lifecycle, not the runner wire contract or raw embedded `createHost` API. See [startup and lifecycle](local-service.zh-CN.md).
+
+## Durable per-ticket scheduling controls
+
+`engine.controlTask({ ticketId, action: "pause" | "resume" | "cancel", reason?, requestId? })` is also exposed as `orch_control_task` through all hosts. Controls are host metadata, not new runner subcommands or request fields; persisted operations replay with exactly their original requests and IDs. New operations do not start while paused. Already dispatched operations settle before a pause/cancellation becomes effective, preserving the latest returned token/result. Resume never injects a decision or resets model separation / operation budgets.
+
+Cancellation before the first completed outcome yields host status/outcome `cancelled` and blocks queued dependents. It archives queued followups/decisions instead of promoting them. Cancelling later followups preserves the original completed outcome and prior publications. Final cancellation metadata records the settling operation ID, kind and result status; it is not a rollback of that operation's effects. Stable request IDs are scoped to a ticket, deduplicate controls durably, and return current ticket state on replay without reapplying older intent. Reusing an ID with different action/reason fails atomically.
+
+The host reads store versions 1 and 2; the first accepted control atomically marks the store version 2, causing older version-1-only hosts to fail closed rather than ignore pause/cancel metadata. Do not downgrade by editing this marker. This does not change SPI 1.0 or require runner changes. See [control semantics and CLI examples](task-controls.zh-CN.md).

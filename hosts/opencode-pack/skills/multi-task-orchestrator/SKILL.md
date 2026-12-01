@@ -1,6 +1,6 @@
 ---
 name: multi-task-orchestrator
-description: Run isolated tasks or dependency graphs through the agent-orchestrator MCP server and handle human checkpoints.
+description: Run isolated tasks or dependency graphs, pause/resume/cancel individual tickets, and handle human checkpoints through agent-orchestrator.
 ---
 
 # Multi-task orchestrator
@@ -10,3 +10,9 @@ description: Run isolated tasks or dependency graphs through the agent-orchestra
    A plain DAG edge orders execution only. For file handoff, declare producer exports and consumer imports (from a direct dependency), with an explicit local target. The host verifies snapshots and blocks conflicting destinations. For committed code from Git-aware runners, explicitly request publishCommit on producers and integrate on their direct dependent. The host serializes merges only in the consumer worktree, blocks conflicts, and starts verification afterward; it never silently updates the source branch. Read request.inputs in role execution, and do not overwrite producer snapshots. Task maxOperations budgets bound runaway workflows; inspect OPERATION_LIMIT before creating replacement work. The configured MCP entry automatically starts/discovers the shared scheduler. Do not tell users to launch a second terminal, copy a service token or run serve first. All writers must use that shared host; do not open its JSON store from another engine.
 3. At `awaiting_human`, use `orch_checkpoint` to show the candidate, evidence and allowed decisions. Wait for the user to choose. Send their choice through `orch_decide`. Include their feedback with a rejection.
 4. Report the terminal status and artifact or release path. Git integration is a separate action on the retained worktree.
+
+## Per-ticket pause and cancellation
+
+For a user asking to stop A while B continues, resolve the intended ticket from recorded IDs/inbox and use `orch_control_task`, not a followup or a whole-service stop. Actions: `pause`, `resume`, `cancel`; optional `reason` and stable message-derived `requestId`. If the target is ambiguous, clarify rather than guessing and stopping the wrong ticket. Retry the same input with the same requestId after uncertain delivery; the host returns current state without reapplying an old intent over newer controls.
+
+Report `pause` without effectiveAt or a pending cancelRequest as **requested**, not effective termination. Dispatched operations must settle/replay before stopping. Inspect inbox control (pausing/paused/cancelling) and status cancellation metadata. Do not promise immediate process termination, rollback or refunded model usage. Resume only lifts scheduler pause: it never supplies approve or bypasses a Harness gate. Cancellation archives queued followups/decisions without spawning replacements; paused tasks that fail, hand back or become dependency-blocked hold inputs instead of escaping the pause through a promoted replacement; failed/cancelled tickets are not resumable retries. Submit a replacement only when that is the user's intent. Previous successful DAG outcomes and published artifacts are not retroactively undone by cancelling a later followup.

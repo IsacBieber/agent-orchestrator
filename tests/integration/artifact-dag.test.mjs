@@ -239,3 +239,21 @@ test('uncommitted producer code cannot be published as a successful Git dependen
   bad[0].publishCommit = false;
   await assert.rejects(host.engine.submitGoalDag({ runnerId: 'handoff', tasks: bad }), /publishCommit/);
 });
+
+test('cancelling later followups retains already delivered publications and successful dependency outcomes', async t => {
+  const { host } = await environment(t);
+  const goal = await host.engine.submitGoalDag({ runnerId: 'handoff', tasks: tasks.slice(0, 2) });
+  await host.engine.waitForIdle();
+  const id = goal.ticketIds.a;
+  const before = await host.engine.getTicket(id);
+  const consumer = await host.engine.getTicket(goal.ticketIds.b);
+  await host.engine.controlTask({ ticketId: id, action: 'pause' });
+  await host.engine.routeMessage({ ticketId: id, prompt: 'hold future work' });
+  const cancelled = await host.engine.controlTask({ ticketId: id, action: 'cancel' });
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.outcome, 'completed');
+  assert.deepEqual(cancelled.publication, before.publication);
+  assert.deepEqual((await host.engine.getTicket(consumer.id)).inputs, consumer.inputs);
+  assert.equal(await readFile(consumer.inputs[0].path, 'utf8'), 'upstream v1');
+  assert.equal((await host.engine.getGoal(goal.id)).status, 'completed');
+});

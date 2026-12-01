@@ -16,3 +16,7 @@ See the OpenCode references for the [V1 MCP configuration](https://opencode.ai/v
 The existing MCP snippet is enough. The first tool call starts the scheduler in the background and subsequent sessions discover it automatically. Do not open another terminal for `serve` or copy a token between windows. Closing one OpenCode session only closes its proxy; the scheduler and other sessions continue.
 
 Configure execution/model settings in the snippet environment as before. Later sessions with explicit conflicting settings fail instead of changing active tasks. To change settings or upgrade the scheduler code, run `node /path/to/bin/orch.mjs --root /path/to/source stop`, wait for it to finish draining, then use the tools again. Explicit `serve` / `--connect` remain available for advanced hosting. See the [one-window lifecycle guide](../../docs/local-service.zh-CN.md).
+
+## Stop A without stopping B
+
+The lead can use `orch_control_task` for explicit per-ticket pause/resume/cancel requests. These persist across windows and service restarts. Already dispatched operations must settle before stopping; no process-kill or rollback guarantee is made, and resume never supplies a human approval. Stable request IDs protect newer intent from stale retries. See [task controls](../../docs/task-controls.zh-CN.md).

@@ -152,3 +152,38 @@ test('graceful stop reports draining, holds ownership and does not launch a comp
     assert.equal((await readDescriptor(settings.file)).instanceId, service.instanceId);
   } finally { release({ done: true }); await service.closed; }
 });
+
+test('CLI MCP and Cordis control the same durable pause without bypassing a human decision', { timeout: 20_000 }, async t => {
+  const { options } = await setup(t);
+  const seed = await createHost({ ...options, autoPump: false });
+  const ticket = await seed.engine.submitTask({ runnerId, prompt: 'hold approval', mandate: { awaitApproval: true } });
+  await seed.engine.waitForIdle();
+  await seed.close();
+  const env = { ...process.env, ORCH_SERVICE_DIRECTORY: options.serviceDirectory, ORCH_SERVICE_URL: '' };
+  const run = async (...args) => JSON.parse((await exec(process.execPath, [cli, '--root', options.root, ...args], { windowsHide: true, env })).stdout);
+  assert.equal((await run('pause', ticket.id, '先处理另一个', '--request-id', 'pause-message')).pause.reason, '先处理另一个');
+  const { apply } = await import('../../hosts/dsh-bundle/index.js');
+  let plugin;
+  apply({ provide(_name, value) { plugin = value; }, tools: { register() {} } }, options);
+  t.after(() => plugin.close());
+  assert.equal((await plugin.call('orch_control_task', { ticketId: ticket.id, action: 'resume' })).pause, undefined);
+  assert.equal((await run('status', ticket.id)).status, 'awaiting_human');
+  assert.equal((await run('pause', ticket.id, '先处理另一个', '--request-id', 'pause-message')).pause, undefined);
+  const pending = exec(process.execPath, [cli, '--root', options.root, 'mcp'], { windowsHide: true, env, timeout: 10_000 });
+  pending.child.stdin.end([
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'orch_control_task', arguments: { ticketId: ticket.id, action: 'pause' } } },
+  ].map(value => JSON.stringify(value)).join('\n') + '\n');
+  const response = JSON.parse((await pending).stdout.trim().split('\n')[1]);
+  assert.ok(response.result.structuredContent.pause.effectiveAt);
+  await run('decide', ticket.id, 'approve');
+  await run('pump');
+  assert.equal((await run('status', ticket.id)).status, 'awaiting_human');
+  const cancelled = await run('cancel', ticket.id, '不需要继续');
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.cancellation.reason, '不需要继续');
+  assert.equal(cancelled.cancelledInputs.decision.action, 'approve');
+  assert.equal((await run('cancel', ticket.id)).status, 'cancelled');
+  await assert.rejects(run('resume', ticket.id), /closed/);
+});

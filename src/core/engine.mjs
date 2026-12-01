@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { artifactName, artifactPath, validateExports, publishArtifacts, materializeImports } from './artifacts.mjs';
 
-const terminal = new Set(['completed', 'failed', 'handback', 'blocked']);
-const closedToFollowups = new Set(['failed', 'handback', 'blocked']);
+const terminal = new Set(['completed', 'failed', 'handback', 'blocked', 'cancelled']);
+const closedToFollowups = new Set(['failed', 'handback', 'blocked', 'cancelled']);
 
 function lookup(records, key) {
   return Object.hasOwn(records, key) ? records[key] : undefined;
@@ -54,6 +54,44 @@ function addNotice(state, ticketId, notice) {
   });
 }
 
+function takePendingInputs(ticket, operation) {
+  const inputs = {
+    followups: ticket.followups.splice(0),
+    ...(ticket.activeFollowup ? { activeFollowup: ticket.activeFollowup } : {}),
+    ...(Object.hasOwn(ticket, 'decision') ? { decision: ticket.decision } : {}),
+    ...(operation?.decision ? { inFlightDecision: operation.decision } : {}),
+  };
+  delete ticket.activeFollowup;
+  delete ticket.decision;
+  return inputs;
+}
+
+function holdPausedInputs(state, ticket, operation) {
+  ticket.heldInputs = takePendingInputs(ticket, operation);
+  delete ticket.pause;
+  if (ticket.heldInputs.followups.length || ticket.heldInputs.activeFollowup || ticket.heldInputs.decision) {
+    addNotice(state, ticket.id, { code: 'PAUSED_INPUTS_HELD', quiet: false,
+      message: 'Paused ticket ended without success; pending inputs were retained, not promoted. Submit replacement work only with explicit intent' });
+  }
+}
+
+function cancelAtBoundary(state, ticket, operation, settledAs) {
+  const request = ticket.cancelRequest;
+  ticket.cancellation = {
+    ...request, effectiveAt: new Date().toISOString(),
+    ...(operation ? { operationId: operation.id, operationKind: operation.kind, settledAs } : {}),
+  };
+  ticket.cancelledInputs = takePendingInputs(ticket, operation);
+  delete ticket.pause;
+  delete ticket.cancelRequest;
+  ticket.status = 'cancelled';
+  ticket.outcome ??= 'cancelled';
+  ticket.updatedAt = ticket.cancellation.effectiveAt;
+  ticket.turn = ++state.turn;
+  addNotice(state, ticket.id, { code: 'TASK_CANCELLED', quiet: false,
+    message: operation ? `Cancellation effective after ${operation.kind} settled as ${settledAs}; earlier side effects are not undone` : 'Task cancelled before its next operation' });
+}
+
 function orderDag(tasks) {
   if (!Array.isArray(tasks) || !tasks.length) throw new TypeError('A goal requires at least one task');
   const nodes = new Map();
@@ -86,6 +124,7 @@ function orderDag(tasks) {
 
 function nextOperation(ticket, state) {
   if (ticket.operation) return ticket.operation.kind;
+  if (ticket.pause || ticket.cancelRequest) return undefined;
   switch (ticket.status) {
     case 'queued':
       return ticket.dependsOn.every(id => state.tickets[id].outcome === 'completed') ? 'start' : undefined;
@@ -129,7 +168,8 @@ function blockDependents(state) {
     changed++;
     ticket.blockedBy = blockedBy;
     addNotice(state, ticket.id, { code: 'DEPENDENCY_BLOCKED', message: `Dependency ${blockedBy} did not complete` });
-    promoteQueuedFollowups(state, ticket);
+    if (ticket.pause) holdPausedInputs(state, ticket);
+    else promoteQueuedFollowups(state, ticket);
   }
   return changed;
 }
@@ -259,12 +299,12 @@ export class OrchestratorEngine {
       const targetId = ticketId ?? (key === undefined ? undefined : lookup(state.subscriptions, key)?.ticketId);
       const target = targetId === undefined ? undefined : lookup(state.tickets, targetId);
       if (ticketId !== undefined && !target) throw new Error(`Unknown ticket: ${ticketId}`);
-      if ((mode === 'followup' || ticketId !== undefined) && (!target || closedToFollowups.has(target.status))) {
+      if ((mode === 'followup' || ticketId !== undefined) && (!target || target.cancelRequest || closedToFollowups.has(target.status))) {
         throw new Error('Followup requires an existing ticket open to followups');
       }
       const input = this.#taskInput(message, mode === 'new' ? {} : target);
       let result;
-      if (mode !== 'new' && target && !closedToFollowups.has(target.status)) {
+      if (mode !== 'new' && target && !target.cancelRequest && !closedToFollowups.has(target.status)) {
         target.followups.push({ ...input, subscriptionKey: key });
         target.updatedAt = new Date().toISOString();
         if (key !== undefined) bindSubscription(state, key, target.id);
@@ -292,12 +332,17 @@ export class OrchestratorEngine {
       const waitingOn = ticket.dependsOn.filter(id => state.tickets[id].outcome !== 'completed');
       const pending = nextOperation(ticket, state);
       let group = 'active';
-      if (ticket.status === 'completed' && !pending) group = 'done';
+      if (ticket.status === 'cancelled' || (ticket.status === 'completed' && !ticket.operation && !ticket.followups.length && !ticket.activeFollowup && !ticket.cancelRequest)) group = 'done';
+      else if (ticket.cancelRequest) group = 'active';
+      else if (ticket.pause && !ticket.operation) group = 'attention';
       else if ((ticket.status === 'awaiting_human' && !pending) || closedToFollowups.has(ticket.status)) group = 'attention';
       else if (ticket.status === 'queued' && !ticket.operation) group = 'queued';
       groups[group].push({
         id: ticket.id, prompt: ticket.prompt.slice(0, 160), runnerId: ticket.runnerId,
         status: ticket.status, goalId: ticket.goalId, waitingOn,
+        ...(ticket.cancelRequest ? { control: 'cancelling' } : ticket.pause ? { control: ticket.operation ? 'pausing' : 'paused' } : {}),
+        ...(ticket.cancellation ? { cancelledInputs: ticket.cancelledInputs.followups.length + (ticket.cancelledInputs.activeFollowup ? 1 : 0) } : {}),
+        ...(ticket.heldInputs ? { heldInputs: ticket.heldInputs.followups.length + (ticket.heldInputs.activeFollowup ? 1 : 0) } : {}),
         operations: ticket.operationCount ?? 0, maxOperations: ticket.maxOperations ?? this.#maxOperations,
         pendingFollowups: ticket.followups.length + (ticket.activeFollowup ? 1 : 0),
         ...(ticket.operation ? { operation: ticket.operation.kind } : {}),
@@ -308,6 +353,61 @@ export class OrchestratorEngine {
     }
     return { maxConcurrency: this.#slots, counts: Object.fromEntries(
       Object.entries(groups).map(([name, tickets]) => [name, tickets.length])), ...groups };
+  }
+
+  /** Persist per-ticket scheduler controls. Already dispatched operations settle (or replay) first. */
+  async controlTask(input) {
+    requireObject(input, 'Task control');
+    const { ticketId, action, reason, requestId } = input;
+    requireText(ticketId, 'Ticket ID');
+    if (!['pause', 'resume', 'cancel'].includes(action)) throw new TypeError('Action must be pause, resume, or cancel');
+    if (reason !== undefined) requireText(reason, 'Reason');
+    if (requestId !== undefined) requireText(requestId, 'Request ID');
+    const receiptKey = JSON.stringify([ticketId, requestId]);
+    const payload = { action, ...(reason === undefined ? {} : { reason }) };
+    const updated = await this.#store.update(state => {
+      const ticket = this.#requireTicket(state, ticketId);
+      const receipt = requestId === undefined ? undefined : lookup(state.controlReceipts ?? {}, receiptKey);
+      if (receipt) {
+        if (!isDeepStrictEqual(receipt.payload, payload)) throw new Error('Request ID already used with different task control');
+        return ticket; // Report current truth, without reapplying an old intent over a newer control.
+      }
+      const remember = () => {
+        // Version-1 hosts must fail closed rather than ignore a durable scheduler pause/cancel.
+        state.version = 2;
+        if (requestId !== undefined) {
+          state.controlReceipts ??= {};
+          state.controlReceipts[receiptKey] = { payload, receivedAt: new Date().toISOString() };
+        }
+        return ticket;
+      };
+      if (action === 'cancel' && (ticket.cancelRequest || ticket.status === 'cancelled')) return remember();
+      if (closedToFollowups.has(ticket.status) || ticket.cancelRequest) throw new Error('Ticket is closed or cancellation is already pending');
+      const now = new Date().toISOString();
+      if (action === 'pause') {
+        if (ticket.pause) return remember();
+        ticket.pause = { requestedAt: now, ...(reason === undefined ? {} : { reason }),
+          ...(!ticket.operation ? { effectiveAt: now } : {}) };
+        addNotice(state, ticket.id, { code: ticket.operation ? 'PAUSE_REQUESTED' : 'TASK_PAUSED', quiet: false,
+          message: ticket.operation ? 'Pause requested; the dispatched operation must settle first' : 'Task paused; no new operation will start' });
+      } else if (action === 'resume') {
+        if (!ticket.pause) return remember();
+        delete ticket.pause;
+        addNotice(state, ticket.id, { code: 'TASK_RESUMED', quiet: false, message: 'Scheduler pause removed; runner approval and budget rules still apply' });
+      } else {
+        if (ticket.status === 'completed' && !ticket.operation && !ticket.followups.length && !ticket.activeFollowup) throw new Error('Task is already completed with no pending work to cancel');
+        ticket.cancelRequest = { requestedAt: now, ...(reason === undefined ? {} : { reason }) };
+        if (ticket.operation) {
+          addNotice(state, ticket.id, { code: 'CANCEL_REQUESTED', quiet: false, message: 'Cancellation requested; the dispatched operation may still have side effects before settling' });
+        } else cancelAtBoundary(state, ticket);
+      }
+      ticket.lastControl = { action, requestedAt: now, ...(reason === undefined ? {} : { reason }) };
+      ticket.updatedAt = ticket.status === 'cancelled' ? ticket.cancellation.effectiveAt : now;
+      blockDependents(state);
+      return remember();
+    });
+    this.#kick();
+    return updated;
   }
 
   /** Read a ticket and its most recently committed runner state. */
@@ -363,7 +463,7 @@ export class OrchestratorEngine {
     requireObject(decision, 'Decision');
     const updated = await this.#store.update(state => {
       const ticket = this.#requireTicket(state, ticketId);
-      if (ticket.status !== 'awaiting_human' || ticket.operation || Object.hasOwn(ticket, 'decision')) {
+      if (ticket.status !== 'awaiting_human' || ticket.operation || ticket.cancelRequest || Object.hasOwn(ticket, 'decision')) {
         throw new Error('Ticket is not available for a human decision');
       }
       ticket.decision = decision;
@@ -506,7 +606,9 @@ export class OrchestratorEngine {
       }
     }
     result ??= await this.#execute(ticket, operation).catch(error => this.#failure(error));
-    if (result.status === 'completed' && ticket.exports?.length && !ticket.publication) {
+    const cancelling = result.status === 'completed' && (ticket.exports?.length || ticket.publishCommit)
+      ? (await this.#store.read()).tickets[ticket.id].cancelRequest : false;
+    if (!cancelling && result.status === 'completed' && ticket.exports?.length && !ticket.publication) {
       try {
         publication = await publishArtifacts(ticket.workspace.path, {
           ticketId: ticket.id, operationId: operation.id, exports: ticket.exports,
@@ -515,7 +617,7 @@ export class OrchestratorEngine {
         result = { ...this.#failure(error), ...(Object.hasOwn(result, 'opaqueToken') ? { opaqueToken: result.opaqueToken } : {}) };
       }
     }
-    if (result.status === 'completed' && ticket.publishCommit && !ticket.commitPublication) {
+    if (!cancelling && result.status === 'completed' && ticket.publishCommit && !ticket.commitPublication) {
       try {
         if (typeof this.#workspaces.captureCommit !== 'function') throw new Error('Publishing commits requires Git workspaces');
         commitPublication = await this.#workspaces.captureCommit(ticket.id, { operationId: operation.id });
@@ -560,7 +662,8 @@ export class OrchestratorEngine {
   }
 
   #commit(state, ticket, result, publication, commitPublication) {
-    const operation = ticket.operation.kind;
+    const dispatched = ticket.operation;
+    const operation = dispatched.kind;
     delete ticket.operation;
     delete ticket.roleRequest;
     ticket.status = result.status;
@@ -575,14 +678,27 @@ export class OrchestratorEngine {
     }
     if (result.status === 'needs_role') ticket.roleRequest = { role: result.role, input: result.input ?? null };
     if (result.error !== undefined) ticket.error = result.error;
-    if (result.status === 'completed') {
+    if (result.status === 'completed' && !ticket.cancelRequest) {
       if (publication) ticket.publication = publication;
       if (commitPublication) ticket.commitPublication = commitPublication;
     }
     for (const notice of result.notices ?? []) addNotice(state, ticket.id, notice);
+    if (ticket.cancelRequest) {
+      cancelAtBoundary(state, ticket, dispatched, result.status);
+      return;
+    }
+    if (ticket.pause && !ticket.pause.effectiveAt) {
+      ticket.pause.effectiveAt = ticket.updatedAt;
+      addNotice(state, ticket.id, { code: 'TASK_PAUSED', quiet: false, message: `Pause effective after ${operation} settled as ${result.status}` });
+    }
     if (!terminal.has(result.status)) return;
 
     ticket.outcome ??= result.status;
+    if (ticket.pause && closedToFollowups.has(result.status)) {
+      if (result.status === 'handback') ticket.handback = result.handback;
+      holdPausedInputs(state, ticket, dispatched);
+      return;
+    }
     const replacements = new Map();
     if (result.status === 'handback') {
       ticket.handback = result.handback;
@@ -594,6 +710,9 @@ export class OrchestratorEngine {
       }
     }
     delete ticket.activeFollowup;
-    if (closedToFollowups.has(result.status)) promoteQueuedFollowups(state, ticket, replacements);
+    if (closedToFollowups.has(result.status)) {
+      delete ticket.pause;
+      promoteQueuedFollowups(state, ticket, replacements);
+    }
   }
 }

@@ -31,6 +31,9 @@ Commands:
   goal <goal.json>            Queue a DAG with explicit artifact imports / exports
   inbox
   status [ticket-id | --goal goal-id]
+  pause <ticket-id> [reason] [--request-id ID]
+  resume <ticket-id> [--request-id ID]
+  cancel <ticket-id> [reason] [--request-id ID]
   checkpoint <ticket-id>
   decide <ticket-id> <approve|reject> [feedback]  (or pass a JSON decision)
   pump
@@ -57,6 +60,7 @@ async function main() {
       mode: { type: 'string' },
       ticket: { type: 'string' },
       'message-id': { type: 'string' },
+      'request-id': { type: 'string' },
       'max-concurrency': { type: 'string' },
       'max-operations': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
@@ -66,9 +70,9 @@ async function main() {
     process.stdout.write(usage + '\n');
     return;
   }
-  const commandOptions = { submit: ['runner', 'mandate', 'subscription'], status: ['goal'],
+  const commandOptions = { pause: ['request-id'], resume: ['request-id'], cancel: ['request-id'], submit: ['runner', 'mandate', 'subscription'], status: ['goal'],
     message: ['runner', 'mandate', 'subscription', 'mode', 'ticket', 'message-id'] };
-  for (const name of ['runner', 'mandate', 'subscription', 'goal', 'mode', 'ticket', 'message-id']) {
+  for (const name of ['runner', 'mandate', 'subscription', 'goal', 'mode', 'ticket', 'message-id', 'request-id']) {
     if (values[name] !== undefined && !commandOptions[command]?.includes(name)) {
       throw new Error(`--${name} is invalid for ${command}`);
     }
@@ -161,6 +165,14 @@ async function main() {
           ...(args.length ? { ticketId: args[0] } : {}),
           ...(values.goal === undefined ? {} : { goalId: values.goal }),
         });
+        break;
+      case 'pause':
+      case 'resume':
+      case 'cancel':
+        arity(1, command === 'resume' ? 1 : Infinity);
+        result = await run('control_task', { ticketId: args[0], action: command,
+          ...(values['request-id'] === undefined ? {} : { requestId: values['request-id'] }),
+          ...(args.length > 1 ? { reason: args.slice(1).join(' ') } : {}) });
         break;
       case 'checkpoint':
         arity(1);
