@@ -438,8 +438,10 @@ class Adapter:
     def work(self, folder, state, model, output):
         self.harness.call("admit", "--round", state["round"])
         sha = self.seal(folder, state, write_manifest=True)["artifact_sha"]
-        write(folder / "work.md", f"# Work\n\nmodel：{line(model)}\nartifact_sha：{sha}\n\n"
+        report = folder / "work.md"
+        write(report, f"# Work\n\nmodel：{line(model)}\nartifact_sha：{sha}\n\n"
               + quoted(output["summary"]) + "\n")
+        state["frozen"] = {**state["frozen"], report.name: digest(report)}
         state.update(artifactSha=sha, workModel=model)
         self.ask("CHECK", state)
 

@@ -186,6 +186,17 @@ class AdapterTest(unittest.TestCase):
         self.assertFalse((self.workspace / "5_release").exists())
         self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
 
+    def test_approval_rejects_edits_to_the_reviewed_work_report(self):
+        self.start()
+        waiting = self.until_approval()
+        report = "3_runs/round_001/work.md"
+        original = (self.workspace / report).read_text(encoding="utf-8")
+        self.write(report, original + "\n另一版工作说明\n")
+        error = self.dispatch("decide", decision={"action": "approve"}, succeeds=False)
+        self.assertIn("Frozen round file changed: work.md", error)
+        self.assertFalse((self.workspace / "5_release").exists())
+        self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
+
     def test_gate_rejects_raw_input_edits_after_the_round_snapshot(self):
         self.start()
         gate = self.dispatch("step")
