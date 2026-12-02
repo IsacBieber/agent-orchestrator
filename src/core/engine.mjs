@@ -6,6 +6,7 @@ import { artifactName, artifactPath, validateExports, publishArtifacts, material
 
 const terminal = new Set(['completed', 'failed', 'handback', 'blocked', 'cancelled']);
 const closedToFollowups = new Set(['failed', 'handback', 'blocked', 'cancelled']);
+const runnerBindingMessage = id => `Runner binding changed for ${id}. Restore its previous manifest or start a new ticket.`;
 
 function lookup(records, key) {
   return Object.hasOwn(records, key) ? records[key] : undefined;
@@ -96,6 +97,7 @@ function cancelAtBoundary(state, ticket, operation, settledAs) {
   ticket.cancelledInputs = takePendingInputs(state, ticket, operation, 'cancelled');
   delete ticket.pause;
   delete ticket.cancelRequest;
+  delete ticket.runnerBindingIssue;
   ticket.status = 'cancelled';
   ticket.outcome ??= 'cancelled';
   ticket.updatedAt = ticket.cancellation.effectiveAt;
@@ -171,6 +173,7 @@ const checkpointIdentity = ticket => `${ticket.id}:${ticket.turn}`;
 const milestoneIdentity = milestone => createHash('sha256').update(JSON.stringify(milestone)).digest('base64url').slice(0, 22);
 
 function attentionMilestone(state, ticket) {
+  if (ticket.runnerBindingIssue) return { status: 'runner_binding_changed', detectedAt: ticket.runnerBindingIssue.detectedAt };
   if (ticket.uncertainRole) return { status: 'operation_unknown', recoveryId: ticket.uncertainRole.recoveryId,
     operationId: ticket.uncertainRole.operationId };
   if (ticket.pause?.effectiveAt && !ticket.operation) return { status: 'paused', effectiveAt: ticket.pause.effectiveAt };
@@ -234,6 +237,7 @@ function summarizeTicket(state, ticket, defaultMaxOperations) {
     pendingFollowups: ticket.followups.length + (ticket.activeFollowup ? 1 : 0),
     ...(ticket.operation ? { operation: ticket.operation.kind } : {}),
     ...(ticket.uncertainRole ? { uncertainRole: ticket.uncertainRole } : {}),
+    ...(ticket.runnerBindingIssue ? { runnerBindingIssue: ticket.runnerBindingIssue } : {}),
     ...(ticket.error ? { error: ticket.error } : {}),
     ...(ticket.workspace ? { workspace: ticket.workspace.path } : {}),
     ...(ticket.updatedAt ? { updatedAt: ticket.updatedAt } : {}),
@@ -571,6 +575,7 @@ export class OrchestratorEngine {
       const pending = nextOperation(ticket, state);
       let group = 'active';
       if (ticket.status === 'cancelled' || (ticket.status === 'completed' && !ticket.operation && !ticket.followups.length && !ticket.activeFollowup && !ticket.cancelRequest)) group = 'done';
+      else if (ticket.runnerBindingIssue) group = 'attention';
       else if (ticket.cancelRequest) group = 'active';
       else if (ticket.uncertainRole || ticket.pause?.effectiveAt) group = 'attention';
       else if ((ticket.status === 'awaiting_human' && !pending) || closedToFollowups.has(ticket.status)) group = 'attention';
@@ -714,6 +719,9 @@ export class OrchestratorEngine {
   async getCheckpointRecord(ticketId) {
     const ticket = this.#requireTicket(await this.#store.read(), ticketId);
     if (!Object.hasOwn(ticket, 'opaqueToken')) throw new Error('Ticket has no runner checkpoint yet');
+    if (ticket.runnerBinding && ticket.runnerBinding !== this.#registry.binding?.(ticket.runnerId)) {
+      throw new Error(runnerBindingMessage(ticket.runnerId));
+    }
     const response = await this.#client(ticket).checkpoint(this.#request(ticket, { id: randomUUID() }));
     return {
       checkpointId: checkpointIdentity(ticket),
@@ -790,6 +798,17 @@ export class OrchestratorEngine {
       for (const ticket of tickets) {
         const kind = nextOperation(ticket, state);
         if (!kind) continue;
+        const binding = this.#registry.binding?.(ticket.runnerId);
+        if (ticket.runnerBinding && ticket.runnerBinding !== binding) {
+          if (!ticket.runnerBindingIssue) {
+            const message = runnerBindingMessage(ticket.runnerId);
+            ticket.runnerBindingIssue = { detectedAt: new Date().toISOString(), message };
+            addNotice(state, ticket.id, { code: 'RUNNER_BINDING_CHANGED', message, quiet: false });
+            transitions++;
+          }
+          continue;
+        }
+        delete ticket.runnerBindingIssue;
         if (kind === 'role' && ticket.operation) {
           const { operation } = ticket;
           if (operation.retryAuthorized) delete operation.retryAuthorized;
@@ -840,6 +859,10 @@ export class OrchestratorEngine {
             ticket.importSources ??= ticket.imports.map(spec => ({ ...spec, publication: state.tickets[spec.from].publication ?? null }));
           }
           ticket.operation = operation;
+        }
+        if (binding && !ticket.runnerBinding) {
+          ticket.runnerBinding = binding;
+          state.version = Math.max(state.version, 6);
         }
         jobs.push(ticket);
         if (jobs.length === available) break;

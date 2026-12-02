@@ -163,6 +163,7 @@ test('one dispatch atomically queues a DAG and explicit followup and survives un
   assert.deepEqual(await reopened.dispatchMessage(request), first);
   assert.equal((await reopened.getDispatch(request.requestId)).followups[0].status, 'queued');
   assert.deepEqual((await reopened.getDispatch(request.requestId)).tasks.review.waitingOn, [first.ticketIds.work]);
+  assert.equal((await store.read()).version, 3);
   await reopened.waitForIdle();
 
   const status = await reopened.getDispatch(request.requestId);
@@ -175,7 +176,7 @@ test('one dispatch atomically queues a DAG and explicit followup and survives un
   assert.equal((await reopened.getTicket(other.id)).output, 'bound later');
   assert.equal((await store.read()).subscriptions.mobile.ticketId, other.id);
   await reopened.controlTask({ ticketId: target.id, action: 'pause' });
-  assert.equal((await store.read()).version, 3);
+  assert.equal((await store.read()).version, 6);
 });
 
 test('dispatch follows the exact input through handback, queued failure, and cancellation without creating replacement tickets', async t => {
@@ -336,7 +337,7 @@ test('role operations retain their chosen model on restart and refuse a changed 
     await engine.pump();
     await until(() => requests.length === 1);
     const original = await store.read();
-    assert.equal(original.version, 4);
+    assert.equal(original.version, 6);
     release();
     await engine.stop();
 
@@ -663,6 +664,47 @@ test('a reopened engine replays a persisted operation using its original ID', as
   assert.equal(call.request.operationId, 'persisted-operation');
 });
 
+test('replacing a runner under the same ID holds its saved operation until the original binding returns', async t => {
+  const { engine, store, config, registry, runnerDir, calls, manifest } = await setup(t);
+  const requestId = 'runner-binding';
+  const { ticketIds: { review: id } } = await engine.dispatchMessage({ requestId, runnerId: manifest.id,
+    tasks: [{ id: 'review', prompt: 'pause' }] });
+  await engine.waitForIdle();
+  const { checkpointId } = await engine.getCheckpointRecord(id);
+  await engine.submitDecision(id, { action: 'approve' }, { checkpointId });
+  await store.update(state => {
+    const row = state.tickets[id];
+    row.operation = { kind: 'decide', id: 'prepared-decision', decision: row.decision };
+    delete row.decision;
+  });
+
+  const [{ manifestPath }] = registry.list();
+  await writeFile(path.join(runnerDir, 'replacement.mjs'), `
+console.log(JSON.stringify(process.argv[2] === 'checkpoint'
+  ? { checkpoint: 'replacement checkpoint' }
+  : { status: 'completed', opaqueToken: 'replacement result' }));
+`);
+  await writeFile(manifestPath, JSON.stringify({ ...manifest, args: ['replacement.mjs'] }));
+  const changed = new OrchestratorEngine({ ...config, registry: await RunnerRegistry.discover(manifestPath) });
+  await changed.waitForIdle();
+  const held = await changed.waitForDispatch(requestId, { timeoutMs: 0 });
+  assert.equal(held.settled, false);
+  assert.equal(held.milestones[0].status, 'runner_binding_changed');
+  assert.equal((await changed.getInbox()).attention[0].id, id);
+  await assert.rejects(changed.getCheckpointRecord(id), /Runner binding changed/);
+  assert.equal((await changed.getTicket(id)).operation.id, 'prepared-decision');
+  const unrelated = await changed.submitTask(task('use the current binding'));
+  await changed.waitForIdle();
+  assert.equal((await changed.getTicket(unrelated.id)).status, 'completed');
+  assert.equal((await changed.getTicket(id)).operation.id, 'prepared-decision');
+
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  const restored = new OrchestratorEngine({ ...config, registry: await RunnerRegistry.discover(manifestPath) });
+  await restored.waitForIdle();
+  assert.equal((await restored.getTicket(id)).status, 'completed');
+  assert.equal((await calls(id)).at(-1).request.operationId, 'prepared-decision');
+});
+
 test('replayed starts verify previously prepared artifact inputs before calling the runner', async t => {
   const { engine, store, stateFile, config, calls, root } = await setup(t, { workspaceBase: 'w' });
   await writeFile(path.join(root, 'source', 'report.txt'), 'producer output');
@@ -750,7 +792,7 @@ test('explicitly routed followups stay on their original tickets after a failure
   assert.equal(state.tickets[returning.id].heldInputs.activeFollowup.prompt, 'send back');
   assert.deepEqual(state.tickets[returning.id].heldInputs.followups.map(message => message.prompt), ['extra for returning ticket']);
   assert.equal(state.subscriptions['return-chat'].ticketId, returning.id);
-  assert.equal(state.version, 5);
+  assert.equal(state.version, 6);
 });
 
 test('message receipts deduplicate concurrent retries and survive restarts and subscription rebinding', async t => {
@@ -901,9 +943,10 @@ test('scheduler pauses persist across reopen, hold followups, and do not spend o
   await engine.controlTask({ ticketId: a.id, action: 'pause', reason: '先停 A' });
   await engine.controlTask({ ticketId: a.id, action: 'pause' });
   await engine.routeMessage({ ticketId: a.id, prompt: 'held followup' });
+  assert.equal((await store.read()).version, 5);
   const reopened = new OrchestratorEngine(config);
   await reopened.waitForIdle();
-  assert.equal((await store.read()).version, 5);
+  assert.equal((await store.read()).version, 6);
   assert.equal((await reopened.getTicket(a.id)).pause.reason, '先停 A');
   assert.equal((await calls(a.id)).length, 0);
   assert.equal((await reopened.getTicket(a.id)).operationCount ?? 0, 0);

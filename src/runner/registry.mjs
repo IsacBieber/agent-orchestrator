@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { SpiRunnerClient, SPI_VERSION } from './spi-client.mjs';
@@ -46,7 +47,7 @@ async function readManifest(file) {
 
 /** Discover runner manifests and construct subprocess clients by runner ID. */
 export class RunnerRegistry {
-  #manifests = new Map();
+  #runners = new Map();
 
   /** Scan the supplied directories or manifests. Duplicate runner IDs are rejected. */
   static async discover(locations) {
@@ -59,21 +60,27 @@ export class RunnerRegistry {
     for (const file of [...files].sort()) {
       const manifest = await readManifest(file);
       if (registry.has(manifest.id)) throw new Error(`Duplicate runner ID: ${manifest.id}`);
-      registry.#manifests.set(manifest.id, manifest);
+      const { spiVersion, command, args, cwd } = manifest;
+      const binding = createHash('sha256').update(JSON.stringify([spiVersion, command, args, cwd])).digest('hex');
+      registry.#runners.set(manifest.id, { manifest, binding });
     }
     return registry;
   }
 
   has(id) {
-    return this.#manifests.has(id);
+    return this.#runners.has(id);
   }
 
   list() {
-    return [...this.#manifests.values()];
+    return Array.from(this.#runners.values(), ({ manifest }) => manifest);
+  }
+
+  binding(id) {
+    return this.#runners.get(id)?.binding;
   }
 
   client(id, options) {
-    const manifest = this.#manifests.get(id);
+    const manifest = this.#runners.get(id)?.manifest;
     if (!manifest) throw new Error(`Unknown runner: ${id}`);
     return new SpiRunnerClient(manifest, options);
   }

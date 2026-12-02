@@ -46,6 +46,8 @@ Except for `probe`, requests from the engine include these fields:
 
 Persist or otherwise make runner state recoverable across invocations. An advancing command replayed with the same ticket and operation IDs must return the original transition without repeating its side effects. The orchestrator persists the operation before dispatch and commits its result afterward. A runner can use the supplied workspace for local state.
 
+On its first dispatch, a ticket records the runner's configured SPI version, command, arguments and working directory as a fingerprint. If the runner ID later resolves to different settings, the scheduler reports `runner_binding_changed` and preserves the pending operation. Restore the original binding and restart the scheduler to continue under the same operation ID. Install incompatible runner implementations under a new ID. A fingerprint covers manifest settings, so replacing code in place with identical settings requires a new runner ID for an incompatible upgrade. Older tickets without a saved binding record it on their next dispatch.
+
 ## Subcommands
 
 | Command | Additional request fields | Response |
@@ -110,4 +112,4 @@ CLI, stdio MCP and Cordis entry points automatically discover or launch a user-p
 
 Cancellation before the first completed outcome yields host status/outcome `cancelled` and blocks queued dependents. It archives queued followups/decisions instead of promoting them. Cancelling later followups preserves the original completed outcome and prior publications. Final cancellation metadata records the settling operation ID, kind and result status; it is not a rollback of that operation's effects. Stable request IDs are scoped to a ticket, deduplicate controls durably, and return current ticket state on replay without reapplying older intent. Reusing an ID with different action/reason fails atomically.
 
-The host reads store versions 1–5. Task controls require at least v2. One-turn dispatch requires v3, role recovery and executor bindings require v4, and pinned followups through `routeMessage` require v5. Use the scheduler that supports the store version. SPI 1.0 continues to work with existing runners. See [task controls](task-controls.zh-CN.md) and the [host adapter guide](host-adapters.zh-CN.md).
+The host reads store versions 1–6. Task controls require at least v2. One-turn dispatch requires v3, role recovery and executor bindings require v4, pinned followups through `routeMessage` require v5, and runner binding requires v6. Use the scheduler that supports the store version. SPI 1.0 continues to work with existing runners. See [task controls](task-controls.zh-CN.md) and the [host adapter guide](host-adapters.zh-CN.md).
