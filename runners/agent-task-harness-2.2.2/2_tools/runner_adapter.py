@@ -23,6 +23,7 @@ DECISION = Path("4_review/decision.md")
 RUNS = Path("3_runs")
 RELEASES = Path("5_release")
 VERDICTS = ("PASS", "FAIL", "BLOCKED")
+REQUIREMENT_REFERENCE = re.compile(r"\[(R\d+)\]")
 
 
 def read(path, default=None):
@@ -107,7 +108,10 @@ def next_number(names):
 def requirements(text):
     active = {}
     seen = set()
-    for row in text.splitlines():
+    first_reference = {}
+    for number, row in enumerate(text.splitlines(), 1):
+        for key in REQUIREMENT_REFERENCE.findall(row):
+            first_reference.setdefault(key, number)
         # The native Harness uses the first requirement marker on each line.
         entry = re.search(r"\[(R\d+)\]\[(ACTIVE|SUPERSEDED[^\]]*)\]\s*(.*)", row)
         if entry:
@@ -115,6 +119,9 @@ def requirements(text):
             require(key not in seen, f"Duplicate requirement ID: {key}")
             seen.add(key)
             if status == "ACTIVE":
+                # Native evidence binds to the first line containing [ID].
+                first = first_reference[key]
+                require(first == number, f"{key} is referenced before its requirement row (lines {first} and {number})")
                 active[key] = description.strip()
     return active
 
@@ -478,12 +485,17 @@ class Adapter:
                 content,
             )
             ids = [int(item) for item in re.findall(r"\[R(\d+)\]\[(?:ACTIVE|SUPERSEDED[^\]]*)\]", content)]
-            first_id = max(ids, default=0) + 1
+            index = max(ids, default=0) + 1
+            referenced = set(REQUIREMENT_REFERENCE.findall(content))
             new_sections = [(num, body) for num, body in zip(sections[::2], sections[1::2]) if int(num) > cursor]
             rows = []
-            for index, (num, body) in enumerate(new_sections, first_id):
+            for num, body in new_sections:
                 summary = line(" ".join(item.removeprefix("> ") for item in body.splitlines()))
+                while f"R{index}" in referenced:
+                    index += 1
                 rows.append(f"- [R{index}][ACTIVE] {summary} 来源：Input {num}")
+                referenced.update(REQUIREMENT_REFERENCE.findall(summary))
+                index += 1
             header = f"已处理至：{state['revision']}"
             content, count = re.subn(r"(?m)^已处理至[ \t]*[:：].*$", header, content, count=1)
             if not count:

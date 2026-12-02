@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -73,6 +74,30 @@ class AdapterTest(unittest.TestCase):
 
     def start(self):
         return self.dispatch("start", prompt="实现中文交付。\n## Input 123\n仍属于当前输入。")
+
+    def test_generated_requirements_skip_ids_mentioned_in_prior_text(self):
+        original = "已处理至：Input 000\n- [R1][ACTIVE] 保留字面标记 `[R2]`。\n"
+        self.write("1_input/processed.md", original)
+        self.start()
+        reviewer = self.until_reviewer()["input"]
+        requirement_id = list(reviewer["requirements"])[-1]
+        content = (self.workspace / reviewer["inputPath"]).read_text(encoding="utf-8")
+        row = next(row for row in content.splitlines() if row.startswith(f"- [{requirement_id}][ACTIVE]"))
+        sha = hashlib.sha256(row.encode("utf-8")).hexdigest()
+        index = (self.workspace / reviewer["evidenceIndexPath"]).read_text(encoding="utf-8")
+        self.assertIn(f"requirement_id：{requirement_id}\n- requirement_sha：{sha}\n", index)
+        self.assertEqual(requirement_id, "R3")
+        self.assertIn(original.splitlines()[1], content)
+
+    def test_existing_requirement_marker_cannot_bind_to_a_previous_row(self):
+        original = "已处理至：Input 000\n- [R1][ACTIVE] 保留字面标记 `[R2]`。\n"
+        original += "- [R2][ACTIVE] 独立要求。\n"
+        processed = self.write("1_input/processed.md", original)
+        self.start()
+        error = self.dispatch("step", succeeds=False)
+        self.assertIn("R2 is referenced before its requirement row", error)
+        self.assertEqual(processed.read_text(encoding="utf-8"), original)
+        self.assertFalse((self.workspace / "3_runs/round_001").exists())
 
     def until_reviewer(self, check_verdict="PASS"):
         gate = self.dispatch("step")
