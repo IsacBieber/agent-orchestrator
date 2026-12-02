@@ -1,5 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { mkdir, open, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { replaceFile } from './atomic-file.mjs';
@@ -44,7 +45,7 @@ export class AtomicFileStore {
     if (!isUtf8(content)) throw new Error('Scheduler state contains invalid UTF-8');
     const state = JSON.parse(content.toString('utf8'));
     if (![1, 2, 3, 4, 5, 6, 7, 8, 9].includes(state?.version)) throw new Error('Unsupported store version');
-    if (this.#sourceRoot && state.sourceRoot !== undefined && path.relative(this.#sourceRoot, state.sourceRoot) !== '') {
+    if (this.#sourceRoot && state.sourceRoot !== undefined && this.#sourceRoot !== state.sourceRoot) {
       throw Object.assign(new Error(`Store belongs to a different source project: ${state.sourceRoot}`), { code: 'STORE_SOURCE_CHANGED' });
     }
     return state;
@@ -55,7 +56,10 @@ export class AtomicFileStore {
     const key = this.#key();
     const listeners = commitListeners.get(key) ?? new Set();
     commitListeners.set(key, listeners);
-    const subscription = content => listener(content);
+    const subscription = (content, file) => {
+      // Windows writers share a conservative queue for case aliases. Verify which file committed.
+      if (file === this.#file || realpathSync.native(file) === realpathSync.native(this.#file)) listener(content);
+    };
     listeners.add(subscription);
     return () => {
       if (listeners.delete(subscription) && listeners.size === 0) commitListeners.delete(key);
@@ -84,7 +88,7 @@ export class AtomicFileStore {
         await this.#write(after);
         for (const notify of [...(commitListeners.get(key) ?? [])]) {
           // Observers cannot turn an already committed write into a failed transaction.
-          try { notify(after); } catch {}
+          try { notify(after, this.#file); } catch {}
         }
       }
       return result;

@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import { AtomicFileStore } from '../../src/index.mjs';
 import { acquireStoreLease } from '../../src/core/store-lease.mjs';
+
+const exec = promisify(execFile);
 
 async function setup(t) {
   const directory = await mkdtemp(path.join(tmpdir(), 'orchestrator-store-'));
@@ -62,6 +66,38 @@ test('a dangling store link shares ownership with its future target and survives
     assert.equal(await readlink(alias), path.relative(directory, target));
     assert.equal((await new AtomicFileStore(indirect).read()).turn, 1);
   } finally { await lease.release(); }
+});
+
+test('Windows keeps distinct stores and source directories that differ only in case', { skip: process.platform !== 'win32' }, async t => {
+  const { directory, file } = await setup(t);
+  try {
+    await exec('fsutil.exe', ['file', 'setCaseSensitiveInfo', directory, 'enable'], { windowsHide: true });
+  } catch (error) {
+    if ([1, 'ENOENT'].includes(error.code)) return t.skip('Host cannot enable NTFS case sensitivity');
+    throw error;
+  }
+  const upperSource = path.join(directory, 'Source');
+  const lowerSource = path.join(directory, 'source');
+  await Promise.all([mkdir(upperSource), mkdir(lowerSource)]);
+  const [firstRoot, secondRoot] = await Promise.all([realpath(upperSource), realpath(lowerSource)]);
+  const upperFile = path.join(directory, 'State.json');
+  const upper = await acquireStoreLease(upperFile);
+  t.after(() => upper.release());
+  const lower = await acquireStoreLease(file);
+  t.after(() => lower.release());
+  const a = new AtomicFileStore(upper.file, { sourceRoot: firstRoot });
+  const b = new AtomicFileStore(lower.file, { sourceRoot: secondRoot });
+  const seen = [];
+  t.after(b.subscribeToCommits(content => seen.push(JSON.parse(content).turn)));
+
+  await a.update(state => { state.turn = 1; });
+  await b.update(state => { state.turn = 2; });
+  assert.equal(JSON.parse(await readFile(upperFile, 'utf8')).turn, 1);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).turn, 2);
+  assert.deepEqual(seen, [2]);
+  await assert.rejects(new AtomicFileStore(upper.file, { sourceRoot: secondRoot }).read(), { code: 'STORE_SOURCE_CHANGED' });
+  await assert.rejects(acquireStoreLease(upperFile), { code: 'STORE_BUSY' });
+  await assert.rejects(acquireStoreLease(file), { code: 'STORE_BUSY' });
 });
 
 test('overlapping writers preserve every update and readers only observe committed snapshots', async t => {
