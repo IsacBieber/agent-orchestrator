@@ -330,23 +330,40 @@ process.stdin.on('end', () => {
   assert.deepEqual(config.permission, { bash: 'deny' });
   assert.deepEqual(config.mcp.orch, { type: 'local', command: ['mock-orch'], enabled: false });
   assert.deepEqual(config.mcp.docs, { type: 'remote', url: 'https://docs.invalid/mcp' });
-  console.log(JSON.stringify({ type: 'text', part: {
+  const truncated = Object.values(request.input.requirements).some(text => text.includes('截断'));
+  const emit = (type, part) => console.log(JSON.stringify({ type, sessionID: 'ses_fixture', part }));
+  emit('step_start', {});
+  emit('text', {
     text: JSON.stringify({ verdict: 'BLOCKED', summary: '无法执行范围检查' }),
-  } }));
+  });
+  emit('step_finish', { reason: truncated ? 'tool-calls' : 'stop' });
+  if (truncated) {
+    emit('step_start', {});
+    emit('step_finish', { reason: 'length' });
+  }
 });
 `, 'utf8'),
   ]);
-  const { engine } = await createHost({
+  const host = await createHost({
     root, store, runners: at(`../../runners/${harnessId}`),
     models: ['example/worker', 'example/reviewer'], roleCommand: null, opencode: process.execPath,
     autoPump: false,
   });
+  t.after(() => host.close());
+  const { engine } = host;
   const ticket = await engine.submitTask({ runnerId: harnessId, prompt: '范围检查' });
   await engine.waitForIdle();
   const result = await engine.getTicket(ticket.id);
   assert.equal(result.status, 'awaiting_human', result.error);
   assert.deepEqual(result.ticketModels, { gate: 'example/worker' });
   assert.deepEqual((await engine.getCheckpoint(ticket.id)).allowedDecisions, ['reject']);
+
+  const truncated = await engine.submitTask({ runnerId: harnessId, prompt: '范围检查后截断' });
+  await engine.waitForIdle();
+  const held = await engine.getTicket(truncated.id);
+  assert.equal(held.status, 'operation_unknown');
+  assert.match(held.uncertainRole.message, /OpenCode.*length/);
+  assert.deepEqual(held.ticketModels, {});
 });
 
 test('CLI message ingress persists receipts and exposes a compact inbox', { timeout: 35_000 }, async t => {

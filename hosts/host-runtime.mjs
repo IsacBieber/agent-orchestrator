@@ -82,15 +82,27 @@ function openCodeExecutor(command, inlineConfig) {
       // OpenCode V1 may fall back to its default agent when --agent is missing or unsuitable.
       env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...inlineConfig, default_agent: agent }) },
     });
-    const parts = [];
+    let text;
+    let finished;
     for (const line of stdout.split(/\r?\n/).filter(Boolean)) {
       const event = JSON.parse(line);
       if (event.type === 'error') throw new Error(`OpenCode role failed: ${JSON.stringify(event.error)}`);
-      if (event.type === 'text') parts.push(event.part.text);
+      if (event.type === 'step_start') {
+        text = undefined;
+        finished = undefined;
+      } else if (event.type === 'text') {
+        text = event.part.text;
+        finished = undefined;
+      } else if (event.type === 'step_finish') {
+        finished = { text, reason: event.part.reason };
+        text = undefined;
+      }
     }
-    const last = parts.at(-1);
-    if (!last) throw new Error('OpenCode returned no text for the role result');
-    const result = JSON.parse(last);
+    if (finished?.reason !== 'stop') {
+      throw new Error(`OpenCode role did not finish normally (${finished?.reason ?? 'missing step_finish'})`);
+    }
+    if (typeof finished.text !== 'string' || !finished.text.trim()) throw new Error('OpenCode returned no text for the role result');
+    const result = JSON.parse(finished.text);
     if (!object(result)) throw new Error('OpenCode role result must be a JSON object');
     await cache.update(state => {
       state.roleResults ??= {};

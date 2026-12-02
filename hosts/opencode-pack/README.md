@@ -27,6 +27,8 @@ For role execution, use an OpenCode V1 release with `default_agent` support, suc
 
 The server runs each requested Harness role in its ticket directory via `opencode run`, using the exact model selected by the engine. The role process inherits `OPENCODE_CONFIG_CONTENT` with `mcp.orch.enabled` set to `false` to avoid recursive dispatch. Its `default_agent` is set to the selected role so an unavailable role fails instead of falling back to the lead or build agent. The supplied role definitions return the adapter's JSON contract. The lead session uses MCP for task control.
 
+The role bridge reads the JSON result from the final `step_finish` with reason `stop`. An incomplete stream or a step stopped by truncation leaves the result unconfirmed.
+
 See the OpenCode references for the [V1 MCP configuration](https://opencode.ai/v1/docs/mcp-servers/), [agent files](https://opencode.ai/v1/docs/agents/) and [headless CLI](https://opencode.ai/v1/docs/cli/#run).
 
 ## One window or multiple lead sessions
