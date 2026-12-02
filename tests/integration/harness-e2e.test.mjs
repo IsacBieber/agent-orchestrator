@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
-  AtomicFileStore, GitWorktreeManager, OrchestratorEngine, RoleRouter, RunnerRegistry,
+  AtomicFileStore, DirWorkspaceManager, GitWorktreeManager, OrchestratorEngine, RoleRouter, RunnerRegistry,
 } from '../../src/index.mjs';
 
 const exec = promisify(execFile);
@@ -15,6 +15,74 @@ const repo = fileURLToPath(new URL('../../', import.meta.url));
 const harnessId = 'agent-task-harness-2.2.2';
 const mockId = 'simple-v3-mock';
 const git = (root, ...args) => exec('git', ['-C', root, ...args], { windowsHide: true });
+
+test('a Harness ledger write failure after appending input keeps the original operation recoverable', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'orch-harness-ledger-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = path.join(root, 'source');
+  await mkdir(path.join(source, '2_tools'), { recursive: true });
+  const wrapper = path.join(root, 'inject_ledger_fault.py');
+  const manifest = path.join(root, 'runner.manifest.json');
+  const adapter = path.join(repo, 'runners', harnessId, '2_tools', 'runner_adapter.py');
+  const fixture = path.join(repo, 'tests', 'fixtures', harnessId, '2_tools', 'harness.py');
+  await Promise.all([
+    copyFile(fixture, path.join(source, '2_tools', 'harness.py')),
+    writeFile(manifest, JSON.stringify({
+      id: harnessId, spiVersion: '1.0', command: 'python', args: ['-X', 'utf8', wrapper, adapter],
+    })),
+    writeFile(wrapper, `
+import json
+from pathlib import Path
+import runpy
+import sys
+
+replace = Path.replace
+
+def fail_one_commit(source, target):
+    target = Path(target)
+    marker = target.with_suffix('.injected-fault')
+    if target.name == 'state.json' and not marker.exists():
+        ledger = json.loads(source.read_text(encoding='utf-8'))
+        if ledger['head'] and ledger['pending'] is None:
+            marker.touch()
+            raise PermissionError('simulated Harness ledger sharing conflict')
+    return replace(source, target)
+
+Path.replace = fail_one_commit
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+`),
+  ]);
+  const storePath = path.join(root, 'store.json');
+  const options = {
+    registry: await RunnerRegistry.discover(manifest),
+    workspaceManager: new DirWorkspaceManager(source),
+    roleRouter: new RoleRouter({ models: ['local/unused'] }),
+    roleExecutor: () => assert.fail('No role runs within one operation'),
+    autoPump: false,
+  };
+  const open = () => new OrchestratorEngine({ ...options, store: new AtomicFileStore(storePath) });
+  const engine = open();
+  const { id } = await engine.submitTask({ runnerId: harnessId, prompt: '只追加一次', maxOperations: 1 });
+  await engine.waitForIdle();
+  const interrupted = await engine.getTicket(id);
+  const raw = path.join(interrupted.workspace.path, '1_input', 'raw.md');
+  const content = await readFile(raw, 'utf8');
+  assert.match(content, /只追加一次/);
+  assert.equal(interrupted.outcome, null);
+  assert.match(interrupted.runnerResultUnknown.message, /simulated Harness ledger sharing conflict/);
+  const { operationId } = interrupted.runnerResultUnknown;
+
+  const reopened = open();
+  await reopened.controlTask({ ticketId: id, action: 'resume' });
+  await reopened.waitForIdle();
+  const recovered = await reopened.getTicket(id);
+  assert.equal(recovered.runnerResultUnknown, undefined);
+  assert.equal(recovered.operationCount, 1);
+  assert.equal(recovered.opaqueToken.operationId, operationId);
+  assert.equal(recovered.output.stage, 'INPUT_PROCESSING');
+  assert.equal(await readFile(raw, 'utf8'), content);
+});
 
 test('mixed runner goal reworks, separates role models, releases through Harness, and merges', {
   timeout: 60_000,

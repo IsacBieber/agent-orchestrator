@@ -152,6 +152,10 @@ class Harness:
         return native[f"cmd_{command}"](args)
 
 
+class LedgerWriteError(Exception):
+    pass
+
+
 class Adapter:
     def __init__(self, request):
         self.request = request
@@ -166,7 +170,10 @@ class Adapter:
         self.file = runtime / "state.json"
 
     def save(self):
-        write(self.file, json.dumps(self.ledger, ensure_ascii=False) + "\n")
+        try:
+            write(self.file, json.dumps(self.ledger, ensure_ascii=False) + "\n")
+        except OSError as error:
+            raise LedgerWriteError(f"Cannot persist the Harness ledger: {error}") from error
 
     def invoke(self, command):
         if command == "checkpoint":
@@ -638,6 +645,9 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except (LedgerWriteError, subprocess.TimeoutExpired) as error:
+        print(f"ORCH_RUNNER_RESULT_UNKNOWN: {error}", file=sys.stderr)
+        sys.exit(75)
     except Exception as error:
         print(f"runner_adapter: {error}", file=sys.stderr)
         sys.exit(1)
