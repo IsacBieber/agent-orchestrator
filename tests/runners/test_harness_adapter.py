@@ -463,6 +463,74 @@ adapter(json.load(sys.stdin)).invoke(sys.argv[2])
         raw = (self.workspace / gate["input"]["rawInputPath"]).read_text(encoding="utf-8")
         self.assertIn("## Input 001\n\n" + "\n".join("> " + line for line in prompt.splitlines()), raw)
 
+    def test_interrupted_review_preserves_edits_and_replays_its_own_output(self):
+        self.start()
+        self.until_reviewer()
+        self.role("reviewer", "auditor", verdict="PASS")
+        decision = self.write("4_review/decision.md", "review_id：NONE\n决策：PENDING\n")
+        review = self.write("4_review/REVIEW.md", "# Review template\n")
+        original_decision, original_review = decision.read_bytes(), review.read_bytes()
+        request = {"ticketId": "ticket", "operationId": "pending-review", "workspace": str(self.workspace),
+                   "opaqueToken": self.token, "mandate": None}
+        inject_interruption = """
+import json
+import runpy
+import sys
+
+sys.stdin.reconfigure(encoding='utf-8')
+adapter = runpy.run_path(sys.argv[1])['Adapter']
+if sys.argv[2] == 'prepare':
+    save = adapter.save
+    def interrupt_after_prepare(self):
+        save(self)
+        if self.pending and ('reviewBase' in self.pending or 'reviewPlan' in self.pending):
+            sys.exit(17)
+    adapter.save = interrupt_after_prepare
+elif sys.argv[2] == 'write-review':
+    implementation = adapter.review.__globals__
+    write = implementation['write']
+    def interrupt_first_review_file(path, content):
+        write(path, content)
+        if path.name == 'REVIEW.md':
+            sys.exit(17)
+    implementation['write'] = interrupt_first_review_file
+else:
+    adapter.emit = lambda *args, **kwargs: sys.exit(17)
+adapter(json.load(sys.stdin)).invoke('step')
+"""
+
+        def interrupt(phase):
+            proc = subprocess.run(
+                [sys.executable, "-c", inject_interruption, str(self.script), phase], cwd=self.workspace,
+                input=json.dumps(request, ensure_ascii=False), encoding="utf-8",
+                capture_output=True, timeout=30, check=False,
+            )
+            self.assertEqual(proc.returncode, 17, proc.stderr)
+
+        interrupt("prepare")
+        for file, original in ((decision, original_decision), (review, original_review)):
+            edited = original + b"manually recorded after interruption\n"
+            file.write_bytes(edited)
+            self.assertIn("ORCH_RUNNER_RESULT_UNKNOWN:", self.run_request("step", request, succeeds=False))
+            self.assertEqual(file.read_bytes(), edited)
+            file.write_bytes(original)
+        interrupt("write-review")
+        self.assertEqual(decision.read_bytes(), original_decision)
+        self.assertNotEqual(review.read_bytes(), original_review)
+        interrupt("emit")
+        native_decision, native_review = decision.read_bytes(), review.read_bytes()
+
+        ledger_path = self.workspace / ".agent-orchestrator/harness-2.2.2/state.json"
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        del ledger["pending"]["reviewPlan"]
+        ledger["pending"]["reviewBase"] = original_decision.decode("utf-8")
+        ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+        result = self.run_request("step", request)
+        self.assertEqual(result["status"], "awaiting_human")
+        self.assertEqual(decision.read_bytes(), native_decision)
+        self.assertEqual(review.read_bytes(), native_review)
+        self.assertEqual(self.run_request("step", request), result)
+
     def test_replay_after_interruption_between_native_release_and_spi_commit(self):
         self.start()
         waiting = self.until_approval()

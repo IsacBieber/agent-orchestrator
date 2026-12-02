@@ -25,4 +25,6 @@ Check and reviewer accept `PASS`, `FAIL`, and `BLOCKED`. Evidence outcomes are `
 
 If a decision is malformed or attempts an unsupported action, the adapter reports the error and keeps the review pending. Fetch the current checkpoint before correcting the decision.
 
+Creating a review records the native output and the two review files' original hashes before writing. An interrupted operation can finish writing its prepared review. Edits made in the meantime are preserved and reported as an unconfirmed operation.
+
 The native seal records file contents. For candidates created with this adapter version, `artifactTreeSha` also records the directory layout, including empty directories, and filesystem-reported modes below the artifact root. The adapter checks both fingerprints before approval and on the released copy. Artifact paths must fit on one line in the native manifest. A release mismatch rolls back that release and restores the pending review. Approval rollback preserves the raw input. If rollback cannot finish, the scheduler keeps the approval operation unconfirmed for recovery with its original ID.

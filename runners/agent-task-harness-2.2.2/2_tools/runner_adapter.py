@@ -52,6 +52,13 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def digest_if_present(path):
+    try:
+        return digest(path)
+    except FileNotFoundError:
+        return None
+
+
 def require(condition, message, *, exception=ValueError):
     if not condition:
         raise exception(message)
@@ -174,6 +181,28 @@ class Harness:
         if command == "evidence":
             args.command = args.command_text
         return native[f"cmd_{command}"](args)
+
+    def render_review(self, round_name, kind, *, compare_existing=False):
+        native = load_native(self.script)
+        args = native["build_parser"]().parse_args([
+            "--root", str(self.root), "review", "--round", round_name, "--kind", kind,
+        ])
+        output = {}
+
+        def capture(path, content):
+            file = path.relative_to(self.root)
+            require(file in (REVIEW, DECISION), f"Unexpected native review output: {file}")
+            output[file.as_posix()] = content
+
+        # Render with the pinned native implementation before writing either file.
+        render = native["cmd_review"]
+        render.__globals__["write_atomic"] = capture
+        if compare_existing:
+            # A legacy journal can already have both files. Render for byte comparison only.
+            render.__globals__["ensure_decision_free"] = lambda _root: None
+        review = render(args)
+        require(set(output) == {REVIEW.as_posix(), DECISION.as_posix()}, "Incomplete native review output")
+        return review, output
 
 
 class UnconfirmedOperation(Exception):
@@ -347,10 +376,7 @@ class Adapter:
         self.new_input(close_review=self.previous["stage"] == "WAIT_HUMAN")
 
     def processed_digest(self):
-        try:
-            return digest(self.root / PROCESSED)
-        except FileNotFoundError:
-            return None
+        return digest_if_present(self.root / PROCESSED)
 
     def emit_input(self, state, output=None):
         self.check_local_paths("Harness input path", RAW, PROCESSED)
@@ -665,17 +691,39 @@ class Adapter:
 
     def review(self, state):
         folder = self.root / RUNS / state["round"]
-        self.check_candidate(folder, state)
-        self.check_local_paths("Native review path", REVIEW, DECISION)
-        draft = read(self.root / DECISION, "")
-        require(field(draft, "决策", "PENDING") == "PENDING", "Native decision is already filled")
-        if "reviewBase" not in self.pending:
-            self.pending["reviewBase"] = draft
+        plan = self.pending.get("reviewPlan")
+        try:
+            self.check_candidate(folder, state)
+            self.check_local_paths("Native review path", REVIEW, DECISION)
+        except (OSError, ValueError) as error:
+            if plan is not None or "reviewBase" in self.pending:
+                raise UnconfirmedOperation(f"Cannot resume the pending Harness review: {error}") from error
+            raise
+        if plan is None:
+            before = {file.as_posix(): digest_if_present(self.root / file) for file in (REVIEW, DECISION)}
+            compare_existing = ("reviewBase" in self.pending and
+                                read(self.root / DECISION, "") != self.pending["reviewBase"])
+            review, output = self.harness.render_review(state["round"], state["kind"],
+                                                        compare_existing=compare_existing)
+            after = {file: hashlib.sha256(content.encode("utf-8")).hexdigest() for file, content in output.items()}
+            require(not compare_existing or before == after, "Existing native review differs from the pending operation",
+                    exception=UnconfirmedOperation)
+            plan = self.pending["reviewPlan"] = {"before": before, "after": after, "files": output, "review": review}
             self.save()
-        baseline = self.pending["reviewBase"]
-        require(field(baseline, "review_id", "NONE") in ("NONE", ""), "An existing review is pending")
-        write(self.root / DECISION, baseline)
-        review = self.harness.mutate("review", "--round", state["round"], "--kind", state["kind"])
+        try:
+            for file in plan["files"]:
+                require(digest_if_present(self.root / file) in (plan["before"][file], plan["after"][file]),
+                        f"Native review file changed during creation: {file}", exception=UnconfirmedOperation)
+            for file, content in plan["files"].items():
+                current = digest_if_present(self.root / file)
+                if current == plan["after"][file]:
+                    continue
+                require(current == plan["before"][file], f"Native review file changed during creation: {file}",
+                        exception=UnconfirmedOperation)
+                write(self.root / file, content)
+        except OSError as error:
+            raise UnconfirmedOperation(f"Cannot write the pending Harness review: {error}") from error
+        review = plan["review"]
         base = folder.relative_to(self.root).as_posix()
         acceptance = {"round": state["round"], "revision": state["revision"], "kind": state["kind"],
                       "inputPath": f"{base}/input.md", "checkPath": f"{base}/check.md"}
@@ -687,7 +735,7 @@ class Adapter:
             acceptance["artifactTreeSha"] = state["artifactTreeSha"]
         self.emit("WAIT_HUMAN", "awaiting_human", {**state, "review": review}, output={
             "review": review, "reviewPath": REVIEW.as_posix(), "decisionPath": DECISION.as_posix(),
-            "reviewText": read(self.root / REVIEW),
+            "reviewText": plan["files"][REVIEW.as_posix()],
             "acceptance": acceptance,
             "allowedDecisions": ["approve", "reject"] if state["kind"] == "PASS" else ["reject"],
         })
