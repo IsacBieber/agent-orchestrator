@@ -90,8 +90,18 @@ def next_number(names):
 
 
 def requirements(text):
-    entries = re.findall(r"(?m)^\s*[-*][ \t]+\[(R\d+)\]\[ACTIVE\][ \t]+(.*)$", text)
-    return dict(entries)
+    active = {}
+    seen = set()
+    for row in text.splitlines():
+        # The native Harness uses the first requirement marker on each line.
+        entry = re.search(r"\[(R\d+)\]\[(ACTIVE|SUPERSEDED[^\]]*)\]\s*(.*)", row)
+        if entry:
+            key, status, description = entry.groups()
+            require(key not in seen, f"Duplicate requirement ID: {key}")
+            seen.add(key)
+            if status == "ACTIVE":
+                active[key] = description.strip()
+    return active
 
 
 def check_draft_text(check):
@@ -353,6 +363,7 @@ class Adapter:
             if not count:
                 content = header + "\n\n" + content
             updated = content.rstrip() + "\n\n## 新输入\n" + "\n".join(rows) + "\n"
+            requirements(updated)
             updated_sha = hashlib.sha256(updated.encode("utf-8")).hexdigest()
             require(prepared is None or prepared == updated_sha, "Prepared processed input changed")
             if prepared is None:
@@ -388,11 +399,11 @@ class Adapter:
         if prepared is not None:
             require(hashlib.sha256(source.encode("utf-8")).hexdigest() == prepared,
                     "Processed input changed before creating the round")
+        ids = requirements(source)
         for directory in ("artifact", "evidence"):
             (folder / directory).mkdir(parents=True, exist_ok=True)
         write(folder / "input.md", source)
         input_sha = digest(folder / "input.md")
-        ids = requirements(source)
         write(folder / "assignment.md",
               f"# 本轮任务\n\ninput_revision：{state['revision']}\ninput_sha：{input_sha}\n\n"
               "## 本轮目标\n按输入快照交付。\n\n## 必须完成\n覆盖所有 ACTIVE Requirements。\n\n"
@@ -592,6 +603,7 @@ class Adapter:
 
     def check_candidate(self, folder, state):
         self.check_frozen(folder, state)
+        requirements(read(folder / "input.md"))
         status = self.harness.status()
         raw_prefix = field(read(folder / "gate.md"), "raw_prefix_sha")
         require(raw_prefix and status["processed_cursor"] == state["revision"]

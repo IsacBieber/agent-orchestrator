@@ -330,6 +330,17 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.assertEqual(started["output"]["revision"], "Input 002")
         self.assertEqual(raw.read_bytes().split(b"## Input 002\n", 1)[0], previous.encode("utf-8"))
 
+    def test_reused_requirement_id_stops_before_the_processed_cursor_advances(self):
+        processed = self.write("1_input/processed.md", "# Project\n\n已处理至：Input 000\n"
+                               "- [R7][ACTIVE] Preserve this requirement.\n"
+                               "- [R7][ACTIVE] A separate requirement needs its own evidence.\n")
+        original = processed.read_bytes()
+        self.start()
+        error = self.dispatch("step", succeeds=False)
+        self.assertIn("Duplicate requirement ID: R7", error)
+        self.assertEqual(processed.read_bytes(), original)
+        self.assertFalse((self.workspace / "3_runs").exists())
+
     def test_reference_template_examples_are_not_requirements(self):
         self.write("1_input/raw.md", "# 原始输入\n\n（尚无输入。）\n")
         self.write("1_input/processed.md",
