@@ -54,13 +54,15 @@ test('a dangling store link shares ownership with its future target and survives
     if (['EPERM', 'EACCES'].includes(error.code)) return t.skip('Host does not permit file symlinks');
     throw error;
   }
+  const embedded = new AtomicFileStore(indirect);
+  assert.deepEqual((await readdir(directory)).sort(), ['alias.json', 'indirect.json']);
   const lease = await acquireStoreLease(indirect);
   try {
     await assert.rejects(async () => {
       const competing = await acquireStoreLease(target);
       await competing.release();
     }, { code: 'STORE_BUSY' });
-    await new AtomicFileStore(lease.file).update(state => { state.turn = 1; });
+    await embedded.update(state => { state.turn = 1; });
     assert.equal(JSON.parse(await readFile(target, 'utf8')).turn, 1);
     assert.equal(await readlink(indirect), path.basename(alias));
     assert.equal(await readlink(alias), path.relative(directory, target));
@@ -114,6 +116,27 @@ test('overlapping writers preserve every update and readers only observe committ
   assert.deepEqual(turns, Array.from({ length: 20 }, (_, index) => index + 1));
   assert.equal(Object.keys((await store.read()).tickets).length, 20);
   assert.deepEqual(await readdir(directory), ['state.json']);
+});
+
+test('embedded store writers through directory aliases use the same transaction queue', async t => {
+  const { directory } = await setup(t);
+  const physical = path.join(directory, 'physical');
+  const alias = path.join(directory, 'alias');
+  await mkdir(physical);
+  try { await symlink(physical, alias, 'junction'); }
+  catch (error) { if (['EPERM', 'EACCES'].includes(error.code)) return t.skip('Host does not permit directory links'); throw error; }
+
+  const store = new AtomicFileStore(path.join(physical, 'later', 'state.json'));
+  const reader = new AtomicFileStore(path.join(alias, 'later', 'state.json'));
+  assert.deepEqual(await readdir(physical), []);
+  const seen = [];
+  t.after(reader.subscribeToCommits(content => seen.push(JSON.parse(content).turn)));
+  const [first, second] = await Promise.all([
+    store.update(state => ++state.turn), reader.update(state => ++state.turn),
+  ]);
+  assert.deepEqual([first, second], [1, 2]);
+  assert.deepEqual(seen, [1, 2]);
+  assert.equal((await store.read()).turn, 2);
 });
 
 test('failed mutations keep the previous snapshot and allow later writes', async t => {

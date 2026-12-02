@@ -4,6 +4,7 @@ import { realpathSync } from 'node:fs';
 import { mkdir, open, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { replaceFile } from './atomic-file.mjs';
+import { resolveStoreFile } from './store-path.mjs';
 
 const writes = new Map();
 const commitListeners = new Map();
@@ -19,7 +20,7 @@ export class AtomicFileStore {
   #sourceRoot;
 
   constructor(file, { assertWritable = () => {}, sourceRoot } = {}) {
-    this.#file = path.resolve(file);
+    this.#file = resolveStoreFile(file);
     this.#assertWritable = assertWritable;
     this.#sourceRoot = sourceRoot;
   }
