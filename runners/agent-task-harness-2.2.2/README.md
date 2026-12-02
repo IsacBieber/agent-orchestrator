@@ -8,7 +8,7 @@ The manifest discovers the Python adapter. The adapter uses the ticket checkout'
 
 ## Role contract
 
-Role requests include workspace-relative input and assignment paths, the active requirements, and artifact and evidence directories. Rework includes references to the previous round. During input processing, the adapter removes commented template examples and turns each new input section into one active requirement. It copies the resulting requirements into the round and owns the protocol metadata.
+Role requests include workspace-relative input and assignment paths, the active requirements, and artifact and evidence directories. Rework includes references to the previous round. The adapter pins the raw input when accepting a message, then turns each new input section into one active requirement. It removes commented template examples and checks the pinned input before accepting a gate verdict.
 
 | Role | JSON `output` |
 | --- | --- |

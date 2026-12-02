@@ -248,7 +248,7 @@ class Adapter:
             self.harness.mutate("consume", "--stale")
         state = self.pending["input"]
         self.append(self.request["prompt"], state)
-        self.emit("INPUT_PROCESSING", "running", state)
+        self.emit("INPUT_PROCESSING", "running", {**state, "rawPrefixSha": digest(self.root / RAW)})
 
     def start(self):
         self.new_input()
@@ -261,7 +261,11 @@ class Adapter:
         file = self.root / PROCESSED
         content = read(file, "# 项目：Agent Orchestrator\n\n已处理至：Input 000\n最大业务返工轮数：3\n")
         cursor = int(field(content, "已处理至", "Input 000").split()[-1])
-        raw = read(self.root / RAW)
+        raw_bytes = (self.root / RAW).read_bytes()
+        raw_prefix = hashlib.sha256(raw_bytes).hexdigest()
+        expected = state.get("rawPrefixSha")
+        require(expected is None or raw_prefix == expected, "Raw input changed after accepting the message")
+        raw = raw_bytes.decode("utf-8")
         sections = re.split(r"(?m)^## Input (\d{3,})\n", raw)[1:]
         last = int(state["revision"].split()[-1])
         require(sections and int(sections[-2]) == last and cursor <= last, "Unexpected raw input revision")
@@ -283,10 +287,16 @@ class Adapter:
             write(file, content.rstrip() + "\n\n## 新输入\n" + "\n".join(rows) + "\n")
         status = self.harness.status()
         require(status["processed_cursor"] == state["revision"], "Harness input processing did not advance")
-        self.create_round(state, "new_input")
+        require(status["raw_prefix_sha"] == raw_prefix, "Raw input changed during input processing")
+        self.create_round({**state, "rawPrefixSha": raw_prefix}, "new_input")
 
     def create_round(self, state, reason):
         parent = state["parent"] if reason == "new_input" else state["round"]
+        raw_prefix = state.get("rawPrefixSha")
+        if reason == "business_rework" and raw_prefix is None:
+            previous = self.root / RUNS / parent
+            self.check_frozen(previous, state)
+            raw_prefix = field(read(previous / "gate.md"), "raw_prefix_sha")
         number = 1 if parent == "NONE" else next_number([parent])
         require(number <= 999, "Harness round numbering exhausted")
         round_name = f"round_{number:03d}"
@@ -302,7 +312,7 @@ class Adapter:
               "## 本轮目标\n按输入快照交付。\n\n## 必须完成\n覆盖所有 ACTIVE Requirements。\n\n"
               "## 相关 ACTIVE Requirements\n" + "\n".join(f"- {key}" for key in ids) + "\n")
         state = {"round": round_name, "parent": parent, "revision": state["revision"],
-                 "failures": state["failures"], "reason": reason, "frozen": {
+                 "failures": state["failures"], "reason": reason, "rawPrefixSha": raw_prefix, "frozen": {
                      name: digest(folder / name) for name in ("input.md", "assignment.md")
                  }}
         self.write_meta(folder, state)
@@ -378,7 +388,12 @@ class Adapter:
     def gate(self, folder, state, model, output):
         verdict = output.get("verdict")
         require(verdict in ("ADMIT", "BLOCKED"), "Gate verdict must be ADMIT or BLOCKED")
-        raw_prefix = self.harness.status()["raw_prefix_sha"]
+        status = self.harness.status()
+        raw_prefix = status.get("raw_prefix_sha")
+        expected = state.get("rawPrefixSha")
+        require(raw_prefix and status["processed_cursor"] == state["revision"]
+                and (expected is None or raw_prefix == expected), "Raw input changed since the round was created")
+        state["rawPrefixSha"] = raw_prefix
         if verdict == "BLOCKED":
             # Native BLOCKED_GATE review generation and consumption disagree on
             # the review ID. Use the consumable final-check route for a gate block.
@@ -584,6 +599,7 @@ class Adapter:
             write(self.root / RAW, raw + "\n")
             self.emit("INPUT_PROCESSING", "running", {
                 "revision": result["new_input"], "round": None, "parent": state["round"], "failures": 0,
+                "rawPrefixSha": digest(self.root / RAW),
             }, output=result)
 
 

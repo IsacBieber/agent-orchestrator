@@ -174,6 +174,25 @@ class AdapterTest(unittest.TestCase):
         self.assertFalse((self.workspace / "5_release").exists())
         self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
 
+    def test_gate_rejects_raw_input_edits_after_the_round_snapshot(self):
+        self.start()
+        gate = self.dispatch("step")
+        self.assertEqual(gate["role"], "gate")
+        raw = self.workspace / "1_input/raw.md"
+        self.write("1_input/raw.md", raw.read_text(encoding="utf-8").replace("实现中文交付", "删掉原定交付"))
+        error = self.role("gate", "builder", verdict="ADMIT", succeeds=False)
+        self.assertIn("Raw input changed since the round was created", error)
+        self.assertEqual(self.snapshot(gate["opaqueToken"]), gate["output"])
+
+    def test_input_processing_rejects_edits_after_accepting_the_message(self):
+        accepted = self.start()
+        raw = self.workspace / "1_input/raw.md"
+        self.write("1_input/raw.md", raw.read_text(encoding="utf-8").replace("实现中文交付", "删掉原定交付"))
+        error = self.dispatch("step", succeeds=False)
+        self.assertIn("Raw input changed after accepting the message", error)
+        self.assertFalse((self.workspace / "1_input/processed.md").exists())
+        self.assertEqual(self.snapshot(accepted["opaqueToken"]), accepted["output"])
+
     def test_reference_template_examples_are_not_requirements(self):
         self.write("1_input/raw.md", "# 原始输入\n\n（尚无输入。）\n")
         self.write("1_input/processed.md",
