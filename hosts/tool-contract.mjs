@@ -1,15 +1,16 @@
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = { type: 'string', minLength: 1 };
 const flag = { type: 'boolean' };
+const operationBudget = { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
 const schema = (properties = {}, required = []) => ({
   type: 'object', properties, required, additionalProperties: false,
 });
 const task = { prompt: text, runnerId: text, mandate: {},
-  maxOperations: { type: 'number' }, publishCommit: flag,
+  maxOperations: operationBudget, publishCommit: flag,
   exports: { type: 'array', items: schema({ name: text, path: text }, ['name', 'path']) },
 };
 const goal = {
-  runnerId: text, mandate: {}, maxOperations: { type: 'number' },
+  runnerId: text, mandate: {}, maxOperations: operationBudget,
   tasks: { type: 'array', items: schema({ ...task, id: text, dependsOn: { type: 'array', items: text },
     integrate: { type: 'array', items: text },
     imports: { type: 'array', items: schema({ from: text, artifact: text, to: text }, ['from', 'artifact', 'to']) },

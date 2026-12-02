@@ -115,8 +115,12 @@ test('an independent host can use the same public catalog through Node and a JSO
   assert.equal(catalog.instructions, native.instructions);
   assert.deepEqual(catalog.tools, native.listTools());
   const dispatchTool = native.listTools().find(tool => tool.name === 'orch_dispatch');
+  const budget = { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
+  assert.deepEqual(dispatchTool.inputSchema.properties.maxOperations, budget);
+  assert.deepEqual(dispatchTool.inputSchema.properties.tasks.items.properties.maxOperations, budget);
   dispatchTool.inputSchema.required.length = 0;
   await assert.rejects(native.call('orch_dispatch', {}), /requestId is required/);
+  await assert.rejects(native.call('orch_dispatch', { requestId: 'invalid-budget', maxOperations: 4.5 }), /maxOperations must be an integer/);
   await assert.rejects(native.call('missing'), /Unknown orchestrator tool/);
   assert.deepEqual(await readdir(root), []);
 

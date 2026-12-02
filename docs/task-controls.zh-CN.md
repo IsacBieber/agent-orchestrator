@@ -70,10 +70,10 @@ node bin/orch.mjs --root "D:/project" cancel TICKET_ID "需求取消" --request-
 node bin/orch.mjs --root "D:/project" retry-role TICKET_ID RECOVERY_ID "已核对，原执行已停，允许重试"
 ```
 
-普通模式由共用后台调度器处理，无须另开窗口。`--standalone` 仍是显式排队/手动 pump 模式。`stop` 关的是整个项目的服务入口并等待可运行工作收尾，不是单个任务控制，不要把两者混用。
+普通模式由共用后台调度器处理，无须另开窗口。`--standalone` 仍是显式排队和手动 `pump` 模式。`stop` 关闭整个项目的调度器，结算已派发的操作，把队列留给下次启动。
 
 ## 持久化和升级
 
-调度器可直接读取 store v1–v4。首次有效使用 task control 时，存储在同一次原子提交中升至至少 v2。角色派发和恢复状态使用 v4。调度器支持相应版本才可以打开存储，Runner wire contract 继续使用 1.0。回退时使用相应版本的备份并核实外部副作用。
+首次有效使用 task control 时，存储在同一次原子提交中升至至少 v2。角色派发和恢复状态使用 v4。Runner 接口继续使用 SPI 1.0。回退时按 [SPI 文档中的状态版本](SPI.md#durable-per-ticket-scheduling-controls)选择相应备份并核实外部副作用。
 
 升级代码前先让运行中的后台服务 `stop`，待其退出后再调用工具，避免仍在旧内存代码里的服务不认识新工具。窗口退出、服务重启不会自动解除暂停或丢失取消请求。当前没有自动通知订阅、全进程树取消或付费模型调用计费；这些边界不要宣传成已经实现。
