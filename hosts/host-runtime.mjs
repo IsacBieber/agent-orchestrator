@@ -1,6 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { lstat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { workspaceEnvironment } from '../src/core/git-environment.mjs';
@@ -62,11 +63,22 @@ function openCodeRoleConfig(inline) {
   return { ...config, mcp: { ...mcp, orch: { ...mcp.orch, enabled: false } } };
 }
 
+async function verifyOpenCodeCache(workspace, file) {
+  for (const target of [workspace, path.dirname(file), file]) {
+    const entry = await lstat(target).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (entry?.isSymbolicLink()) throw new Error(`OpenCode role cache path contains a link: ${target}`);
+  }
+}
+
 function openCodeExecutor(command, inlineConfig) {
   return async request => {
     const { model, workspace, role, operationId } = request;
     const agent = `orch-${role}`;
-    const cache = new AtomicFileStore(path.join(workspace, '.agent-orchestrator', 'opencode-roles.json'));
+    const file = path.join(workspace, '.agent-orchestrator', 'opencode-roles.json');
+    await verifyOpenCodeCache(workspace, file);
+    const cache = new AtomicFileStore(file);
     const existing = (await cache.read()).roleResults?.[operationId];
     if (existing !== undefined) return existing;
     const prompt = [
@@ -104,6 +116,7 @@ function openCodeExecutor(command, inlineConfig) {
     if (typeof finished.text !== 'string' || !finished.text.trim()) throw new Error('OpenCode returned no text for the role result');
     const result = JSON.parse(finished.text);
     if (!object(result)) throw new Error('OpenCode role result must be a JSON object');
+    await verifyOpenCodeCache(workspace, file);
     await cache.update(state => {
       state.roleResults ??= {};
       state.roleResults[operationId] = result;

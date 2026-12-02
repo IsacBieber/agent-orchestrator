@@ -308,11 +308,14 @@ test('OpenCode role bridge sends the engine-selected agent, model, and UTF-8 req
   });
   const harnessId = 'agent-task-harness-2.2.2';
   const tools = path.join(root, '2_tools');
-  await mkdir(tools);
+  const cacheTarget = path.join(root, 'other-cache-location');
+  await Promise.all([mkdir(tools), mkdir(cacheTarget)]);
   await Promise.all([
     copyFile(at(`../fixtures/${harnessId}/2_tools/harness.py`), path.join(tools, 'harness.py')),
     writeFile(path.join(root, 'run'), `
 const assert = require('node:assert/strict');
+const { renameSync, symlinkSync } = require('node:fs');
+const path = require('node:path');
 process.stdin.setEncoding('utf8');
 let input = '';
 process.stdin.on('data', text => { input += text; });
@@ -341,6 +344,11 @@ process.stdin.on('end', () => {
     emit('step_start', {});
     emit('step_finish', { reason: 'length' });
   }
+  if (request.mandate?.cacheTarget) {
+    const runtime = path.join(request.workspace, '.agent-orchestrator');
+    renameSync(runtime, path.join(request.workspace, 'test-runtime-backup'));
+    symlinkSync(request.mandate.cacheTarget, runtime, 'junction');
+  }
 });
 `, 'utf8'),
   ]);
@@ -364,6 +372,13 @@ process.stdin.on('end', () => {
   assert.equal(held.status, 'operation_unknown');
   assert.match(held.uncertainRole.message, /OpenCode.*length/);
   assert.deepEqual(held.ticketModels, {});
+
+  const linked = await engine.submitTask({ runnerId: harnessId, prompt: '范围检查后切换缓存目录', mandate: { cacheTarget } });
+  await engine.waitForIdle();
+  await assert.rejects(readFile(path.join(cacheTarget, 'opencode-roles.json')), { code: 'ENOENT' });
+  const blocked = await engine.getTicket(linked.id);
+  assert.equal(blocked.status, 'operation_unknown');
+  assert.match(blocked.uncertainRole.message, /OpenCode role cache path contains a link/);
 });
 
 test('CLI message ingress persists receipts and exposes a compact inbox', { timeout: 35_000 }, async t => {
