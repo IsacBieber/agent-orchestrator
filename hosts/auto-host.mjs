@@ -5,7 +5,9 @@ import { createRemoteHost } from './local-service.mjs';
 import { readDescriptor, serviceSettings } from './service-discovery.mjs';
 import { acquireStoreLease } from '../src/core/store-lease.mjs';
 
-async function discover(settings, { includeStarting = false } = {}) {
+const startupTimeoutMs = 30_000;
+
+async function discover(settings) {
   const descriptor = await readDescriptor(settings.file);
   if (typeof descriptor?.instanceId !== 'string' || !descriptor.instanceId) return;
   if (descriptor.status === 'stopping') {
@@ -28,7 +30,7 @@ async function discover(settings, { includeStarting = false } = {}) {
     health = await response.json();
   } catch { return; }
   if (health?.instanceId !== descriptor.instanceId) return;
-  if (health.status === 'starting') return includeStarting ? { descriptor } : undefined;
+  if (health.status === 'starting') return { starting: true, descriptor };
   if (health.status !== 'ready') return { stopping: true, descriptor };
   for (const key of settings.explicit) {
     if (descriptor.hashes?.[key] !== settings.hashes[key]) throw new Error(`Shared scheduler already running with different ${key}; stop it before changing execution settings`);
@@ -36,12 +38,22 @@ async function discover(settings, { includeStarting = false } = {}) {
   return { remote, descriptor };
 }
 
+async function findAvailable(settings, deadline = performance.now() + startupTimeoutMs) {
+  while (true) {
+    const found = await discover(settings);
+    if (found?.stopping) throw new Error('Shared scheduler is stopping; wait for its current work to finish');
+    if (!found?.starting) return found?.remote;
+    if (performance.now() >= deadline) throw new Error('Shared scheduler did not become ready before startup timed out');
+    await delay(100);
+  }
+}
+
 function launch(options) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [fileURLToPath(new URL('./service-worker.mjs', import.meta.url))], {
       detached: true, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     });
-    const timer = setTimeout(() => complete(new Error('Background scheduler startup timed out')), 30_000);
+    const timer = setTimeout(() => complete(new Error('Background scheduler startup timed out')), startupTimeoutMs);
     let settled = false;
     const complete = error => {
       if (settled) return;
@@ -67,25 +79,23 @@ export async function createAutoHost(options = {}) {
   let pending;
   let closed = false;
   const connect = () => pending ??= (async () => {
-    const existing = await discover(settings);
-    if (existing?.stopping) throw new Error('Shared scheduler is stopping; wait for its current work to finish');
-    if (existing) return existing.remote;
+    const existing = await findAvailable(settings);
+    if (existing) return existing;
     try { await launch(settings.launch); }
     catch (error) {
       if (error.code !== 'STORE_BUSY') throw error;
       // Another window may be between ownership acquisition and descriptor publication.
-      for (let attempt = 0; attempt < 60; attempt++) {
-        const winner = await discover(settings);
-        if (winner?.stopping) throw new Error('Shared scheduler is stopping; wait for its current work to finish');
-        if (winner) return winner.remote;
+      const deadline = performance.now() + startupTimeoutMs;
+      for (let attempt = 0; attempt < 60 && performance.now() < deadline; attempt++) {
+        const winner = await findAvailable(settings, deadline);
+        if (winner) return winner;
         await delay(100);
       }
       throw new Error('Store is owned by an embedded/standalone host or its service has not become ready; close that host first');
     }
-    const started = await discover(settings);
-    if (started?.stopping) throw new Error('Shared scheduler is stopping; wait for its current work to finish');
+    const started = await findAvailable(settings);
     if (!started) throw new Error('Background scheduler started but discovery failed');
-    return started.remote;
+    return started;
   })().finally(() => { pending = undefined; });
   return {
     async call(name, args) {
@@ -101,7 +111,7 @@ export async function createAutoHost(options = {}) {
 /** Stop only an already discovered scheduler. Never start one just to stop it. */
 export async function stopAutoService(options = {}) {
   const settings = await serviceSettings(options, { identityOnly: true });
-  const found = await discover(settings, { includeStarting: true });
+  const found = await discover(settings);
   if (!found) return { running: false };
   if (found.stopping) return { running: true, stopping: true };
   const response = await fetch(new URL('/shutdown', found.descriptor.url), {

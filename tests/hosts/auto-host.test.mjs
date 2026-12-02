@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import childProcess, { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import http from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -98,6 +99,34 @@ test('an existing manually started service is discovered, not duplicated or reco
   await assert.rejects(mismatch.call('orch_inbox', {}), /different maxConcurrency/);
   await host.close();
   assert.equal((await fetch(service.url + '/health', { headers: { Authorization: `Bearer ${service.token}` } })).status, 200);
+});
+
+test('a client waits for a known starting scheduler without launching a second worker', async t => {
+  const { options, settings } = await setup(t);
+  const instanceId = 'starting-test-scheduler';
+  let checked = false;
+  const server = http.createServer((request, response) => {
+    request.resume();
+    if (request.url === '/health') {
+      response.end(JSON.stringify({ instanceId, status: checked ? 'ready' : 'starting' }));
+      checked = true;
+    } else response.end(JSON.stringify({ result: { ready: true } }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const host = await createAutoHost(options);
+  try {
+    await writeDescriptor(settings.file, { version: 1, status: 'ready', instanceId,
+      url: `http://127.0.0.1:${server.address().port}`, token: 'local-fixture', hashes: settings.hashes });
+    t.mock.method(childProcess, 'spawn', () => { throw new Error('A second worker was launched'); });
+    syncBuiltinESMExports();
+    assert.deepEqual(await host.call('orch_status', {}), { ready: true });
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await host.close();
+    await removeDescriptor(settings.file, instanceId);
+    await new Promise(resolve => server.close(resolve));
+  }
 });
 
 test('a running scheduler freezes the role backend table and can stop after the file changes', async t => {
