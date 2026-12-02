@@ -4,7 +4,7 @@
 
 **不需要再开一个终端跑 `serve`，不需要抄 URL 或 token。**
 
-- OpenCode：按 [pack 配置](../hosts/opencode-pack/README.md)一次 MCP 和角色模型，然后启动 OpenCode、选择 `orch-lead`，直接发任务。
+- OpenCode：按 [pack 配置](../hosts/opencode-pack/README.md)设置 MCP 和角色执行端。V2 在项目会话直接发任务，V1 使用随 pack 提供的 `orch-lead` 角色。
 - DeepSeek Harness：安装 [Cordis bundle](../hosts/dsh-bundle/README.md)，配置项目路径和角色执行器后，在同一会话里调用工具。
 - 其他 MCP 客户端：把 `node /path/to/bin/orch.mjs --root /path/to/project mcp` 配成 stdio server。客户端自己启动它，无须用户手动先开服务。
 

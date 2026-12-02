@@ -56,7 +56,7 @@ Subagent 适合目标清晰并向主会话回传结果的分支。Team 适合持
 
 ### Codex 和 OpenCode
 
-Codex 的原生子代理使用独立线程，也提供 MCP、Skill 和显式线程接口。OpenCode 用角色文件和独立子会话委派，再由主会话取得结果。两者都适合从单一聊天入口启动任务，并展示子任务结果。宿主角色和会话接口具有版本差异，公共接入只需要标准工具注册。OpenCode 随仓库提供的执行器以 V1 CLI 为目标，V2 的 MCP 入口和执行端按其迁移说明另行配置和验证。 [Codex Subagents](https://developers.openai.com/codex/multi-agent/)、[Codex MCP](https://developers.openai.com/codex/mcp/)、[OpenCode Agents](https://opencode.ai/docs/agents/)、[OpenCode V2 迁移](https://opencode.ai/docs/migrate-v1/)
+Codex 的原生子代理使用独立线程，也提供 MCP、Skill 和显式线程接口。OpenCode 用角色文件和独立子会话委派，再由主会话取得结果。两者都适合从单一聊天入口启动任务并展示结果。公共接入使用标准 MCP 工具，仓库自带的 OpenCode 角色执行器以 V1 CLI 为目标。V2.4.3 在 Windows 隔离项目中已用本机模拟响应验证单会话派工和进度回读。 [Codex Subagents](https://developers.openai.com/codex/multi-agent/)、[Codex MCP](https://developers.openai.com/codex/mcp/)、[OpenCode Agents](https://opencode.ai/docs/agents/)、[OpenCode V2 迁移](https://opencode.ai/docs/migrate-v1/)
 
 ## 本地项目审计
 
