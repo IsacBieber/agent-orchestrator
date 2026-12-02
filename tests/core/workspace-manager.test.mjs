@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -192,4 +192,29 @@ test('directory fallback copies nested files, isolates changes, and keeps the so
   assert.equal(await manager.remove('one'), true);
   assert.equal(await manager.remove('one'), false);
   assert.equal(await readFile(path.join(nested, 'base.txt'), 'utf8'), 'original');
+});
+
+test('directory workspace aliases cannot reuse or remove a source directory as a ticket', async t => {
+  const root = await temporaryRoot(t);
+  const source = path.join(root, 'source');
+  const alias = path.join(root, 'alias');
+  const protectedFile = path.join(source, 'ticket-existing', 'keep.txt');
+  await mkdir(path.dirname(protectedFile), { recursive: true });
+  await writeFile(protectedFile, 'source data');
+  try { await symlink(source, alias, 'junction'); }
+  catch (error) { if (['EPERM', 'EACCES'].includes(error.code)) return t.skip('Host does not permit directory links'); throw error; }
+  const unsafe = new DirWorkspaceManager(source, { workspaceBase: alias });
+  await assert.rejects(unsafe.create('existing'), /Workspace base must be below or outside/);
+  await assert.rejects(unsafe.remove('existing'), /Workspace base must be below or outside/);
+  assert.equal(await readFile(protectedFile, 'utf8'), 'source data');
+
+  const snapshots = path.join(source, 'snapshots');
+  const nestedAlias = path.join(root, 'nested-alias');
+  await mkdir(snapshots);
+  await symlink(snapshots, nestedAlias, 'junction');
+  const manager = new DirWorkspaceManager(source, { workspaceBase: nestedAlias });
+  const created = await manager.create('safe');
+  assert.equal(await readFile(path.join(created.path, 'ticket-existing', 'keep.txt'), 'utf8'), 'source data');
+  await assert.rejects(readFile(path.join(created.path, 'snapshots')), { code: 'ENOENT' });
+  assert.equal(await manager.remove('safe'), true);
 });

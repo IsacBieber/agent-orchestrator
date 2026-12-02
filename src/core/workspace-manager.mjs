@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { replaceFile } from './atomic-file.mjs';
 import { workspaceEnvironment } from './git-environment.mjs';
 import { execFile } from 'node:child_process';
-import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -341,15 +341,16 @@ export class DirWorkspaceManager {
 
   /** Copy the source into a ticket directory or reopen an existing snapshot. */
   async create(id) {
-    const destination = workspacePath(this.#base, id);
-    const workspace = { kind: 'directory', path: destination };
+    const workspace = { kind: 'directory', path: workspacePath(this.#base, id) };
+    await mkdir(this.#base, { recursive: true });
+    const { source, base } = await this.#snapshotRoots();
+    const destination = workspacePath(base, id);
     const existing = await fileInfo(destination);
     if (existing?.isDirectory()) return workspace;
     if (existing) throw new Error(`Workspace path is occupied: ${destination}`);
-    await mkdir(this.#base, { recursive: true });
-    const stage = await mkdtemp(path.toNamespacedPath(path.join(this.#base, '.stage-')));
+    const stage = await mkdtemp(path.toNamespacedPath(path.join(base, '.stage-')));
     try {
-      await this.#copy(this.#root, stage);
+      await this.#copy(source, stage, base);
       try {
         await rename(stage, destination);
       } catch (error) {
@@ -370,7 +371,12 @@ export class DirWorkspaceManager {
 
   /** Delete the ticket's isolated directory. */
   async remove(id) {
-    const target = workspacePath(this.#base, id);
+    const requested = workspacePath(this.#base, id);
+    const roots = await this.#snapshotRoots().catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!roots) return false;
+    const target = path.join(roots.base, path.basename(requested));
     const info = await fileInfo(target);
     if (!info) return false;
     if (!info.isDirectory()) throw new Error(`Workspace path is occupied: ${target}`);
@@ -378,14 +384,19 @@ export class DirWorkspaceManager {
     return true;
   }
 
-  async #copy(source, destination) {
+  async #snapshotRoots() {
+    const [source, base] = await Promise.all([realpath(this.#root), realpath(this.#base)]);
+    return { source, base: location(source, base) };
+  }
+
+  async #copy(source, destination, base, atRoot = true) {
     for (const entry of await readdir(source, { withFileTypes: true })) {
       const from = path.join(source, entry.name);
       const to = path.join(destination, entry.name);
-      if (path.relative(this.#base, from) === '' || (source === this.#root && entry.name.toLowerCase() === runtimeDir)) continue;
+      if (path.relative(base, from) === '' || (atRoot && entry.name.toLowerCase() === runtimeDir)) continue;
       if (entry.isDirectory()) {
         await mkdir(to);
-        await this.#copy(from, to);
+        await this.#copy(from, to, base, false);
       } else if (entry.isFile()) {
         await copyFile(from, to);
       }
