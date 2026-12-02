@@ -70,6 +70,8 @@ let input = '';
 for await (const chunk of process.stdin.setEncoding('utf8')) input += chunk;
 const req = JSON.parse(input);
 const [operation] = process.argv.slice(2);
+assert.equal(process.env.GIT_DIR, undefined);
+assert.equal(process.env.GIT_WORK_TREE, undefined);
 let result;
 if (operation === 'start') {
   result = { status: 'needs_role', opaqueToken: 'work', role: 'work', input: req.prompt };
@@ -90,6 +92,8 @@ let input = '';
 for await (const chunk of process.stdin.setEncoding('utf8')) input += chunk;
 const req = JSON.parse(input);
 const [executor] = process.argv.slice(2);
+assert.equal(process.env.GIT_DIR, undefined);
+assert.equal(process.env.GIT_WORK_TREE, undefined);
 assert.equal(req.workspace, process.cwd());
 assert.ok(req.operationId);
 console.log(JSON.stringify({ executor, model: req.model, input: req.input }));
@@ -98,6 +102,15 @@ console.log(JSON.stringify({ executor, model: req.model, input: req.input }));
 
   const native = createHostAdapter({ standalone: true, root, runners: manifest, roleBackends: 'roles.json', autoPump: false, url: '' });
   t.after(() => native.close());
+  const inherited = { GIT_DIR: process.env.GIT_DIR, GIT_WORK_TREE: process.env.GIT_WORK_TREE };
+  t.after(() => {
+    for (const [key, value] of Object.entries(inherited)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.GIT_DIR = path.join(root, 'another-repository', '.git');
+  process.env.GIT_WORK_TREE = path.join(root, 'another-repository');
   const receipt = await native.call('orch_dispatch', { requestId: 'two-backends', runnerId: 'custom-runner',
     tasks: [{ id: 'task', prompt: '一个第三方宿主的任务' }],
   });

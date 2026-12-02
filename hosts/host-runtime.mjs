@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { workspaceEnvironment } from '../src/core/git-environment.mjs';
 import { acquireStoreLease } from '../src/core/store-lease.mjs';
 import { indexRoleBackends, readRoleBackends } from './role-backends.mjs';
 import { expandProjectConfig } from './project-config.mjs';
@@ -15,7 +16,7 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 function execute(command, args, input, { cwd, env } = {}) {
   return new Promise((resolve, reject) => {
     const child = execFile(command, args, {
-      cwd, env, encoding: 'utf8', windowsHide: true, timeout: 600_000, maxBuffer: 8 * 1024 * 1024,
+      cwd, env: workspaceEnvironment(env), encoding: 'utf8', windowsHide: true, timeout: 600_000, maxBuffer: 8 * 1024 * 1024,
     }, (error, stdout, stderr) => {
       if (error) {
         const failure = new Error(`Role process failed (${error.code ?? error.signal}): ${stderr.trim().slice(0, 1500)}`);
@@ -52,7 +53,6 @@ function openCodeExecutor(command) {
     ], prompt + '\n', {
       cwd: workspace,
       env: {
-        ...process.env,
         OPENCODE_CONFIG_CONTENT: JSON.stringify({ mcp: { orch: { enabled: false } } }),
       },
     });

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { replaceFile } from './atomic-file.mjs';
+import { workspaceEnvironment } from './git-environment.mjs';
 import { execFile } from 'node:child_process';
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -13,7 +14,7 @@ const gitOperationMarkers = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'R
 function git(root, ...args) {
   return exec('git', ['-C', root, ...args], {
     windowsHide: true,
-    env: { ...process.env, LC_ALL: 'C' },
+    env: workspaceEnvironment({ LC_ALL: 'C' }),
   });
 }
 

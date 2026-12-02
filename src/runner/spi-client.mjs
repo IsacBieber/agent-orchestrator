@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { workspaceEnvironment } from '../core/git-environment.mjs';
 import { ROLES } from '../routing/role-router.mjs';
 
 /** Supported SingleTaskRunner wire version. */
@@ -57,6 +58,7 @@ export class SpiRunnerClient {
     const output = await new Promise((resolve, reject) => {
       const child = execFile(manifest.command, [...manifest.args, command], {
         cwd: manifest.cwd,
+        env: workspaceEnvironment(),
         encoding: 'utf8',
         windowsHide: true,
         shell: false,

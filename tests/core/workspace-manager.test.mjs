@@ -90,6 +90,28 @@ test('a clean-looking worktree with an unfinished cherry-pick cannot publish a c
   assert.equal(result.commit, git(workspace.path, 'rev-parse', 'HEAD'));
 });
 
+test('Git workspace selection ignores another repository inherited from a hook environment', async t => {
+  const root = await repository(t);
+  const other = await repository(t);
+  await writeFile(path.join(other, 'base.txt'), 'wrong repository\n');
+  git(other, 'add', 'base.txt');
+  git(other, 'commit', '-m', 'different base');
+  const previous = { GIT_DIR: process.env.GIT_DIR, GIT_WORK_TREE: process.env.GIT_WORK_TREE };
+  process.env.GIT_DIR = path.join(other, '.git');
+  process.env.GIT_WORK_TREE = other;
+  try {
+    const manager = await createWorkspaceManager(root);
+    const workspace = await manager.create('isolated');
+    assert.equal((await readFile(path.join(workspace.path, 'base.txt'), 'utf8')).trim(), 'base');
+    assert.ok(path.relative(root, workspace.path).startsWith('.agent-orchestrator'));
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test('directory fallback copies nested files, isolates changes, and keeps the source intact', async t => {
   const root = await temporaryRoot(t);
   const nested = path.join(root, 'nested');

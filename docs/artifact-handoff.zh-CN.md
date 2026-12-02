@@ -116,6 +116,7 @@ node bin/orch.mjs --root "D:/project" goal examples/harness-artifact-goal.json
 - 冲突时中止当前 merge，保留此前成功集成的提交，消费者进入 `blocked` / attention，错误包含冲突文件。不会 hard reset、force checkout、改动 source HEAD 或删除生产者分支。如果中止失败，保留工作区并报告错误，不能冒称清理成功。
 - 出现 Git 进程/宿主在 merge 中途被强杀而留下 MERGE_HEAD 等异常状态时，恢复检查会阻塞并保留现场，不会擅自回滚不确定的工作。正常合并提交完成但 journal 结果尚未落盘的窗口则可以按祖先关系恢复，不生成重复 merge。
 - 即使 `git status --porcelain` 为空，尚未结束的合并、cherry-pick、revert 或 rebase 也会阻塞新的 Git 交付。
+- 调度器为 Git 工作区命令显式选择仓库和 worktree。Git 命令、Runner 与角色子进程都清除父进程传入的仓库定位变量，避免从其他仓库的 Git hook 启动时选错工作区。
 - 集成已记录、但 `start` 还在等待重放时，Git worktree 的 HEAD 必须仍包含固定的集成提交。HEAD 在此提交基础上继续前进可以恢复。HEAD 已偏离这条历史时，消费者进入 `blocked` 并保留现场。
 - 文件 `imports` 与 `integrate` 可同时使用：先集成提交，再检查并复制文件输入。目录型非 Git 工作区不支持发布/集成 Git commit，会明确失败而非降级成文件覆盖。
 - 主工作区最终集成仍是显式发布动作。此门禁准备并验证隔离候选，不替用户自动更新正在使用的主分支。
