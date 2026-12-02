@@ -76,29 +76,32 @@ async function readSizedFile(file, size, changed) {
   }
 }
 
-async function collect(root, relative, budget, files, { prefix = '', capturedFiles } = {}) {
+async function collect(root, relative, budget, files, { prefix = '', capturedEntries } = {}) {
   const file = await safeTarget(root, relative);
   const entry = await lstat(file);
   if (++budget.entries > maxFiles) throw fail('Artifact entry limit exceeded');
+  const captured = capturedEntries?.get(file);
   if (entry.isDirectory()) {
+    if (captured && captured.kind !== 'directory') throw fail('Artifact changed during publication');
     files.push({ path: prefix, kind: 'directory' });
-    const children = (await readdir(file)).sort();
+    const children = captured?.children ?? (await readdir(file)).sort();
+    if (!captured) capturedEntries?.set(file, { kind: 'directory', children });
     for (const child of children) {
       const member = artifactPath(prefix ? `${prefix}/${child}` : child);
-      await collect(root, `${relative}/${child}`, budget, files, { prefix: member, capturedFiles });
+      await collect(root, `${relative}/${child}`, budget, files, { prefix: member, capturedEntries });
     }
   } else if (entry.isFile()) {
     if ((budget.bytes += entry.size) > maxBytes) throw fail('Artifact byte limit exceeded');
-    let snapshot = capturedFiles?.get(file);
+    let snapshot = captured;
     if (snapshot) {
-      if (snapshot.bytes.length !== entry.size) throw fail('Artifact changed during publication');
+      if (snapshot.kind !== 'file' || snapshot.bytes.length !== entry.size) throw fail('Artifact changed during publication');
     } else {
       const bytes = await readSizedFile(file, entry.size, 'Artifact changed during publication');
-      snapshot = { bytes, sha256: hash(bytes) };
-      capturedFiles?.set(file, snapshot);
+      snapshot = { kind: 'file', bytes, sha256: hash(bytes) };
+      capturedEntries?.set(file, snapshot);
     }
     const { bytes, sha256 } = snapshot;
-    files.push({ path: prefix, kind: 'file', size: bytes.length, sha256, ...(capturedFiles ? { bytes } : {}) });
+    files.push({ path: prefix, kind: 'file', size: bytes.length, sha256, ...(capturedEntries ? { bytes } : {}) });
   } else throw fail(`Unsupported artifact entry: ${relative}`);
 }
 
@@ -158,11 +161,11 @@ export async function publishArtifacts(workspace, { ticketId, operationId, expor
   const stage = await mkdtemp(path.toNamespacedPath(path.join(exportBase, '.stage-')));
   try {
     const budget = { entries: 0, bytes: 0 };
-    const capturedFiles = new Map();
+    const capturedEntries = new Map();
     const artifacts = [];
     for (const spec of exports) {
       const files = [];
-      await collect(workspace, spec.path, budget, files, { capturedFiles });
+      await collect(workspace, spec.path, budget, files, { capturedEntries });
       requireDistinctPaths(files);
       for (const entry of files) {
         const target = path.join(stage, 'files', spec.name, entry.path);

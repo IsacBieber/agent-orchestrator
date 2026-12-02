@@ -46,7 +46,7 @@ test('publication snapshots are stable on replay and consumer copies do not muta
   await assert.rejects(materializeImports(consumer, source(publication)), /overwrite/);
 });
 
-test('overlapping exports in one publication use the same captured file', async t => {
+test('overlapping exports in one publication use the same captured files and listings', async t => {
   const { producer, spec } = await setup(t);
   const file = path.join(producer, 'out', 'report.txt');
   const original = await readFile(file);
@@ -57,18 +57,23 @@ test('overlapping exports in one publication use the same captured file', async 
     const handle = await originalOpen(target, ...args);
     if (target === file && ++reads === 1) {
       const close = handle.close.bind(handle);
-      handle.close = async () => { await close(); await writeFile(file, changed); };
+      handle.close = async () => {
+        await close();
+        await writeFile(file, changed);
+        await writeFile(path.join(producer, 'out', 'later.txt'), 'added after listing');
+      };
     }
     return handle;
   });
   syncBuiltinESMExports();
   try {
     const publication = await publishArtifacts(producer, {
-      ...spec, exports: [...spec.exports, { name: 'same', path: 'out/report.txt' }],
+      ...spec, exports: [...spec.exports, { name: 'same', path: 'out/report.txt' }, { name: 'directory', path: 'out' }],
     });
     assert.deepEqual(await readFile(file), changed);
     assert.deepEqual(await readFile(path.join(publication.path, 'files/report/report.txt')), original);
     assert.deepEqual(await readFile(path.join(publication.path, 'files/same')), original);
+    assert.deepEqual((await readdir(path.join(publication.path, 'files/directory'))).sort(), ['empty', 'report.txt']);
     assert.equal(reads, 1);
   } finally {
     t.mock.restoreAll();
