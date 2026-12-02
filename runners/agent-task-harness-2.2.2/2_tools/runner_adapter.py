@@ -175,18 +175,23 @@ class Adapter:
         except OSError as error:
             raise LedgerWriteError(f"Cannot persist the Harness ledger: {error}") from error
 
-    def check_runtime_paths(self):
+    def check_local_paths(self, label, *targets):
         junction = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
-        for target in (self.lock.parent.parent, self.lock.parent, self.lock, self.file):
-            try:
-                info = target.lstat()
-            except FileNotFoundError:
-                continue
-            require(not stat.S_ISLNK(info.st_mode) and getattr(info, "st_reparse_tag", 0) != junction,
-                    f"Harness runtime path contains a link: {target.relative_to(self.root)}")
+        for target in targets:
+            relative = (self.root / target).relative_to(self.root)
+            require(".." not in relative.parts, f"{label} escaped workspace: {relative}")
+            path = self.root
+            for part in relative.parts:
+                path /= part
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    break
+                require(not stat.S_ISLNK(info.st_mode) and getattr(info, "st_reparse_tag", 0) != junction,
+                        f"{label} contains a link: {path.relative_to(self.root)}")
 
     def invoke(self, command):
-        self.check_runtime_paths()
+        self.check_local_paths("Harness runtime path", self.lock, self.file)
         if command == "checkpoint":
             self.ledger = json.loads(read(self.file))
             require(self.ledger["ticket"] == self.ticket, "Workspace belongs to another ticket")
@@ -544,6 +549,7 @@ class Adapter:
     def review(self, state):
         folder = self.root / RUNS / state["round"]
         self.check_candidate(folder, state)
+        self.check_local_paths("Native review path", REVIEW, DECISION)
         draft = read(self.root / DECISION, "")
         require(field(draft, "决策", "PENDING") == "PENDING", "Native decision is already filled")
         if "reviewBase" not in self.pending:
@@ -571,24 +577,29 @@ class Adapter:
         if "consume" in self.pending:
             return
         rid = review["review_id"]
+        history = Path("4_review/history") / rid
+        self.check_local_paths("Native review path", RAW, REVIEW, DECISION, history)
         require(digest(self.root / REVIEW) == review["review_sha"], "Native review changed")
         draft = read(self.root / DECISION)
         require(field(draft, "review_id") == rid and field(draft, "决策") == "PENDING",
                 "Native decision is not pending for this review")
-        history = Path("4_review/history") / rid
-        require(not (self.root / history).exists(), "Review already archived")
+        require(not os.path.lexists(self.root / history), "Review already archived")
         plan = {"files": {str(file): read(self.root / file) for file in (RAW, REVIEW, DECISION)},
                 "dirs": [history.as_posix()]}
         if release:
+            self.check_local_paths("Native release path", RELEASES)
             names = [path.name for path in (self.root / RELEASES).glob("release_*")
                      if path.is_dir() and re.fullmatch(r"release_\d{3,}", path.name)]
             target = RELEASES / f"release_{next_number(names):03d}"
-            plan["dirs"].extend([target.as_posix(), f"{target.as_posix()}.tmp"])
+            for relative in (target.as_posix(), f"{target.as_posix()}.tmp"):
+                require(not os.path.lexists(self.root / relative), f"Native release path is already occupied: {relative}")
+                plan["dirs"].append(relative)
         self.pending["consume"] = plan
         self.save()
 
     def restore_consume(self):
         plan = self.pending["consume"]
+        self.check_local_paths("Native transaction path", *plan["files"], *plan["dirs"])
         for name in plan["dirs"]:
             path = self.root / name
             require(path.resolve().is_relative_to(self.root), "Native transaction path escaped workspace")

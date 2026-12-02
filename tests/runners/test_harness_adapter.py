@@ -197,6 +197,33 @@ class AdapterTest(unittest.TestCase):
         self.assertFalse((self.workspace / "5_release").exists())
         self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
 
+    def test_approval_preserves_an_existing_release_staging_directory(self):
+        self.start()
+        waiting = self.until_approval()
+        existing = "5_release/release_001.tmp/keep.txt"
+        self.write(existing, "已有的临时文件\n")
+        error = self.dispatch("decide", decision={"action": "approve"}, succeeds=False)
+        self.assertIn("Native release path is already occupied", error)
+        self.assertEqual((self.workspace / existing).read_text(encoding="utf-8"), "已有的临时文件\n")
+        self.assertFalse((self.workspace / "5_release/release_001").exists())
+        self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
+
+    def test_approval_rejects_a_linked_release_directory(self):
+        outside = self.workspace.parent / "outside-release"
+        outside.mkdir()
+        try:
+            (self.workspace / "5_release").symlink_to(outside, target_is_directory=True)
+        except OSError as error:
+            if isinstance(error, PermissionError) or getattr(error, "winerror", 0) == 1314:
+                self.skipTest("Host does not permit directory links")
+            raise
+        self.start()
+        waiting = self.until_approval()
+        error = self.dispatch("decide", decision={"action": "approve"}, succeeds=False)
+        self.assertIn("Native release path contains a link", error)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
+
     def test_gate_rejects_raw_input_edits_after_the_round_snapshot(self):
         self.start()
         gate = self.dispatch("step")
