@@ -17,7 +17,7 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
     throw new TypeError('Service token must have at least 32 characters valid in an HTTP authorization header');
   }
   const settings = await serviceSettings({ ...options, projectConfig });
-  const host = await createHost({ ...options, ...settings.launch, autoPump: true });
+  const host = await createHost({ ...options, ...settings.launch, discoveryFile: settings.file, autoPump: true });
   const instanceId = randomUUID();
   const stopping = new AbortController();
   const uploads = new Set();

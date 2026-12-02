@@ -141,6 +141,33 @@ test('different project roots in one Git repository cannot reopen each other’s
   } finally { await legacy.close(); }
 });
 
+test('directory ticket snapshots omit scheduler state and discovery files from custom paths', async t => {
+  const { root } = await setup(t);
+  const data = path.join(root, 'data');
+  const store = path.join(data, 'ticket-state.json');
+  const options = { root, store, token, serviceDirectory: data };
+  const descriptor = (await serviceSettings(options)).file;
+  const oldStoreTemp = path.join(data, '.state-be94e1d2-c0f9-46a3-9daf-f999a7cb0cd6.tmp');
+  const oldDescriptorTemp = `${descriptor}.be94e1d2-c0f9-46a3-9daf-f999a7cb0cd6.tmp`;
+  await Promise.all([
+    writeFile(path.join(data, 'input.txt'), 'project data'),
+    writeFile(oldStoreTemp, 'interrupted state write'),
+    writeFile(oldDescriptorTemp, 'interrupted discovery write'),
+  ]);
+  const service = await startLocalService(options);
+  try {
+    const remote = createRemoteHost(service);
+    const ticket = await remote.call('orch_submit_task', { runnerId, prompt: 'check directory isolation' });
+    await remote.call('orch_pump', { wait: true });
+    const completed = await remote.call('orch_status', { ticketId: ticket.id });
+    assert.equal(completed.status, 'completed');
+    assert.equal(await readFile(path.join(completed.workspace.path, 'data', 'input.txt'), 'utf8'), 'project data');
+    for (const file of [store, descriptor, oldStoreTemp, oldDescriptorTemp]) {
+      await assert.rejects(readFile(path.join(completed.workspace.path, path.relative(root, file))), { code: 'ENOENT' }, path.basename(file));
+    }
+  } finally { await service.close(); }
+});
+
 test('disconnecting a dispatch wait releases the service observer and keeps the ticket', { timeout: 10_000 }, async t => {
   const config = await setup(t);
   const service = await startLocalService({ ...config, serviceDirectory: path.join(config.root, 'services') });

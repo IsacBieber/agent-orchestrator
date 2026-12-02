@@ -8,6 +8,7 @@ import { resolveStoreFile } from './store-path.mjs';
 
 const writes = new Map();
 const commitListeners = new Map();
+export const storeTemporaryPrefix = '.state-';
 
 function emptyState() {
   return { version: 1, turn: 0, tickets: {}, goals: {}, subscriptions: {}, notices: [] };
@@ -121,7 +122,7 @@ export class AtomicFileStore {
   async #write(content) {
     const dir = path.dirname(this.#file);
     await mkdir(dir, { recursive: true });
-    const temp = path.join(dir, `.state-${randomUUID()}.tmp`);
+    const temp = path.join(dir, `${storeTemporaryPrefix}${randomUUID()}.tmp`);
     const file = await open(temp, 'wx', 0o600);
     try {
       try {

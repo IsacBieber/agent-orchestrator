@@ -4,6 +4,7 @@ import { lstat, realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { workspaceEnvironment } from '../src/core/git-environment.mjs';
+import { storeTemporaryPrefix } from '../src/core/store.mjs';
 import { acquireStoreLease } from '../src/core/store-lease.mjs';
 import { execFileUntilDeadline } from '../src/process-output.mjs';
 import { parseJson } from '../src/read-json.mjs';
@@ -141,12 +142,13 @@ export async function createHost(options = {}) {
     roleBackends = process.env.ORCH_ROLE_BACKENDS,
     opencode = process.env.ORCH_OPENCODE,
     openCodeConfigContent = process.env.OPENCODE_CONFIG_CONTENT,
+    discoveryFile,
     autoPump = true, maxConcurrency = Number(process.env.ORCH_MAX_CONCURRENCY ?? 2),
     maxOperations = Number(process.env.ORCH_MAX_OPERATIONS ?? 200),
   } = await expandProjectConfig(options);
   const projectRoot = await realpath(path.resolve(root));
-  const [registry, workspaceManager, backends] = await Promise.all([
-    RunnerRegistry.discover(runners), createWorkspaceManager(projectRoot), readRoleBackends(roleBackends, root),
+  const [registry, backends] = await Promise.all([
+    RunnerRegistry.discover(runners), readRoleBackends(roleBackends, root),
   ]);
   assertRoleExecutorChoice({ roleBackends: backends, roleCommand, opencode, roleExecutor });
   const backendByModel = backends && indexRoleBackends(backends);
@@ -180,6 +182,9 @@ export async function createHost(options = {}) {
   };
   const lease = await acquireStoreLease(storePath);
   try {
+    const snapshotExclusions = [{ file: lease.file, temporaryPrefix: storeTemporaryPrefix }];
+    if (discoveryFile) snapshotExclusions.push({ file: discoveryFile, temporaryPrefix: `${path.basename(discoveryFile)}.` });
+    const workspaceManager = await createWorkspaceManager(projectRoot, { snapshotExclusions });
     let writable = true;
     const store = new AtomicFileStore(lease.file, { canonicalPath: true, sourceRoot: workspaceManager.sourceRoot, projectRoot, assertWritable() {
       if (!writable) throw new Error('Host store is closed');
