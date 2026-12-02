@@ -383,7 +383,7 @@ class Adapter:
         base = (RUNS / state["round"]).as_posix()
         role_input = {
             "round": state["round"], "revision": state["revision"],
-            "inputPath": f"{base}/input.md", "assignmentPath": f"{base}/assignment.md",
+            "rawInputPath": RAW.as_posix(), "inputPath": f"{base}/input.md", "assignmentPath": f"{base}/assignment.md",
             "artifactDir": f"{base}/artifact", "evidenceDir": f"{base}/evidence",
             "requirements": requirements(read(self.root / base / "input.md")),
         }

@@ -291,6 +291,14 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.assertNotIn("占位示例", gate["input"]["requirements"]["R1"])
         self.assertIn("仍属于当前输入", gate["input"]["requirements"]["R1"])
 
+    def test_gate_can_read_the_exact_multiline_request(self):
+        prompt = "按原样交付以下 YAML。\nsettings:\n  enabled: true\n  label: 中文"
+        self.dispatch("start", prompt=prompt)
+        gate = self.dispatch("step")
+        self.assertEqual(gate["input"]["revision"], "Input 001")
+        raw = (self.workspace / gate["input"]["rawInputPath"]).read_text(encoding="utf-8")
+        self.assertIn("## Input 001\n\n" + "\n".join("> " + line for line in prompt.splitlines()), raw)
+
     def test_replay_after_interruption_between_native_release_and_spi_commit(self):
         self.start()
         waiting = self.until_approval()
