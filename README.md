@@ -87,7 +87,7 @@ In your Agent window, ask to pause A while B continues; the lead uses `orch_cont
 
 Controls are durable and do not stop unrelated tickets. Queued work stops immediately; a dispatched operation must settle (or replay under its original ID after a crash) before pause/cancellation becomes effective. Inbox distinguishes `pausing`, `paused`, `cancelling` and final `cancelled`; it never claims the model process was instantly killed. Resume does not approve a Harness checkpoint or reset budgets. Cancelled queued inputs are archived, never silently promoted to replacement jobs. Stable request IDs prevent stale retries from overriding later user intent.
 
-The scheduler reads stores v1–v3. Controls require at least v2. One-turn dispatch and persisted executor bindings require v3. Use the matching scheduler after an upgrade. Runner SPI remains 1.0. See the [task-controls guide (中文)](docs/task-controls.zh-CN.md).
+The scheduler reads stores v1–v4. Controls require at least v2, one-turn dispatch requires at least v3, and persisted role recovery uses v4. Use the matching scheduler after an upgrade. Runner SPI remains 1.0. See the [task-controls guide (中文)](docs/task-controls.zh-CN.md).
 
 ## Host quickstarts
 

@@ -29,7 +29,7 @@
 | resume | 解除调度暂停，自动模式继续可运行工作 | 若只是暂停请求，可以撤回暂停；不能撤回取消 |
 | cancel | 立即成为 cancelled，保留工作目录，不再推进 | 先成为 cancelling，等当前 operation 提交结果后成为 cancelled |
 
-**已经派发不等于可以安全跳过。** operation 在发给 Runner / 模型前就持久化，崩溃后不能确定它是否已经执行，所以即使 pause/cancel 已记录，也会按原 operationId 恢复这个操作，再停住。不会为了看起来“秒停”而丢弃待恢复操作。
+operation 在发给 Runner 或模型前持久化。重启后，Runner SPI 操作与支持安全重放的角色操作沿用原 `operationId` 恢复后再结算已有控制。其他角色操作进入 `operation_unknown`。如已有取消请求，调度器记录该操作结果不明并完成本地取消。
 
 - 不强杀模型进程或进程树，不回滚已发生的文件写入、提交、远端操作或业务发布。一次 operation 可以包含工作区准备、Runner 调用和宿主产物处理；取消不是逐条 OS 命令的中断器。
 - 实际状态仍是 Runner 的 queued/running/needs_role/awaiting_human 等；暂停是独立的调度控制，不伪造 Runner 检查点。inbox 用 `control: pausing / paused / cancelling` 区分请求和生效，最终取消用 `status: cancelled`。
@@ -48,6 +48,12 @@
 
 paused 且有待处理工作在 inbox 的 attention 中；尚有 operation 的 pausing / cancelling 在 active 中；最终 cancelled 进入 done（表示结束，不表示成功）。inbox 只汇总被取消的跟进数量，完整输入归档在 status 里。
 
+## 核对结果不明的操作
+
+角色进程可能已经写入文件或调用外部接口，但调度器尚无可信结果。收件箱和派工里程碑会报告 `operation_unknown`，并给出 `operationId` 和当前 `recoveryId`。依赖该首次结果的任务继续等待，其他票据可以运行。
+
+确认原执行已经停止、重试安全后，可以用 `orch_retry_role({ticketId, recoveryId, reason})` 授权一次重试，沿用原操作 ID 和预算。一次新的不确定结果会生成新 `recoveryId`。可以取消票据并保留不确定记录。普通 resume 仅解除暂停。
+
 ## CLI
 
 ```sh
@@ -55,12 +61,13 @@ node bin/orch.mjs --root "D:/project" pause TICKET_ID "先处理别的" --reques
 node bin/orch.mjs --root "D:/project" inbox
 node bin/orch.mjs --root "D:/project" resume TICKET_ID --request-id msg-resume-002
 node bin/orch.mjs --root "D:/project" cancel TICKET_ID "需求取消" --request-id msg-cancel-003
+node bin/orch.mjs --root "D:/project" retry-role TICKET_ID RECOVERY_ID "已核对，原执行已停，允许重试"
 ```
 
 普通模式由共用后台调度器处理，无须另开窗口。`--standalone` 仍是显式排队/手动 pump 模式。`stop` 关的是整个项目的服务入口并等待可运行工作收尾，不是单个任务控制，不要把两者混用。
 
 ## 持久化和升级
 
-调度器可直接读取 store v1–v3。首次有效使用 task control 时，存储在同一次原子提交中升至至少 v2。已升为 v3 的状态保留 v3。调度器支持相应版本才可以打开存储，Runner wire contract 继续使用 1.0。回退时使用相应版本的备份并核实外部副作用。
+调度器可直接读取 store v1–v4。首次有效使用 task control 时，存储在同一次原子提交中升至至少 v2。角色派发和恢复状态使用 v4。调度器支持相应版本才可以打开存储，Runner wire contract 继续使用 1.0。回退时使用相应版本的备份并核实外部副作用。
 
 升级代码前先让运行中的后台服务 `stop`，待其退出后再调用工具，避免仍在旧内存代码里的服务不认识新工具。窗口退出、服务重启不会自动解除暂停或丢失取消请求。当前没有自动通知订阅、全进程树取消或付费模型调用计费；这些边界不要宣传成已经实现。

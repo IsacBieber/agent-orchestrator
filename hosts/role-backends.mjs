@@ -14,11 +14,11 @@ export async function readRoleBackends(config, root) {
   const ids = new Set();
   const configuredModels = new Set();
   return rows.map(row => {
-    const { id, command, models, args = [] } = row ?? {};
+    const { id, command, models, args = [], replaySafe = false } = row ?? {};
     if (!nonempty(id) || !nonempty(command) || !Array.isArray(models) || !models.length || !models.every(nonempty) ||
         !Array.isArray(args) || !args.every(arg => typeof arg === 'string') ||
-        Object.keys(row).some(key => !['id', 'command', 'models', 'args'].includes(key))) {
-      throw new TypeError('Each role backend requires an id, a command, a nonempty model list, and optional string args');
+        typeof replaySafe !== 'boolean' || Object.keys(row).some(key => !['id', 'command', 'models', 'args', 'replaySafe'].includes(key))) {
+      throw new TypeError('Each role backend requires an id, a command, a nonempty model list, optional string args and a boolean replaySafe');
     }
     if (ids.has(id)) throw new Error(`Duplicate role backend: ${id}`);
     ids.add(id);
@@ -27,7 +27,7 @@ export async function readRoleBackends(config, root) {
       configuredModels.add(model);
     }
     const executable = /[\\/]/.test(command) ? path.resolve(directory, command) : command;
-    return { id, command: executable, args: [...args], models: [...models] };
+    return { id, command: executable, args: [...args], models: [...models], ...(replaySafe ? { replaySafe } : {}) };
   });
 }
 

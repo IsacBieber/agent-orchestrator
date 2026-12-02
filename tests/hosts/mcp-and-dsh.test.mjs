@@ -21,7 +21,7 @@ const runner = at('../../runners/simple-v3-mock/runner.manifest.json');
 const runnerId = 'simple-v3-mock';
 const names = [
   'orch_list_runners', 'orch_submit_task', 'orch_submit_goal_dag', 'orch_route_message', 'orch_dispatch', 'orch_wait_dispatch',
-  'orch_inbox', 'orch_status', 'orch_checkpoint', 'orch_decide', 'orch_control_task', 'orch_pump',
+  'orch_inbox', 'orch_status', 'orch_checkpoint', 'orch_decide', 'orch_control_task', 'orch_retry_role', 'orch_pump',
 ];
 
 async function environment(t) {

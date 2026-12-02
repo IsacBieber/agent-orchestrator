@@ -293,6 +293,7 @@ test('role operations retain their chosen model on restart and refuse a changed 
   const identity = model => `executor-v1:${model}`;
   const { config, engine, store } = await setup(t, {
     roleBackendIdentity: identity,
+    roleReplaySafe: () => true,
     async roleExecutor(request) {
       requests.push({ id: request.operationId, model: request.model });
       await pending;
@@ -306,7 +307,7 @@ test('role operations retain their chosen model on restart and refuse a changed 
     await engine.pump();
     await until(() => requests.length === 1);
     const original = await store.read();
-    assert.equal(original.version, 3);
+    assert.equal(original.version, 4);
     release();
     await engine.stop();
 
@@ -314,6 +315,12 @@ test('role operations retain their chosen model on restart and refuse a changed 
     const changed = new OrchestratorEngine({ ...config, roleBackendIdentity: model => `executor-v2:${model}` });
     await changed.waitForIdle();
     assert.match((await changed.getTicket(ticket.id)).error, /Executor binding for alpha changed/);
+    assert.equal(requests.length, 1);
+
+    await store.update(state => Object.assign(state, structuredClone(original)));
+    const revoked = new OrchestratorEngine({ ...config, roleReplaySafe: () => false });
+    await revoked.waitForIdle();
+    assert.equal((await revoked.getTicket(ticket.id)).status, 'operation_unknown');
     assert.equal(requests.length, 1);
 
     await store.update(state => Object.assign(state, structuredClone(original)));
@@ -325,6 +332,71 @@ test('role operations retain their chosen model on restart and refuse a changed 
     release();
     await engine.stop();
   }
+});
+
+test('an uncertain role holds dependents and allows only an explicit, version-bound retry', async t => {
+  const calls = [];
+  let entered;
+  let finish;
+  const started = new Promise(resolve => { entered = resolve; });
+  const firstResult = new Promise(resolve => { finish = resolve; });
+  const { engine, store, config } = await setup(t, { async roleExecutor(request) {
+    calls.push(request.operationId);
+    if (calls.length === 1) {
+      entered();
+      return firstResult;
+    }
+    throw new Error('Executor exited after accepting the request');
+  } });
+  const { ticketIds } = await engine.dispatchMessage({ requestId: 'uncertain-role', runnerId: 'test-runner', tasks: [
+    { id: 'effect', prompt: 'gate' },
+    { id: 'dependent', prompt: 'wait for the effect', dependsOn: ['effect'] },
+    { id: 'independent', prompt: 'can finish separately' },
+  ] });
+  await engine.pump();
+  await until(async () => (await engine.getTicket(ticketIds.effect)).status === 'needs_role');
+  await engine.pump();
+  await started;
+  let interrupted;
+  try { interrupted = await store.read(); }
+  finally {
+    finish({ ok: true });
+    await engine.stop();
+  }
+
+  await store.update(state => Object.assign(state, interrupted));
+  const restarted = new OrchestratorEngine(config);
+  await restarted.waitForIdle();
+  const held = await restarted.getTicket(ticketIds.effect);
+  const { recoveryId, operationId } = held.uncertainRole;
+  assert.equal(held.status, 'operation_unknown');
+  assert.equal(operationId, calls[0]);
+  assert.equal((await restarted.getTicket(ticketIds.independent)).status, 'completed');
+  assert.equal((await restarted.getTicket(ticketIds.dependent)).status, 'queued');
+  assert.deepEqual((await restarted.getInbox()).attention.map(row => row.id), [held.id]);
+  const progress = await restarted.waitForDispatch('uncertain-role', { timeoutMs: 0 });
+  assert.equal(progress.settled, false);
+  assert.equal(progress.milestones.find(row => row.ticketId === held.id).recoveryId, recoveryId);
+  await restarted.controlTask({ ticketId: held.id, action: 'resume' });
+  await restarted.waitForIdle();
+  assert.deepEqual(calls, [operationId]);
+  await assert.rejects(restarted.retryUncertainRole({ ticketId: held.id, recoveryId: 'stale', reason: 'checked' }), /Recovery ID/);
+
+  const retry = { ticketId: held.id, recoveryId, reason: 'confirmed the prior attempt stopped safely' };
+  await restarted.retryUncertainRole(retry);
+  await restarted.retryUncertainRole(retry);
+  await restarted.waitForIdle();
+  const second = await restarted.getTicket(held.id);
+  assert.notEqual(second.uncertainRole.recoveryId, recoveryId);
+  assert.equal(second.uncertainRole.operationId, operationId);
+  assert.equal(second.operationCount, held.operationCount);
+  await restarted.retryUncertainRole(retry);
+  await restarted.waitForIdle();
+  assert.deepEqual(calls, [operationId, operationId]);
+  await restarted.controlTask({ ticketId: held.id, action: 'cancel' });
+  assert.equal((await restarted.getTicket(held.id)).cancellation.settledAs, 'operation_unknown');
+  assert.equal((await restarted.getTicket(ticketIds.dependent)).status, 'blocked');
+  assert.deepEqual(calls, [operationId, operationId]);
 });
 
 async function until(predicate) {

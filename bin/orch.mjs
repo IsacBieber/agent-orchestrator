@@ -40,6 +40,7 @@ Commands:
   pause <ticket-id> [reason] [--request-id ID]
   resume <ticket-id> [--request-id ID]
   cancel <ticket-id> [reason] [--request-id ID]
+  retry-role <ticket-id> <recovery-id> <reconciliation reason>
   checkpoint <ticket-id>
   decide <ticket-id> <approve|reject> [feedback] [--checkpoint-id ID]  (or pass a JSON decision)
   pump
@@ -209,6 +210,10 @@ async function main() {
       case 'checkpoint':
         arity(1);
         result = await run('checkpoint', { ticketId: args[0] });
+        break;
+      case 'retry-role':
+        arity(3, Infinity);
+        result = await run('retry_role', { ticketId: args[0], recoveryId: args[1], reason: args.slice(2).join(' ') });
         break;
       case 'decide': {
         arity(2, Infinity);

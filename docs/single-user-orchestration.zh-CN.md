@@ -150,7 +150,7 @@ Codex 的原生子代理使用独立线程，也提供 MCP、Skill 和显式线�
 
 本地故障注入让模拟执行端先记录一次副作用，再强制结束调度器进程。重启后，同一 `operationId` 在日志中出现两次。该实验覆盖进程崩溃窗口，复现只写临时文件。
 
-优先收紧执行端契约。可幂等的外部接口使用 `operationId` 作为幂等键。有查询能力的接口在恢复时先对账。无法去重或查询的动作应保留结果不明的状态，等人工核对。故障注入应覆盖动作前、动作完成后和结果提交后三个位置。 [AWS 幂等重试设计](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/)
+调度器已对未确认结果的角色操作启用 `operation_unknown` 恢复门槛。经验证支持安全重放的执行端可配置 `replaySafe`。可幂等的外部接口使用 `operationId` 作为幂等键。有查询能力的接口在恢复时先对账。其他情况交给人工核对并按当前恢复 ID 明确授权一次重试。 [恢复操作说明](task-controls.zh-CN.md#核对结果不明的操作) · [AWS 幂等重试设计](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/)
 
 单任务验证应由受信任的进程记录命令、工作目录、退出码、日志哈希和被验收的候选版本。模型复核可以在这些记录上逐项判断需求是否满足。
 

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { acquireStoreLease } from '../src/core/store-lease.mjs';
@@ -16,7 +17,11 @@ function execute(command, args, input, { cwd, env } = {}) {
     const child = execFile(command, args, {
       cwd, env, encoding: 'utf8', windowsHide: true, timeout: 600_000, maxBuffer: 8 * 1024 * 1024,
     }, (error, stdout, stderr) => {
-      if (error) reject(new Error(`Role process failed (${error.code ?? error.signal}): ${stderr.trim().slice(0, 1500)}`));
+      if (error) {
+        const failure = new Error(`Role process failed (${error.code ?? error.signal}): ${stderr.trim().slice(0, 1500)}`);
+        if (!child.pid) failure.code = 'ROLE_NOT_STARTED';
+        reject(failure);
+      }
       else resolve(stdout);
     });
     child.stdin.on('error', error => {
@@ -99,6 +104,9 @@ export async function createHost(options = {}) {
   if (!roleExecutor && (roleCommand || opencode) && !models) {
     throw new Error('Set ORCH_MODELS or --models when using a role process');
   }
+  const commandBinding = !roleExecutor && (roleCommand || opencode)
+    ? createHash('sha256').update(JSON.stringify(roleCommand ? ['stdio', roleCommand] : ['opencode', opencode])).digest('hex')
+    : undefined;
   const executeConfiguredRole = backendByModel ? async request => {
     const backend = backendByModel.get(request.model);
     return executeRole(backend.command, backend.args, request);
@@ -106,7 +114,8 @@ export async function createHost(options = {}) {
     const [program, ...args] = roleCommand;
     return executeRole(program, args, request);
   } : opencode ? openCodeExecutor(opencode) : async ({ role }) => {
-    throw new Error(`No executor configured for ${role}. Set ORCH_ROLE_BACKENDS, ORCH_ROLE_COMMAND, or ORCH_OPENCODE`);
+    throw Object.assign(new Error(`No executor configured for ${role}. Set ORCH_ROLE_BACKENDS, ORCH_ROLE_COMMAND, or ORCH_OPENCODE`),
+      { code: 'ROLE_NOT_STARTED' });
   };
   const lease = await acquireStoreLease(storePath);
   try {
@@ -118,7 +127,9 @@ export async function createHost(options = {}) {
       store, registry, workspaceManager, autoPump, maxConcurrency, maxOperations,
       roleRouter: new RoleRouter({ models: models ?? (backendByModel ? [...backendByModel.keys()] : ['unconfigured']), policies }),
       roleExecutor: roleExecutor ?? executeConfiguredRole,
-      roleBackendIdentity: backendByModel ? model => backendByModel.get(model)?.identity : undefined,
+      roleBackendIdentity: backendByModel ? model => backendByModel.get(model)?.identity
+        : commandBinding ? () => commandBinding : undefined,
+      roleReplaySafe: backendByModel ? model => backendByModel.get(model)?.replaySafe === true : undefined,
     });
     let closing = false;
     const calls = new Set();

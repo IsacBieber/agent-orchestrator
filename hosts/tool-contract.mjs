@@ -24,6 +24,7 @@ export const orchestrationInstructions = [
   'For new tasks, reuse the known project runner when it fits, or discover installed runners if needed. simple-v3-mock only validates a connection.',
   'Report the acceptance receipt and use orch_status with requestId to inspect progress. For a user awaiting results in this turn, use orch_wait_dispatch and its cursor to wait for milestones.',
   'Present the checkpoint evidence and allowed decisions. Call orch_decide with its checkpointId only for a human decision about that review.',
+  'If a role result is unknown, ask the user to reconcile the recorded operation. Only authorize orch_retry_role after explicit confirmation that retrying is safe.',
 ].join(' ');
 
 function validate(value, rule, label) {
@@ -105,6 +106,9 @@ export function createTools({ engine, registry, store, call }) {
   register('orch_control_task', 'Pause, resume or cancel one ticket. Dispatched operations settle before the control takes effect; no process killing or rollback. Use a stable requestId for delivery retries.',
     schema({ ticketId: text, action: { type: 'string', enum: ['pause', 'resume', 'cancel'] }, reason: text, requestId: text }, ['ticketId', 'action']),
     args => engine.controlTask(args));
+  register('orch_retry_role', 'Authorize one retry of an uncertain role operation after the user has reconciled it and confirmed a retry is safe. Use the recoveryId from the current ticket state and record the reconciliation reason. The original operationId is retained.',
+    schema({ ticketId: text, recoveryId: text, reason: text }, ['ticketId', 'recoveryId', 'reason']),
+    args => engine.retryUncertainRole(args));
   register('orch_pump', 'Dispatch available work. Set wait to drain runnable tickets.',
     schema({ wait: flag }), async ({ wait = false }) => {
       const dispatched = await engine.pump();

@@ -104,6 +104,19 @@ function cancelAtBoundary(state, ticket, operation, settledAs) {
     message: operation ? `Cancellation effective after ${operation.kind} settled as ${settledAs}; earlier side effects are not undone` : 'Task cancelled before its next operation' });
 }
 
+function hasPendingRoleRecovery(ticket) {
+  return ticket.uncertainRole || ticket.operation?.retryAuthorized;
+}
+
+function cancelUncertainRole(state, ticket) {
+  const { operation, uncertainRole } = ticket;
+  delete ticket.operation;
+  delete ticket.uncertainRole;
+  delete ticket.roleRequest;
+  cancelAtBoundary(state, ticket, operation, 'operation_unknown');
+  if (uncertainRole) ticket.cancellation.uncertainRole = uncertainRole;
+}
+
 function orderDag(tasks) {
   if (!Array.isArray(tasks) || !tasks.length) throw new TypeError('A goal requires at least one task');
   const nodes = new Map();
@@ -135,6 +148,7 @@ function orderDag(tasks) {
 }
 
 function nextOperation(ticket, state) {
+  if (ticket.uncertainRole || (ticket.operation?.retryAuthorized && ticket.pause)) return undefined;
   if (ticket.operation) return ticket.operation.kind;
   if (ticket.pause || ticket.cancelRequest) return undefined;
   switch (ticket.status) {
@@ -157,6 +171,8 @@ const checkpointIdentity = ticket => `${ticket.id}:${ticket.turn}`;
 const milestoneIdentity = milestone => createHash('sha256').update(JSON.stringify(milestone)).digest('base64url').slice(0, 22);
 
 function attentionMilestone(state, ticket) {
+  if (ticket.uncertainRole) return { status: 'operation_unknown', recoveryId: ticket.uncertainRole.recoveryId,
+    operationId: ticket.uncertainRole.operationId };
   if (ticket.pause?.effectiveAt && !ticket.operation) return { status: 'paused', effectiveAt: ticket.pause.effectiveAt };
   if (ticket.status === 'awaiting_human' && !nextOperation(ticket, state) && !ticket.cancelRequest) {
     return { status: 'awaiting_human', checkpointId: checkpointIdentity(ticket) };
@@ -207,12 +223,13 @@ function summarizeTicket(state, ticket, defaultMaxOperations) {
     id: ticket.id, prompt: ticket.prompt.slice(0, 160), runnerId: ticket.runnerId,
     status: ticket.status, goalId: ticket.goalId,
     waitingOn: ticket.dependsOn.filter(id => state.tickets[id].outcome !== 'completed'),
-    ...(ticket.cancelRequest ? { control: 'cancelling' } : ticket.pause ? { control: ticket.operation ? 'pausing' : 'paused' } : {}),
+    ...(ticket.cancelRequest ? { control: 'cancelling' } : ticket.pause ? { control: ticket.pause.effectiveAt ? 'paused' : 'pausing' } : {}),
     ...(ticket.cancellation ? { cancelledInputs: ticket.cancelledInputs.followups.length + (ticket.cancelledInputs.activeFollowup ? 1 : 0) } : {}),
     ...(ticket.heldInputs ? { heldInputs: ticket.heldInputs.followups.length + (ticket.heldInputs.activeFollowup ? 1 : 0) } : {}),
     operations: ticket.operationCount ?? 0, maxOperations: ticket.maxOperations ?? defaultMaxOperations,
     pendingFollowups: ticket.followups.length + (ticket.activeFollowup ? 1 : 0),
     ...(ticket.operation ? { operation: ticket.operation.kind } : {}),
+    ...(ticket.uncertainRole ? { uncertainRole: ticket.uncertainRole } : {}),
     ...(ticket.error ? { error: ticket.error } : {}),
     ...(ticket.workspace ? { workspace: ticket.workspace.path } : {}),
     ...(ticket.updatedAt ? { updatedAt: ticket.updatedAt } : {}),
@@ -243,6 +260,7 @@ export class OrchestratorEngine {
   #router;
   #roleExecutor;
   #roleBackendIdentity;
+  #roleReplaySafe;
   #slots;
   #maxOperations;
   #autoPump;
@@ -255,7 +273,7 @@ export class OrchestratorEngine {
   #backgroundError;
 
   constructor({
-    store, registry, workspaceManager, roleRouter, roleExecutor, roleBackendIdentity, maxConcurrency = 2,
+    store, registry, workspaceManager, roleRouter, roleExecutor, roleBackendIdentity, roleReplaySafe = () => false, maxConcurrency = 2,
     autoPump = true, clientOptions, maxOperations = 200,
   }) {
     if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) {
@@ -265,12 +283,14 @@ export class OrchestratorEngine {
     this.#maxOperations = maxOperations;
     if (typeof roleExecutor !== 'function') throw new TypeError('roleExecutor must be a function');
     if (roleBackendIdentity !== undefined && typeof roleBackendIdentity !== 'function') throw new TypeError('roleBackendIdentity must be a function');
+    if (typeof roleReplaySafe !== 'function') throw new TypeError('roleReplaySafe must be a function');
     this.#store = store;
     this.#registry = registry;
     this.#workspaces = workspaceManager;
     this.#router = roleRouter;
     this.#roleExecutor = roleExecutor;
     this.#roleBackendIdentity = roleBackendIdentity;
+    this.#roleReplaySafe = roleReplaySafe;
     this.#slots = maxConcurrency;
     this.#autoPump = autoPump;
     this.#clientOptions = clientOptions;
@@ -427,7 +447,7 @@ export class OrchestratorEngine {
         ticketIds: goal?.ticketIds ?? {}, followupTicketIds: targets.map(({ ticket }) => ticket.id) };
       const followupStates = targets.map(() => ({ status: 'queued' }));
       // Older engines must not promote explicitly targeted followups into a different ticket.
-      state.version = 3;
+      state.version = Math.max(state.version, 3);
       state.dispatchReceipts = receipts;
       Object.defineProperty(receipts, requestId, { value: { payload, acceptance, followupStates }, enumerable: true });
       return acceptance;
@@ -540,7 +560,7 @@ export class OrchestratorEngine {
       let group = 'active';
       if (ticket.status === 'cancelled' || (ticket.status === 'completed' && !ticket.operation && !ticket.followups.length && !ticket.activeFollowup && !ticket.cancelRequest)) group = 'done';
       else if (ticket.cancelRequest) group = 'active';
-      else if (ticket.pause && !ticket.operation) group = 'attention';
+      else if (ticket.uncertainRole || ticket.pause?.effectiveAt) group = 'attention';
       else if ((ticket.status === 'awaiting_human' && !pending) || closedToFollowups.has(ticket.status)) group = 'attention';
       else if (ticket.status === 'queued' && !ticket.operation) group = 'queued';
       groups[group].push(summarizeTicket(state, ticket, this.#maxOperations));
@@ -580,10 +600,11 @@ export class OrchestratorEngine {
       const now = new Date().toISOString();
       if (action === 'pause') {
         if (ticket.pause) return remember();
+        const settling = ticket.operation && !hasPendingRoleRecovery(ticket);
         ticket.pause = { requestedAt: now, ...(reason === undefined ? {} : { reason }),
-          ...(!ticket.operation ? { effectiveAt: now } : {}) };
-        addNotice(state, ticket.id, { code: ticket.operation ? 'PAUSE_REQUESTED' : 'TASK_PAUSED', quiet: false,
-          message: ticket.operation ? 'Pause requested; the dispatched operation must settle first' : 'Task paused; no new operation will start' });
+          ...(!settling ? { effectiveAt: now } : {}) };
+        addNotice(state, ticket.id, { code: settling ? 'PAUSE_REQUESTED' : 'TASK_PAUSED', quiet: false,
+          message: settling ? 'Pause requested; the dispatched operation must settle first' : 'Task paused; no new operation will start' });
       } else if (action === 'resume') {
         if (!ticket.pause) return remember();
         delete ticket.pause;
@@ -591,7 +612,8 @@ export class OrchestratorEngine {
       } else {
         if (ticket.status === 'completed' && !ticket.operation && !ticket.followups.length && !ticket.activeFollowup) throw new Error('Task is already completed with no pending work to cancel');
         ticket.cancelRequest = { requestedAt: now, ...(reason === undefined ? {} : { reason }) };
-        if (ticket.operation) {
+        if (hasPendingRoleRecovery(ticket)) cancelUncertainRole(state, ticket);
+        else if (ticket.operation) {
           addNotice(state, ticket.id, { code: 'CANCEL_REQUESTED', quiet: false, message: 'Cancellation requested; the dispatched operation may still have side effects before settling' });
         } else cancelAtBoundary(state, ticket);
       }
@@ -599,6 +621,34 @@ export class OrchestratorEngine {
       ticket.updatedAt = ticket.status === 'cancelled' ? ticket.cancellation.effectiveAt : now;
       blockDependents(state);
       return remember();
+    });
+    this.#kick();
+    return updated;
+  }
+
+  /** Authorize one retry after reconciling the current uncertain role operation. */
+  async retryUncertainRole({ ticketId, recoveryId, reason }) {
+    requireText(ticketId, 'Ticket ID');
+    requireText(recoveryId, 'Recovery ID');
+    requireText(reason, 'Reconciliation reason');
+    const updated = await this.#store.update(state => {
+      const ticket = this.#requireTicket(state, ticketId);
+      if (ticket.lastRoleRecovery?.recoveryId === recoveryId) {
+        if (ticket.lastRoleRecovery.reason !== reason) throw new Error('Recovery ID already used with another reason');
+        return ticket;
+      }
+      if (ticket.uncertainRole?.recoveryId !== recoveryId) throw new Error('Recovery ID does not match the current uncertain operation');
+      if (ticket.pause || ticket.cancelRequest) throw new Error('Ticket must be active to authorize this retry');
+      const now = new Date().toISOString();
+      ticket.operation.roleRoute ??= this.#planRole(ticket);
+      ticket.operation.retryAuthorized = true;
+      ticket.lastRoleRecovery = { recoveryId, operationId: ticket.operation.id, reason, authorizedAt: now };
+      delete ticket.uncertainRole;
+      delete ticket.error;
+      ticket.status = 'needs_role';
+      ticket.updatedAt = now;
+      addNotice(state, ticket.id, { code: 'ROLE_RETRY_AUTHORIZED', quiet: false, message: reason });
+      return ticket;
     });
     this.#kick();
     return updated;
@@ -722,6 +772,15 @@ export class OrchestratorEngine {
       for (const ticket of tickets) {
         const kind = nextOperation(ticket, state);
         if (!kind) continue;
+        if (kind === 'role' && ticket.operation) {
+          const { operation } = ticket;
+          if (operation.retryAuthorized) delete operation.retryAuthorized;
+          else if (!operation.replaySafe || this.#roleReplaySafe(operation.roleRoute?.model) !== true) {
+            this.#holdUncertainRole(state, ticket, 'Scheduler restarted before recording the role result');
+            transitions++;
+            continue;
+          }
+        }
         if (!ticket.operation) {
           const limit = ticket.maxOperations ?? this.#maxOperations;
           if ((ticket.operationCount ?? 0) >= limit) {
@@ -742,11 +801,10 @@ export class OrchestratorEngine {
           }
           ticket.operationCount = (ticket.operationCount ?? 0) + 1;
           const operation = { id: randomUUID(), kind };
-          if (kind === 'role' && this.#roleBackendIdentity) {
-            const route = this.#router.route(ticket.roleRequest.role, ticket.ticketModels);
-            const backend = route.model ? this.#roleBackendIdentity(route.model) : undefined;
-            operation.roleRoute = { ...route, backend };
-            state.version = 3;
+          if (kind === 'role') {
+            operation.roleRoute = this.#planRole(ticket);
+            operation.replaySafe = Boolean(operation.roleRoute.model && this.#roleReplaySafe(operation.roleRoute.model) === true);
+            state.version = 4;
           }
           if (kind === 'followup') {
             ticket.activeFollowup = ticket.followups.shift();
@@ -788,6 +846,26 @@ export class OrchestratorEngine {
 
   #client(ticket) {
     return this.#registry.client(ticket.runnerId, this.#clientOptions);
+  }
+
+  #planRole(ticket) {
+    const route = this.#router.route(ticket.roleRequest.role, ticket.ticketModels);
+    if (!this.#roleBackendIdentity || !route.model) return route;
+    return { ...route, backend: this.#roleBackendIdentity(route.model) ?? null };
+  }
+
+  #holdUncertainRole(state, ticket, message) {
+    const { operation, roleRequest } = ticket;
+    const now = new Date().toISOString();
+    state.version = 4;
+    ticket.uncertainRole = { recoveryId: randomUUID(), operationId: operation.id, role: roleRequest.role,
+      ...(operation.roleRoute?.model ? { model: operation.roleRoute.model } : {}), detectedAt: now, message };
+    ticket.status = 'operation_unknown';
+    ticket.updatedAt = now;
+    ticket.turn = ++state.turn;
+    if (ticket.pause) ticket.pause.effectiveAt ??= now;
+    addNotice(state, ticket.id, { code: 'ROLE_RESULT_UNKNOWN', quiet: false, message });
+    if (ticket.cancelRequest) cancelUncertainRole(state, ticket);
   }
 
   #request(ticket, operation) {
@@ -862,18 +940,20 @@ export class OrchestratorEngine {
     const request = this.#request(ticket, operation);
     if (operation.kind === 'role') {
       const { role, input } = ticket.roleRequest;
-      const { model, warning, violation, backend } = operation.roleRoute ?? this.#router.route(role, ticket.ticketModels);
+      const route = operation.roleRoute ?? this.#planRole(ticket);
+      const { model, warning, violation, backend } = route;
       if (violation) throw Object.assign(new Error(violation.message), { code: violation.code });
-      if (operation.roleRoute && (!backend || this.#roleBackendIdentity?.(model) !== backend)) {
+      if (Object.hasOwn(route, 'backend') && (!backend || this.#roleBackendIdentity?.(model) !== backend)) {
         throw Object.assign(new Error(`Executor binding for ${model} changed before operation ${operation.id} could be recovered`), { code: 'ROLE_BACKEND_CHANGED' });
       }
-      const value = await this.#roleExecutor({ ...request, role, model, input });
-      const output = JSON.parse(JSON.stringify(value ?? null));
-      return {
-        status: 'running',
-        roleResult: { role, model, output },
-        notices: warning ? [warning] : [],
-      };
+      try {
+        const value = await this.#roleExecutor({ ...request, role, model, input });
+        const output = JSON.parse(JSON.stringify(value ?? null));
+        return { status: 'running', roleResult: { role, model, output }, notices: warning ? [warning] : [] };
+      } catch (error) {
+        if (error?.code === 'ROLE_NOT_STARTED') throw error;
+        return { status: 'operation_unknown', error: error instanceof Error ? error.message : String(error) };
+      }
     }
 
     const client = this.#client(ticket);
@@ -892,6 +972,10 @@ export class OrchestratorEngine {
   }
 
   #commit(state, ticket, result, publication, commitPublication) {
+    if (result.status === 'operation_unknown') {
+      this.#holdUncertainRole(state, ticket, result.error);
+      return;
+    }
     const dispatched = ticket.operation;
     const operation = dispatched.kind;
     delete ticket.operation;
