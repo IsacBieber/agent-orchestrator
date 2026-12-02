@@ -22,3 +22,5 @@ Check and reviewer accept `PASS`, `FAIL`, and `BLOCKED`. Evidence outcomes are `
 `checkpoint` reports the frozen review and its allowed decisions. Its `acceptance` field identifies the round, input and final check. When checks ran, it also identifies the evidence index and sealed artifact, with paths relative to the ticket workspace. Send `{"action":"approve"}` for a PASS review, or `{"action":"reject","feedback":"…"}` to process new input in the same ticket. The adapter rechecks the raw input prefix recorded by the gate before review and approval. A followup while awaiting review archives that review as stale and opens a new revision. Native approval publishes under `5_release/`. To integrate a Git release, commit reviewed files in the ticket worktree and merge its branch into the source checkout.
 
 If a decision is malformed or attempts an unsupported action, the adapter reports the error and keeps the review pending. Fetch the current checkpoint before correcting the decision.
+
+Before marking approval complete, the adapter checks the released file content against the sealed artifact. A mismatch rolls back that release and restores the pending review.

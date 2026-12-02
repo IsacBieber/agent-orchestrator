@@ -224,6 +224,42 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(list(outside.iterdir()), [])
         self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
 
+    def test_approval_rejects_a_release_copy_with_different_bytes(self):
+        self.start()
+        waiting = self.until_approval()
+        request = {
+            "ticketId": "ticket", "operationId": "verify-release-copy", "workspace": str(self.workspace),
+            "mandate": None, "opaqueToken": self.token, "decision": {"action": "approve"},
+        }
+        inject_changed_copy = """
+import os
+from pathlib import Path
+import runpy
+import sys
+
+replace = os.replace
+
+def change_staged_copy(source, target):
+    source = Path(source)
+    if source.name == 'release_001.tmp':
+        (source / 'artifact' / 'unreviewed.txt').write_bytes(b'unreviewed')
+    return replace(source, target)
+
+os.replace = change_staged_copy
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", inject_changed_copy, str(self.script), "decide"],
+            cwd=self.workspace, input=json.dumps(request, ensure_ascii=False), encoding="utf-8",
+            capture_output=True, timeout=30, check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Native release differs from the sealed artifact", proc.stderr)
+        self.assertEqual(list((self.workspace / "5_release").iterdir()), [])
+        self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
+        self.assertEqual(self.run_request("decide", request)["output"]["release"], "5_release/release_001")
+
     def test_gate_rejects_raw_input_edits_after_the_round_snapshot(self):
         self.start()
         gate = self.dispatch("step")

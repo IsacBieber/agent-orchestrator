@@ -57,6 +57,15 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def require_artifact_tree(directory):
+    require(directory.is_dir(), f"Missing artifact directory: {directory}")
+    for item in chain([directory], directory.rglob("*")):
+        info = item.lstat()
+        require(not item.is_symlink() and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)),
+                f"Artifact must contain regular files and directories: {item}")
+
+
 def line(value):
     require(isinstance(value, str), "Expected text")
     return " ".join(value.split())
@@ -445,11 +454,7 @@ class Adapter:
                                             "checkSha": digest(folder / "check.md")})
 
     def seal(self, folder, state, *, write_manifest=False):
-        for item in chain([folder / "artifact"], (folder / "artifact").rglob("*")):
-            info = item.lstat()
-            require(not item.is_symlink() and not getattr(info, "st_file_attributes", 0) & 1024
-                    and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)),
-                    f"Artifact must contain regular files and directories: {item}")
+        require_artifact_tree(folder / "artifact")
         if write_manifest:
             return self.harness.mutate("seal", "--round", state["round"], "--write")
         return self.harness.call("seal", "--round", state["round"])
@@ -608,6 +613,16 @@ class Adapter:
         for name, content in plan["files"].items():
             write(self.root / name, content)
 
+    def verify_release(self, result, artifact_sha):
+        release = result.get("release")
+        require(isinstance(release, str) and release in self.pending["consume"]["dirs"]
+                and re.fullmatch(r"5_release/release_\d{3,}", release), "Native release path changed during approval")
+        artifact = Path(release) / "artifact"
+        self.check_local_paths("Native release path", artifact)
+        require_artifact_tree(self.root / artifact)
+        released_sha, _ = load_native(self.harness.script)["artifact_manifest"](self.root / artifact)
+        require(released_sha == artifact_sha, "Native release differs from the sealed artifact")
+
     def decide(self):
         state = self.previous
         require(state["stage"] == "WAIT_HUMAN", "A decision requires a pending review")
@@ -637,6 +652,7 @@ class Adapter:
         result = self.harness.mutate("consume")
         require(result.get("consumed"), "Native decision was not consumed")
         if approve:
+            self.verify_release(result, state["artifactSha"])
             self.emit("APPROVE", "completed", state, output=result)
         else:
             raw = read(self.root / RAW)
