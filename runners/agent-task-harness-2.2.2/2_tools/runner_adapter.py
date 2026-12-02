@@ -294,7 +294,7 @@ class Adapter:
             self.harness.mutate("consume", "--stale")
         state = self.pending["input"]
         self.append(self.request["prompt"], state)
-        self.emit("INPUT_PROCESSING", "running", {**state, "rawPrefixSha": digest(self.root / RAW)})
+        self.emit_input(state)
 
     def start(self):
         self.new_input()
@@ -302,6 +302,18 @@ class Adapter:
     def followup(self):
         require(self.previous["stage"] in ("WAIT_HUMAN", "APPROVE"), "Followup requires a paused or released ticket")
         self.new_input(close_review=self.previous["stage"] == "WAIT_HUMAN")
+
+    def processed_digest(self):
+        try:
+            return digest(self.root / PROCESSED)
+        except FileNotFoundError:
+            return None
+
+    def emit_input(self, state, output=None):
+        self.check_local_paths("Harness input path", RAW, PROCESSED)
+        self.emit("INPUT_PROCESSING", "running", {
+            **state, "rawPrefixSha": digest(self.root / RAW), "processedBeforeSha": self.processed_digest(),
+        }, output=output)
 
     def process_input(self, state):
         self.check_local_paths("Harness input path", RAW, PROCESSED)
@@ -317,7 +329,11 @@ class Adapter:
         sections = re.split(r"(?m)^## Input (\d{3,})\n", raw)[1:]
         last = int(state["revision"].split()[-1])
         require(sections and int(sections[-2]) == last and cursor <= last, "Unexpected raw input revision")
+        prepared = self.pending.get("processedSha")
         if cursor < last:
+            if "processedBeforeSha" in state:
+                require(self.processed_digest() == state["processedBeforeSha"],
+                        "Processed input changed after accepting the message")
             # Upstream's parser treats commented template examples as actual
             # requirements. Remove those examples before passing it the file.
             content = re.sub(r"<!--.*?-->", "", content, flags=re.S)
@@ -332,11 +348,21 @@ class Adapter:
             content, count = re.subn(r"(?m)^已处理至[ \t]*[:：].*$", header, content, count=1)
             if not count:
                 content = header + "\n\n" + content
-            write(file, content.rstrip() + "\n\n## 新输入\n" + "\n".join(rows) + "\n")
+            updated = content.rstrip() + "\n\n## 新输入\n" + "\n".join(rows) + "\n"
+            updated_sha = hashlib.sha256(updated.encode("utf-8")).hexdigest()
+            require(prepared is None or prepared == updated_sha, "Prepared processed input changed")
+            if prepared is None:
+                prepared = self.pending["processedSha"] = updated_sha
+                self.save()
+            write(file, updated)
+        elif "processedBeforeSha" in state:
+            require(prepared is not None, "Processed input changed after accepting the message")
+        if prepared is not None:
+            require(self.processed_digest() == prepared, "Prepared processed input changed")
         status = self.harness.status()
         require(status["processed_cursor"] == state["revision"], "Harness input processing did not advance")
         require(status["raw_prefix_sha"] == raw_prefix, "Raw input changed during input processing")
-        self.create_round({**state, "rawPrefixSha": raw_prefix}, "new_input")
+        self.create_round({**state, "rawPrefixSha": raw_prefix, "processedSha": prepared}, "new_input")
 
     def create_round(self, state, reason):
         parent = state["parent"] if reason == "new_input" else state["round"]
@@ -352,9 +378,13 @@ class Adapter:
         self.check_local_paths("Harness round path", *(folder / name for name in (
             "artifact", "evidence", "input.md", "assignment.md", "meta.md", "gate.md",
         )))
+        source = read(self.root / PROCESSED)
+        prepared = state.get("processedSha")
+        if prepared is not None:
+            require(hashlib.sha256(source.encode("utf-8")).hexdigest() == prepared,
+                    "Processed input changed before creating the round")
         for directory in ("artifact", "evidence"):
             (folder / directory).mkdir(parents=True, exist_ok=True)
-        source = read(self.root / PROCESSED)
         write(folder / "input.md", source)
         input_sha = digest(folder / "input.md")
         ids = requirements(source)
@@ -673,9 +703,8 @@ class Adapter:
         else:
             raw = read(self.root / RAW)
             write(self.root / RAW, raw + "\n")
-            self.emit("INPUT_PROCESSING", "running", {
+            self.emit_input({
                 "revision": result["new_input"], "round": None, "parent": state["round"], "failures": 0,
-                "rawPrefixSha": digest(self.root / RAW),
             }, output=result)
 
 

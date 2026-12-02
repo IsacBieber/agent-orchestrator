@@ -8,7 +8,7 @@ The manifest discovers the Python adapter. The adapter uses the ticket checkout'
 
 ## Role contract
 
-Role requests include workspace-relative input and assignment paths, the active requirements, and artifact and evidence directories. Use `rawInputPath` with `revision` to read the original quoted input when exact formatting matters. Rework includes references to the previous round. The adapter pins the raw input when accepting a message, then turns each new input section into one active requirement. It removes commented template examples and checks the pinned input before accepting a gate verdict.
+Role requests include workspace-relative input and assignment paths, the active requirements, and artifact and evidence directories. Use `rawInputPath` with `revision` to read the original quoted input when exact formatting matters. Rework includes references to the previous round. The adapter pins the raw input when accepting a message, then turns each new input section into one active requirement. It records the expected processed input before writing it so the round can safely resume after an interruption. It removes commented template examples and checks the pinned raw input before accepting a gate verdict.
 
 | Role | JSON `output` |
 | --- | --- |

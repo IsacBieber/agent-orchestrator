@@ -288,6 +288,14 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.assertFalse((self.workspace / "1_input/processed.md").exists())
         self.assertEqual(self.snapshot(accepted["opaqueToken"]), accepted["output"])
 
+    def test_input_processing_rejects_a_cursor_advanced_without_requirements(self):
+        started = self.start()
+        self.write("1_input/processed.md", "已处理至：Input 001\n")
+        error = self.dispatch("step", succeeds=False)
+        self.assertIn("Processed input changed after accepting the message", error)
+        self.assertFalse((self.workspace / "3_runs").exists())
+        self.assertEqual(self.snapshot(started["opaqueToken"]), started["output"])
+
     def test_start_preserves_the_previous_raw_section_exactly(self):
         previous = "# 原始输入\n\n## Input 001\n\n> 已记录的需求\n"
         raw = self.write("1_input/raw.md", previous)
