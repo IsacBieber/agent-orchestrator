@@ -28,6 +28,15 @@ async function repository(t) {
   return root;
 }
 
+test('a broken Git source link cannot silently switch to directory snapshots', async t => {
+  const root = await temporaryRoot(t);
+  const marker = path.join(root, '.git');
+  await writeFile(marker, 'gitdir: missing-worktree-registration\n');
+  await assert.rejects(createWorkspaceManager(root), /not a git repository/);
+  await unlink(marker);
+  assert.ok(await createWorkspaceManager(root) instanceof DirWorkspaceManager);
+});
+
 test('Git creates isolated branches, merges parallel commits, and removes clean worktrees', async t => {
   const root = await repository(t);
   const manager = await createWorkspaceManager(root);

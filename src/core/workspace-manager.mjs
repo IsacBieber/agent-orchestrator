@@ -473,7 +473,8 @@ export async function createWorkspaceManager(root, options) {
     const { stdout } = await git(root, 'rev-parse', '--show-toplevel');
     return new GitWorktreeManager(await realpath(stdout.replace(/\r?\n$/, '')), options);
   } catch (error) {
-    if (error.code === 128 && error.stderr?.includes('not a git repository')) {
+    if (error.code === 128 && error.stderr?.includes('not a git repository (')) {
+      if (await fileInfo(path.join(root, '.git'))) throw error;
       return new DirWorkspaceManager(root, options);
     }
     if (error.code === 'ENOENT') {
