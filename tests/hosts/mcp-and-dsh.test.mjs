@@ -111,11 +111,13 @@ test('cancelling an MCP dispatch wait releases it without cancelling a ticket or
 });
 
 test('an oversized MCP line is discarded and the following request is still parsed', async () => {
+  const fragmented = Buffer.from('{"jsonrpc":"2.0","method":"ping","id":"下一条"}\n');
   const input = Readable.from([
     '{"jsonrpc":"2.0","method":"ping","id":"large","params":{"data":"',
     'x'.repeat(600 * 1024),
     'y'.repeat(600 * 1024),
-    '"}}\n{"jsonrpc":"2.0","method":"ping","id":"next"}\n',
+    '"}}\n',
+    ...Array.from(fragmented, byte => Buffer.from([byte])),
   ]);
   const output = new PassThrough();
   const reader = createInterface({ input: output });
@@ -126,7 +128,7 @@ test('an oversized MCP line is discarded and the following request is still pars
     assert.equal(oversized.id, null);
     assert.match(oversized.error.message, /1 MiB/);
     const next = JSON.parse((await replies.next()).value);
-    assert.deepEqual(next, { jsonrpc: '2.0', id: 'next', result: {} });
+    assert.deepEqual(next, { jsonrpc: '2.0', id: '下一条', result: {} });
   } finally {
     input.destroy();
     await serving;

@@ -11,28 +11,39 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 const maxMessageBytes = 1024 * 1024;
 
 async function* messageLines(input) {
-  let pending = [];
+  let pending = Buffer.alloc(0);
   let size = 0;
+  const append = (bytes, start, end) => {
+    const length = size + end - start;
+    if (length > pending.length) {
+      const capacity = Math.min(maxMessageBytes, Math.max(length, pending.length * 2, 4096));
+      const next = Buffer.allocUnsafe(capacity);
+      pending.copy(next, 0, 0, size);
+      pending = next;
+    }
+    bytes.copy(pending, size, start, end);
+  };
   for await (const chunk of input) {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     let start = 0;
     for (let end = bytes.indexOf(0x0a); end !== -1; end = bytes.indexOf(0x0a, start)) {
-      const part = bytes.subarray(start, end);
-      const length = size + part.length;
+      const length = size + end - start;
       let line;
-      if (length <= maxMessageBytes) line = pending.length ? Buffer.concat([...pending, part], length) : part;
-      pending = [];
+      if (length <= maxMessageBytes) {
+        if (size) append(bytes, start, end);
+        line = size ? pending.subarray(0, length) : bytes.subarray(start, end);
+      }
       size = 0;
       start = end + 1;
       yield line;
     }
     if (start < bytes.length) {
-      size = Math.min(maxMessageBytes + 1, size + bytes.length - start);
-      if (size <= maxMessageBytes) pending.push(bytes.subarray(start));
-      else pending = [];
+      const length = size + bytes.length - start;
+      if (length <= maxMessageBytes) append(bytes, start, bytes.length);
+      size = Math.min(maxMessageBytes + 1, length);
     }
   }
-  if (size) yield size <= maxMessageBytes ? Buffer.concat(pending, size) : undefined;
+  if (size) yield size <= maxMessageBytes ? pending.subarray(0, size) : undefined;
 }
 
 /** Serve one MCP connection over UTF-8 newline-delimited JSON-RPC. */
