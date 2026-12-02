@@ -218,3 +218,14 @@ test('directory workspace aliases cannot reuse or remove a source directory as a
   await assert.rejects(readFile(path.join(created.path, 'snapshots')), { code: 'ENOENT' });
   assert.equal(await manager.remove('safe'), true);
 });
+
+test('directory snapshots copy nested worktree files without retaining their original Git link', async t => {
+  const repo = await repository(t);
+  const source = await temporaryRoot(t);
+  const linked = await new GitWorktreeManager(repo, { workspaceBase: path.join(source, 'nested') }).create('linked');
+  const snapshot = await new DirWorkspaceManager(source).create('directory');
+  const copied = path.join(snapshot.path, path.relative(source, linked.path));
+  assert.deepEqual(await readFile(path.join(copied, 'base.txt')), await readFile(path.join(linked.path, 'base.txt')));
+  await assert.rejects(readFile(path.join(copied, '.git')), { code: 'ENOENT' });
+  assert.throws(() => git(copied, 'rev-parse', '--absolute-git-dir'));
+});

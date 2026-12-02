@@ -393,7 +393,8 @@ export class DirWorkspaceManager {
     for (const entry of await readdir(source, { withFileTypes: true })) {
       const from = path.join(source, entry.name);
       const to = path.join(destination, entry.name);
-      if (path.relative(base, from) === '' || (atRoot && entry.name.toLowerCase() === runtimeDir)) continue;
+      const name = entry.name.toLowerCase();
+      if (name === '.git' || (atRoot && name === runtimeDir) || path.relative(base, from) === '') continue;
       if (entry.isDirectory()) {
         await mkdir(to);
         await this.#copy(from, to, base, false);
