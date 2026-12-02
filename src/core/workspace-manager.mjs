@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 const exec = promisify(execFile);
 const runtimeDir = '.agent-orchestrator';
 const defaultBase = path.join(runtimeDir, 'workspaces');
+const gitOperationMarkers = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'];
 
 function git(root, ...args) {
   return exec('git', ['-C', root, ...args], {
@@ -76,7 +77,7 @@ export class GitWorktreeManager {
         throw new Error('Commit ticket worktree changes before merging');
       }
       if ((await git(this.#root, 'status', '--porcelain', '--untracked-files=no')).stdout ||
-          await this.#mergeInProgress()) {
+          await this.#pendingGitOperation(this.#root)) {
         throw new Error('Source checkout must be clean before merging');
       }
       try {
@@ -185,11 +186,17 @@ export class GitWorktreeManager {
 
   async #requireClean(root) {
     const dirty = (await git(root, 'status', '--porcelain', '--untracked-files=all', '--', '.', ':(top,exclude).agent-orchestrator')).stdout;
-    const merging = await git(root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD').then(() => true, error => {
-      if (error.code === 1) return false;
-      throw error;
-    });
-    if (dirty || merging) throw new Error('Git handoff requires a clean committed worktree with no merge in progress');
+    const pending = await this.#pendingGitOperation(root);
+    if (pending) throw new Error(`Git operation in progress (${pending}); finish it before the handoff`);
+    if (dirty) throw new Error('Git handoff requires a clean committed worktree');
+  }
+
+  async #pendingGitOperation(root) {
+    const { stdout } = await git(root, 'rev-parse', '--absolute-git-dir');
+    const directory = stdout.replace(/\r?\n$/, '');
+    for (const marker of gitOperationMarkers) {
+      if (await fileInfo(path.join(directory, marker))) return marker;
+    }
   }
 
   async #journal(workspace, kind, operationId) {

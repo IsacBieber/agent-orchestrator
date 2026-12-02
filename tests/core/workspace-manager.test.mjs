@@ -75,6 +75,21 @@ test('a conflicting Git merge restores the clean root and retains ticket changes
   assert.equal(await manager.remove('conflict'), true);
 });
 
+test('a clean-looking worktree with an unfinished cherry-pick cannot publish a commit', async t => {
+  const root = await repository(t);
+  const manager = new GitWorktreeManager(root);
+  const workspace = await manager.create('pick');
+  git(root, 'commit', '--allow-empty', '-m', 'empty candidate');
+  const candidate = git(root, 'rev-parse', 'HEAD');
+  assert.throws(() => git(workspace.path, 'cherry-pick', candidate));
+  assert.equal(git(workspace.path, 'status', '--porcelain'), '');
+  assert.equal(git(workspace.path, 'rev-parse', 'CHERRY_PICK_HEAD'), candidate);
+  await assert.rejects(manager.captureCommit('pick', { operationId: 'capture' }), /Git operation in progress/);
+  git(workspace.path, 'cherry-pick', '--abort');
+  const result = await manager.captureCommit('pick', { operationId: 'capture' });
+  assert.equal(result.commit, git(workspace.path, 'rev-parse', 'HEAD'));
+});
+
 test('directory fallback copies nested files, isolates changes, and keeps the source intact', async t => {
   const root = await temporaryRoot(t);
   const nested = path.join(root, 'nested');
