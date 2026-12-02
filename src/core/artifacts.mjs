@@ -76,7 +76,7 @@ async function readSizedFile(file, size, changed) {
   }
 }
 
-async function collect(root, relative, budget, files, { prefix = '', retainBytes = false } = {}) {
+async function collect(root, relative, budget, files, { prefix = '', capturedFiles } = {}) {
   const file = await safeTarget(root, relative);
   const entry = await lstat(file);
   if (++budget.entries > maxFiles) throw fail('Artifact entry limit exceeded');
@@ -85,12 +85,20 @@ async function collect(root, relative, budget, files, { prefix = '', retainBytes
     const children = (await readdir(file)).sort();
     for (const child of children) {
       const member = artifactPath(prefix ? `${prefix}/${child}` : child);
-      await collect(root, `${relative}/${child}`, budget, files, { prefix: member, retainBytes });
+      await collect(root, `${relative}/${child}`, budget, files, { prefix: member, capturedFiles });
     }
   } else if (entry.isFile()) {
     if ((budget.bytes += entry.size) > maxBytes) throw fail('Artifact byte limit exceeded');
-    const bytes = await readSizedFile(file, entry.size, 'Artifact changed during publication');
-    files.push({ path: prefix, kind: 'file', size: bytes.length, sha256: hash(bytes), ...(retainBytes ? { bytes } : {}) });
+    let snapshot = capturedFiles?.get(file);
+    if (snapshot) {
+      if (snapshot.bytes.length !== entry.size) throw fail('Artifact changed during publication');
+    } else {
+      const bytes = await readSizedFile(file, entry.size, 'Artifact changed during publication');
+      snapshot = { bytes, sha256: hash(bytes) };
+      capturedFiles?.set(file, snapshot);
+    }
+    const { bytes, sha256 } = snapshot;
+    files.push({ path: prefix, kind: 'file', size: bytes.length, sha256, ...(capturedFiles ? { bytes } : {}) });
   } else throw fail(`Unsupported artifact entry: ${relative}`);
 }
 
@@ -150,10 +158,11 @@ export async function publishArtifacts(workspace, { ticketId, operationId, expor
   const stage = await mkdtemp(path.toNamespacedPath(path.join(exportBase, '.stage-')));
   try {
     const budget = { entries: 0, bytes: 0 };
+    const capturedFiles = new Map();
     const artifacts = [];
     for (const spec of exports) {
       const files = [];
-      await collect(workspace, spec.path, budget, files, { retainBytes: true });
+      await collect(workspace, spec.path, budget, files, { capturedFiles });
       requireDistinctPaths(files);
       for (const entry of files) {
         const target = path.join(stage, 'files', spec.name, entry.path);

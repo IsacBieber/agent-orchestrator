@@ -46,6 +46,36 @@ test('publication snapshots are stable on replay and consumer copies do not muta
   await assert.rejects(materializeImports(consumer, source(publication)), /overwrite/);
 });
 
+test('overlapping exports in one publication use the same captured file', async t => {
+  const { producer, spec } = await setup(t);
+  const file = path.join(producer, 'out', 'report.txt');
+  const original = await readFile(file);
+  const changed = Buffer.alloc(original.length, 65);
+  const originalOpen = fs.open;
+  let reads = 0;
+  t.mock.method(fs, 'open', async (target, ...args) => {
+    const handle = await originalOpen(target, ...args);
+    if (target === file && ++reads === 1) {
+      const close = handle.close.bind(handle);
+      handle.close = async () => { await close(); await writeFile(file, changed); };
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  try {
+    const publication = await publishArtifacts(producer, {
+      ...spec, exports: [...spec.exports, { name: 'same', path: 'out/report.txt' }],
+    });
+    assert.deepEqual(await readFile(file), changed);
+    assert.deepEqual(await readFile(path.join(publication.path, 'files/report/report.txt')), original);
+    assert.deepEqual(await readFile(path.join(publication.path, 'files/same')), original);
+    assert.equal(reads, 1);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 test('import copies verified bytes without rereading a published file for each destination', async t => {
   const { producer, consumer, spec } = await setup(t);
   const extra = { name: 'other', path: 'other.txt' };

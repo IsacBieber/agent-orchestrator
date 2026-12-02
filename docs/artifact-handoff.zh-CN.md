@@ -43,7 +43,7 @@ node bin/orch.mjs --root "D:/project" goal examples/harness-artifact-goal.json
 
 ## 生命周期与恢复语义
 
-1. Runner 首次返回 `completed` 时，引擎先读取声明的输出，按 operationId 创建独立快照，再提交任务完成状态。
+1. Runner 首次返回 `completed` 时，引擎先读取声明的输出，按 operationId 创建独立快照，再提交任务完成状态。同一次发布中，多个导出引用同一个源文件路径时共用首次读取的内容，各自保存副本。
 2. 快照包含 manifest、生产者 ticketId / operationId、条目类型、大小和逐文件 SHA-256。引擎在正式放置快照前把 manifest SHA-256 持久化到当前操作，完成后将其保存在发布记录里。
 3. 上游交付绑定**首次成功完成**。后续 followup 可以继续工作，但不会偷偷改变已经供 DAG 使用的版本。需要更新下游输入时提交新目标/票据，而不是让正在执行的依赖图漂移。
 4. 下游 start 在调用 Runner 前固定来源、验证快照、检查目标冲突并复制输入。全部预检通过后才写入文件，且只创建新文件或复用内容相同的现有文件。不同内容、文件/目录冲突、目标路径或父目录的大小写和 Unicode 规范化冲突、符号链接和 junction 都会阻塞。
