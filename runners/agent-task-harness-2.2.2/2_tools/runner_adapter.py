@@ -650,7 +650,9 @@ class Adapter:
     def check_candidate(self, folder, state):
         self.check_frozen(folder, state)
         self.check_local_paths("Harness input path", RAW, PROCESSED)
-        requirements(read(folder / "input.md"))
+        frozen_input = read(folder / "input.md")
+        require(read(self.root / PROCESSED) == frozen_input, "Processed input changed since the round was frozen")
+        requirements(frozen_input)
         status = self.harness.status()
         raw_prefix = field(read(folder / "gate.md"), "raw_prefix_sha")
         require(raw_prefix and status["processed_cursor"] == state["revision"]

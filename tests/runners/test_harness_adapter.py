@@ -199,6 +199,19 @@ class AdapterTest(unittest.TestCase):
         self.assertFalse((self.workspace / "5_release").exists())
         self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
 
+    def test_approval_rejects_new_processed_requirements_without_a_new_revision(self):
+        self.start()
+        waiting = self.until_approval()
+        processed = self.workspace / "1_input/processed.md"
+        original = processed.read_bytes()
+        changed = original + b"- [R2][ACTIVE] A new requirement absent from the reviewed artifact.\n"
+        processed.write_bytes(changed)
+        error = self.dispatch("decide", decision={"action": "approve"}, succeeds=False)
+        self.assertIn("Processed input changed since the round was frozen", error)
+        self.assertEqual(processed.read_bytes(), changed)
+        self.assertFalse((self.workspace / "5_release").exists())
+        self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
+
     def test_approval_rejects_edits_to_the_reviewed_work_report(self):
         self.start()
         waiting = self.until_approval()
