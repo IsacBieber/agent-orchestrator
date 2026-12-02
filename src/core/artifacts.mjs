@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const maxFiles = 1000;
 const maxBytes = 64 * 1024 * 1024;
+// Enough for 1,000 maximum-length UTF-8 paths and their entry metadata.
+const maxManifestBytes = 2 * 1024 * 1024;
 const fail = message => Object.assign(new Error(message), { code: 'ARTIFACT_INVALID' });
 const portablePathKey = value => value.normalize('NFC').toLowerCase();
 
@@ -44,7 +46,7 @@ async function info(file) {
 // Check every existing path component; never follow a symlink or junction.
 async function safeTarget(root, relative) {
   let current = root;
-  if (!(await lstat(current)).isDirectory() || (await lstat(current)).isSymbolicLink()) throw fail('Unsafe workspace root');
+  if (!(await lstat(current)).isDirectory()) throw fail('Unsafe workspace root');
   for (const part of relative.split('/')) {
     current = path.join(current, part);
     const entry = await info(current);
@@ -92,8 +94,16 @@ async function collect(root, relative, budget, files, { prefix = '', retainBytes
   } else throw fail(`Unsupported artifact entry: ${relative}`);
 }
 
+async function readManifestBytes(destination) {
+  const file = await safeTarget(destination, 'manifest.json');
+  const entry = await lstat(file);
+  if (!entry.isFile()) throw fail('Artifact manifest must be a regular file');
+  if (entry.size > maxManifestBytes) throw fail('Manifest size limit exceeded');
+  return readSizedFile(file, entry.size, 'Artifact manifest changed while reading');
+}
+
 async function loadPublication(publication) {
-  const bytes = await readFile(await safeTarget(publication.path, 'manifest.json'));
+  const bytes = await readManifestBytes(publication.path);
   if (hash(bytes) !== publication.sha256) throw fail('Artifact manifest hash mismatch');
   const manifest = JSON.parse(bytes);
   if (manifest.ticketId !== publication.ticketId || manifest.operationId !== publication.operationId || manifest.version !== 1) throw fail('Artifact identity mismatch');
@@ -115,7 +125,7 @@ export async function publishArtifacts(workspace, { ticketId, operationId, expor
   await mkdir(exportBase, { recursive: true });
   const destination = await safeTarget(exportBase, operationId);
   if (await info(destination)) {
-    const bytes = await readFile(await safeTarget(destination, 'manifest.json'));
+    const bytes = await readManifestBytes(destination);
     const manifest = JSON.parse(bytes);
     if (manifest?.version !== 1 || manifest.ticketId !== ticketId || manifest.operationId !== operationId ||
       JSON.stringify(manifest.exports) !== JSON.stringify(exports)) throw fail('Publication replay identity mismatch');
@@ -150,6 +160,7 @@ export async function publishArtifacts(workspace, { ticketId, operationId, expor
       artifacts.push({ name: spec.name, files: files.map(({ bytes, ...entry }) => entry) });
     }
     const bytes = Buffer.from(JSON.stringify({ version: 1, ticketId, operationId, exports, artifacts }));
+    if (bytes.length > maxManifestBytes) throw fail('Manifest size limit exceeded');
     await writeFile(path.join(stage, 'manifest.json'), bytes, { flag: 'wx' });
     await rename(stage, destination);
     return { path: destination, sha256: hash(bytes), ticketId, operationId };

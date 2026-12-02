@@ -61,7 +61,7 @@ test('hash mismatch blocks delivery before any consumer files are written', asyn
   await writeFile(path.join(publication.path, 'files/report/report.txt'), 'tampered');
   await assert.rejects(materializeImports(consumer, source(publication)), /hash mismatch/);
   await assert.rejects(readFile(path.join(consumer, 'inputs/report/report.txt')), { code: 'ENOENT' });
-  await assert.rejects(publishArtifacts(producer, spec), /hash mismatch/);
+  await assert.rejects(publishArtifacts(producer, spec), /manifest does not match the published files/);
 });
 
 test('destination conflicts and overlapping file-directory imports never clobber existing content', async t => {
@@ -138,6 +138,29 @@ test('manifest tampering and mismatched replay identity are rejected', async t =
   await writeFile(manifestPath, JSON.stringify(manifest));
   await assert.rejects(materializeImports(consumer, source(publication)), /manifest hash mismatch/);
   await assert.rejects(publishArtifacts(producer, spec), /manifest does not match the published files/);
+});
+
+test('both publication replay and import reject oversized manifests before reading them', async t => {
+  const { producer, consumer, spec } = await setup(t);
+  const publication = await publishArtifacts(producer, spec);
+  const manifest = path.join(publication.path, 'manifest.json');
+  const file = await open(manifest, 'r+');
+  try { await file.truncate(2 * 1024 * 1024 + 1); }
+  finally { await file.close(); }
+
+  const read = fs.readFile;
+  t.mock.method(fs, 'readFile', (target, ...args) => {
+    if (target === manifest) assert.fail('Oversized manifest should be rejected before loading it');
+    return read(target, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(publishArtifacts(producer, spec), /Manifest size limit exceeded/);
+    await assert.rejects(materializeImports(consumer, source(publication)), /Manifest size limit exceeded/);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });
 
 test('symlink exports and destination junctions cannot escape the workspace', async t => {

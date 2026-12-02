@@ -39,7 +39,7 @@ node bin/orch.mjs --root "D:/project" goal examples/harness-artifact-goal.json
 - `imports.artifact`：必须对应上游声明的 export 名。
 - `imports.to`：下游工作区内的相对目标路径。文件导出复制为这个文件；目录导出复制其目录结构到这个目录。
 - 名称为小写 ASCII，支持数字、`_`、`-`，首字符为字母。路径用 `/`，可含中文，但不允许绝对路径、`..`、反斜线、`.git`、`.agent-orchestrator`、Windows 保留设备名和 ADS 等不可移植形式。
-- 每个任务最多 32 个 import / export。一次发布和一次导入分别限制为 1000 个文件/目录条目、64 MiB 文件内容。默认不允许整仓库根目录 `.` 导出，也不自动复制没有声明的文件、Git 历史、删除操作或权限位。
+- 每个任务最多 32 个 import / export。一次发布和一次导入分别限制为 1000 个文件/目录条目、64 MiB 文件内容。每份 manifest 上限 2 MiB。默认不允许整仓库根目录 `.` 导出，也不自动复制没有声明的文件、Git 历史、删除操作或权限位。
 
 ## 生命周期与恢复语义
 
