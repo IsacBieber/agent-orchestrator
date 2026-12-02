@@ -25,19 +25,19 @@ function canAssign(domains, separate) {
 
 /** Choose a model from an ordered allowlist with per-role preferences and exclusions. */
 export class RoleRouter {
-  #models;
   #policies = new Map();
 
   constructor({ models, policies = {}, strict = true }) {
-    this.#models = strings(models, 'models');
-    if (!this.#models.length) throw new TypeError('At least one model is required');
+    const modelList = strings(models, 'models');
+    if (!modelList.length) throw new TypeError('At least one model is required');
+    const catalog = new Set(modelList);
     if (typeof strict !== 'boolean') throw new TypeError('strict must be a boolean');
     for (const role of Object.keys(policies)) {
       if (!ROLES.includes(role)) throw new TypeError(`Unknown role: ${role}`);
     }
     for (const role of ROLES) {
       const {
-        allowedModels = this.#models,
+        allowedModels = modelList,
         preferredModels = [],
         avoidSameModelAs = role === 'reviewer' ? ['work'] : [],
         strict: roleStrict = strict,
@@ -46,10 +46,10 @@ export class RoleRouter {
       if (avoid.some(other => !ROLES.includes(other)) || typeof roleStrict !== 'boolean') {
         throw new TypeError(`Invalid policy for role: ${role}`);
       }
-      const allowed = strings(allowedModels, `${role}.allowedModels`);
+      const allowed = new Set(strings(allowedModels, `${role}.allowedModels`));
       const preferred = strings(preferredModels, `${role}.preferredModels`);
-      const candidates = [...new Set([...preferred, ...this.#models])].filter(
-        model => allowed.includes(model) && this.#models.includes(model));
+      const candidates = [...new Set([...preferred, ...modelList])].filter(
+        model => allowed.has(model) && catalog.has(model));
       this.#policies.set(role, { candidates, avoid, strict: roleStrict });
     }
   }
@@ -107,11 +107,14 @@ export class RoleRouter {
       this.#policies.get(other).candidates.filter(candidate => !assignments.some(([assigned, model]) =>
         model === candidate && separate(other, assigned))),
     ]);
-    const viable = allowed.filter(model => canAssign(domains.map(([other, options]) =>
+    // Broad domains can always avoid the current model and every already chosen peer.
+    const constrained = domains.filter(([, options]) => options.length <= related.size);
+    if (!constrained.length) return allowed;
+    const viable = allowed.filter(model => canAssign(constrained.map(([other, options]) =>
       [other, separate(role, other) ? options.filter(option => option !== model) : options]), separate));
     if (viable.length) return viable;
 
-    const unreserved = allowed.filter(model => !domains.some(([other, options]) =>
+    const unreserved = allowed.filter(model => !constrained.some(([other, options]) =>
       options.length === 1 && options[0] === model && separate(role, other)));
     return unreserved.length ? unreserved : allowed;
   }
