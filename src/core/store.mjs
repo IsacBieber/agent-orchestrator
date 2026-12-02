@@ -19,8 +19,8 @@ export class AtomicFileStore {
   #assertWritable;
   #sourceRoot;
 
-  constructor(file, { assertWritable = () => {}, sourceRoot } = {}) {
-    this.#file = resolveStoreFile(file);
+  constructor(file, { assertWritable = () => {}, sourceRoot, canonicalPath = false } = {}) {
+    this.#file = canonicalPath ? path.resolve(file) : resolveStoreFile(file);
     this.#assertWritable = assertWritable;
     this.#sourceRoot = sourceRoot;
   }
