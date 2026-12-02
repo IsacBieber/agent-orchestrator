@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { readFile, readdir, realpath, stat } from 'node:fs/promises';
+import { readdir, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { readUtf8Json } from '../read-json.mjs';
 import { SpiRunnerClient, SPI_VERSION } from './spi-client.mjs';
 
 const MANIFEST = 'runner.manifest.json';
@@ -25,7 +26,7 @@ async function manifestsUnder(location) {
 async function readManifest(file) {
   let manifest;
   try {
-    manifest = JSON.parse(await readFile(file, 'utf8'));
+    manifest = await readUtf8Json(file);
   } catch (cause) {
     throw new Error(`Cannot read runner manifest: ${file}`, { cause });
   }

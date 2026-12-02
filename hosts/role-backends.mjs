@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { readUtf8Json } from '../src/read-json.mjs';
 
 const nonempty = value => typeof value === 'string' && value.length > 0 && value === value.trim();
 
@@ -8,7 +8,7 @@ const nonempty = value => typeof value === 'string' && value.length > 0 && value
 export async function readRoleBackends(config, root) {
   if (config === undefined) return undefined;
   const file = typeof config === 'string' ? path.resolve(root, config) : undefined;
-  const rows = file ? JSON.parse(await readFile(file, 'utf8')) : config;
+  const rows = file ? await readUtf8Json(file) : config;
   const directory = file ? path.dirname(file) : root;
   if (!Array.isArray(rows) || !rows.length) throw new TypeError('Role backends must be a nonempty array');
   const ids = new Set();

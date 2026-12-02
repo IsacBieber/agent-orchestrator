@@ -12,6 +12,42 @@ const exec = promisify(execFile);
 const cli = fileURLToPath(new URL('../../bin/orch.mjs', import.meta.url));
 const runner = fileURLToPath(new URL('../../runners/simple-v3-mock/runner.manifest.json', import.meta.url));
 
+test('the host refuses corrupt UTF-8 in runtime configuration files', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'orch-config-utf8-'));
+  const hosts = [];
+  t.after(async () => {
+    await Promise.all(hosts.map(host => host.close()));
+    await rm(root, { force: true, recursive: true });
+  });
+  const writeCorrupt = async (name, value) => {
+    const file = path.join(root, name);
+    const bytes = Buffer.from(JSON.stringify(value));
+    bytes[bytes.indexOf('~')] = 0xff;
+    await writeFile(file, bytes);
+    return file;
+  };
+  const projectConfig = await writeCorrupt('project.json', { runners: ['./~'] });
+  const roleBackends = await writeCorrupt('roles.json', [{ id: 'worker', command: '~', models: ['demo/model'] }]);
+  const manifest = await writeCorrupt('runner.manifest.json', { id: 'worker', spiVersion: '1.0', command: '~' });
+  const configs = [
+    { file: projectConfig, options: { projectConfig } },
+    { file: roleBackends, options: { roleBackends } },
+    { file: manifest, options: { runners: [manifest] } },
+  ];
+  for (const { file, options } of configs) {
+    hosts.push(createHostAdapter({ standalone: true, root, store: `${file}.state`, runners: [runner],
+      autoPump: false, url: '', ...options }));
+  }
+  const results = await Promise.allSettled(hosts.map(host => host.call('orch_list_runners')));
+  for (const [index, result] of results.entries()) {
+    const { file } = configs[index];
+    assert.equal(result.status, 'rejected', file);
+    const error = result.reason.cause ?? result.reason;
+    assert.match(error.message, /invalid UTF-8/i, file);
+    assert.ok(error.message.includes(file), file);
+  }
+});
+
 test('an independent host can use the same public catalog through Node and a JSON subprocess', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'orch-native-adapter-'));
   t.after(() => rm(root, { force: true, recursive: true }));

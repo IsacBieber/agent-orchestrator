@@ -1,12 +1,12 @@
-import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { readUtf8Json } from '../src/read-json.mjs';
 
 /** An explicitly selected local file shares runner and executor settings across hosts. */
 export async function expandProjectConfig({ projectConfig, ...options }) {
   if (projectConfig === undefined) return options;
   const root = options.root ?? process.env.ORCH_ROOT ?? process.cwd();
   const file = path.resolve(root, projectConfig);
-  const config = JSON.parse(await readFile(file, 'utf8'));
+  const config = await readUtf8Json(file);
   const isPath = value => typeof value === 'string' && value.trim().length > 0;
   if (!config || Array.isArray(config) || typeof config !== 'object' ||
       Object.keys(config).some(key => !['runners', 'roleBackends'].includes(key)) ||
