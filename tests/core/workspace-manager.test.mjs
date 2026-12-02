@@ -186,6 +186,42 @@ test('a clean-looking worktree with an unfinished cherry-pick cannot publish a c
   assert.equal(result.commit, git(workspace.path, 'rev-parse', 'HEAD'));
 });
 
+test('Git handoff checks submodule changes hidden by repository status settings', async t => {
+  const module = await repository(t);
+  const root = await repository(t);
+  const relative = 'vendor/tool';
+  git(root, '-c', 'protocol.file.allow=always', 'submodule', 'add', module, relative);
+  git(root, 'config', '-f', '.gitmodules', `submodule.${relative}.ignore`, 'all');
+  git(root, 'add', '.gitmodules');
+  git(root, 'commit', '-m', 'Add local submodule');
+  const manager = new GitWorktreeManager(root);
+  const work = await manager.create('module-change');
+  // Give the ticket an independent submodule checkout for the two cleanliness checks.
+  git(work.path, 'clone', '--quiet', '--', module, relative);
+
+  const ticketFile = path.join(work.path, relative, 'base.txt');
+  await writeFile(ticketFile, 'Uncommitted ticket work\n');
+  assert.equal(git(work.path, 'status', '--porcelain'), '');
+  await assert.rejects(manager.captureCommit('module-change', { operationId: 'dirty-submodule' }), /requires a clean committed worktree/);
+  await assert.rejects(manager.merge('module-change'), /Commit ticket worktree changes/);
+  git(path.dirname(ticketFile), 'restore', '--', 'base.txt');
+
+  git(root, 'config', 'status.showUntrackedFiles', 'no');
+  const draft = path.join(work.path, 'draft.txt');
+  await writeFile(draft, 'Untracked ticket work\n');
+  assert.equal(git(work.path, 'status', '--porcelain'), '');
+  await assert.rejects(manager.merge('module-change'), /Commit ticket worktree changes/);
+  await unlink(draft);
+  assert.equal(git(work.path, 'status', '--porcelain', '--ignore-submodules=none'), '',
+    git(path.dirname(ticketFile), 'status', '--porcelain', '--untracked-files=all'));
+
+  await writeFile(path.join(root, relative, 'base.txt'), 'Uncommitted source work\n');
+  assert.equal(git(root, 'status', '--porcelain', '--untracked-files=no'), '');
+  await assert.rejects(manager.merge('module-change'), /Source checkout must be clean/);
+  const clean = await manager.captureCommit('module-change', { operationId: 'clean-submodule' });
+  assert.equal(clean.commit, git(work.path, 'rev-parse', 'HEAD'));
+});
+
 test('a registered worktree without its Git link cannot fall back to the source checkout', async t => {
   const root = await repository(t);
   const manager = new GitWorktreeManager(root);

@@ -118,10 +118,10 @@ export class GitWorktreeManager {
     return this.#run(async () => {
       const workspace = await this.#workspace(id);
       if (!(await this.#isRegistered(workspace))) throw new Error(`No worktree for ticket ${id}`);
-      if ((await git(workspace.path, 'status', '--porcelain')).stdout) {
+      if ((await git(workspace.path, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none')).stdout) {
         throw new Error('Commit ticket worktree changes before merging');
       }
-      if ((await git(this.#root, 'status', '--porcelain', '--untracked-files=no')).stdout ||
+      if ((await git(this.#root, 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=none')).stdout ||
           await this.#pendingGitOperation(this.#root)) {
         throw new Error('Source checkout must be clean before merging');
       }
@@ -296,7 +296,8 @@ export class GitWorktreeManager {
   }
 
   async #requireClean(root) {
-    const dirty = (await git(root, 'status', '--porcelain', '--untracked-files=all', '--', '.', ':(top,exclude).agent-orchestrator')).stdout;
+    const dirty = (await git(root, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none',
+      '--', '.', ':(top,exclude).agent-orchestrator')).stdout;
     const pending = await this.#pendingGitOperation(root);
     if (pending) throw new Error(`Git operation in progress (${pending}); finish it before the handoff`);
     if (dirty) throw new Error('Git handoff requires a clean committed worktree');
