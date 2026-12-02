@@ -13,7 +13,7 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 export async function serveMcp(host, { input = process.stdin, output = process.stdout } = {}) {
   const tools = createTools(host);
   const reader = createInterface({ input, crlfDelay: Infinity });
-  const waits = new Set();
+  const pendingCalls = new Set();
   let writeError;
   let phase = 'new';
   let protocolVersion;
@@ -77,16 +77,18 @@ export async function serveMcp(host, { input = process.stdin, output = process.s
         }
         await send(id, { result });
       };
-      if (tool.name === 'orch_wait_dispatch') {
-        // A read-only wait must not delay a decision or task control in this connection.
-        const pending = respond().catch(error => { writeError ??= error; }).finally(() => waits.delete(pending));
-        waits.add(pending);
+      const canWaitInBackground = tool.name === 'orch_wait_dispatch' || tool.name === 'orch_checkpoint' ||
+        (tool.name === 'orch_pump' && params.arguments?.wait === true);
+      if (canWaitInBackground) {
+        // Keep the connection responsive to controls while long operations settle.
+        const pending = respond().catch(error => { writeError ??= error; }).finally(() => pendingCalls.delete(pending));
+        pendingCalls.add(pending);
       } else await respond();
     } else {
       await fail(id, -32601, 'Method not found');
     }
   }
-  await Promise.all(waits);
+  await Promise.all(pendingCalls);
   if (writeError) throw writeError;
 }
 

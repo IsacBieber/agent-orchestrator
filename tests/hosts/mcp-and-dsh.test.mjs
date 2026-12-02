@@ -5,11 +5,13 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promi
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { apply, inject, name } from '../../hosts/dsh-bundle/index.js';
-import { createHost } from '../../hosts/mcp-server.mjs';
+import { createHost, serveMcp } from '../../hosts/mcp-server.mjs';
 import { stopAutoService } from '../../hosts/auto-host.mjs';
 import { readDescriptor, serviceSettings } from '../../hosts/service-discovery.mjs';
 
@@ -35,6 +37,36 @@ async function environment(t) {
   });
   return config;
 }
+
+test('slow checkpoint and drain calls leave MCP controls responsive on the same connection', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const reader = createInterface({ input: output });
+  const replies = reader[Symbol.asyncIterator]();
+  const slowCalls = Promise.withResolvers();
+  const serving = serveMcp({ call: (name, args) => name === 'orch_control_task' ? args : slowCalls.promise }, { input, output });
+  const send = (method, id, params) => input.write(JSON.stringify({ jsonrpc: '2.0', method, id, params }) + '\n');
+  const receive = async () => JSON.parse((await replies.next()).value);
+  try {
+    send('initialize', 1, { protocolVersion: '2025-06-18' });
+    assert.equal((await receive()).id, 1);
+    send('notifications/initialized');
+    send('tools/call', 2, { name: 'orch_checkpoint', arguments: { ticketId: 'waiting' } });
+    send('tools/call', 3, { name: 'orch_pump', arguments: { wait: true } });
+    send('tools/call', 4, { name: 'orch_control_task', arguments: { ticketId: 'another', action: 'cancel' } });
+    const response = await Promise.race([receive(), delay(750, null, { ref: false })]);
+    assert.equal(response?.id, 4, 'control should complete before the two slow calls');
+    assert.equal(response.result.structuredContent.action, 'cancel');
+    slowCalls.resolve({ ok: true });
+    const completed = [(await receive()).id, (await receive()).id].sort();
+    assert.deepEqual(completed, [2, 3]);
+  } finally {
+    slowCalls.resolve({ ok: true });
+    input.end();
+    await serving;
+    reader.close();
+  }
+});
 
 test('stdio MCP negotiates a session and exposes the complete orchestration surface', { timeout: 45_000 }, async t => {
   const { root, store, runners } = await environment(t);
