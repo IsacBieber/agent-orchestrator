@@ -39,7 +39,7 @@ export class AtomicFileStore {
       throw error;
     }
     const state = JSON.parse(content);
-    if (![1, 2, 3, 4, 5, 6].includes(state?.version)) throw new Error('Unsupported store version');
+    if (![1, 2, 3, 4, 5, 6, 7].includes(state?.version)) throw new Error('Unsupported store version');
     return state;
   }
 

@@ -119,6 +119,14 @@ function cancelUncertainRole(state, ticket) {
   if (uncertainRole) ticket.cancellation.uncertainRole = uncertainRole;
 }
 
+function cancelTimedOutRunner(state, ticket) {
+  const { operation, runnerTimeout } = ticket;
+  delete ticket.operation;
+  delete ticket.runnerTimeout;
+  cancelAtBoundary(state, ticket, operation, 'runner_result_unknown');
+  ticket.cancellation.runnerTimeout = runnerTimeout;
+}
+
 function orderDag(tasks) {
   if (!Array.isArray(tasks) || !tasks.length) throw new TypeError('A goal requires at least one task');
   const nodes = new Map();
@@ -150,7 +158,7 @@ function orderDag(tasks) {
 }
 
 function nextOperation(ticket, state) {
-  if (ticket.uncertainRole || (ticket.operation?.retryAuthorized && ticket.pause)) return undefined;
+  if (ticket.runnerTimeout || ticket.uncertainRole || (ticket.operation?.retryAuthorized && ticket.pause)) return undefined;
   if (ticket.operation) return ticket.operation.kind;
   if (ticket.pause || ticket.cancelRequest) return undefined;
   switch (ticket.status) {
@@ -174,6 +182,8 @@ const milestoneIdentity = milestone => createHash('sha256').update(JSON.stringif
 
 function attentionMilestone(state, ticket) {
   if (ticket.runnerBindingIssue) return { status: 'runner_binding_changed', detectedAt: ticket.runnerBindingIssue.detectedAt };
+  if (ticket.runnerTimeout) return { status: 'runner_result_unknown', operationId: ticket.runnerTimeout.operationId,
+    detectedAt: ticket.runnerTimeout.detectedAt };
   if (ticket.uncertainRole) return { status: 'operation_unknown', recoveryId: ticket.uncertainRole.recoveryId,
     operationId: ticket.uncertainRole.operationId };
   if (ticket.pause?.effectiveAt && !ticket.operation) return { status: 'paused', effectiveAt: ticket.pause.effectiveAt };
@@ -237,6 +247,7 @@ function summarizeTicket(state, ticket, defaultMaxOperations) {
     pendingFollowups: ticket.followups.length + (ticket.activeFollowup ? 1 : 0),
     ...(ticket.operation ? { operation: ticket.operation.kind } : {}),
     ...(ticket.uncertainRole ? { uncertainRole: ticket.uncertainRole } : {}),
+    ...(ticket.runnerTimeout ? { runnerTimeout: ticket.runnerTimeout } : {}),
     ...(ticket.runnerBindingIssue ? { runnerBindingIssue: ticket.runnerBindingIssue } : {}),
     ...(ticket.error ? { error: ticket.error } : {}),
     ...(ticket.workspace ? { workspace: ticket.workspace.path } : {}),
@@ -577,7 +588,7 @@ export class OrchestratorEngine {
       if (ticket.status === 'cancelled' || (ticket.status === 'completed' && !ticket.operation && !ticket.followups.length && !ticket.activeFollowup && !ticket.cancelRequest)) group = 'done';
       else if (ticket.runnerBindingIssue) group = 'attention';
       else if (ticket.cancelRequest) group = 'active';
-      else if (ticket.uncertainRole || ticket.pause?.effectiveAt) group = 'attention';
+      else if (ticket.runnerTimeout || ticket.uncertainRole || ticket.pause?.effectiveAt) group = 'attention';
       else if ((ticket.status === 'awaiting_human' && !pending) || closedToFollowups.has(ticket.status)) group = 'attention';
       else if (ticket.status === 'queued' && !ticket.operation) group = 'queued';
       groups[group].push(summarizeTicket(state, ticket, this.#maxOperations));
@@ -617,19 +628,24 @@ export class OrchestratorEngine {
       const now = new Date().toISOString();
       if (action === 'pause') {
         if (ticket.pause) return remember();
-        const settling = ticket.operation && !hasPendingRoleRecovery(ticket);
+        const settling = ticket.operation && !ticket.runnerTimeout && !hasPendingRoleRecovery(ticket);
         ticket.pause = { requestedAt: now, ...(reason === undefined ? {} : { reason }),
           ...(!settling ? { effectiveAt: now } : {}) };
         addNotice(state, ticket.id, { code: settling ? 'PAUSE_REQUESTED' : 'TASK_PAUSED', quiet: false,
           message: settling ? 'Pause requested; the dispatched operation must settle first' : 'Task paused; no new operation will start' });
       } else if (action === 'resume') {
-        if (!ticket.pause) return remember();
+        if (!ticket.pause && !ticket.runnerTimeout) return remember();
+        const recoveringRunner = Boolean(ticket.runnerTimeout);
         delete ticket.pause;
-        addNotice(state, ticket.id, { code: 'TASK_RESUMED', quiet: false, message: 'Scheduler pause removed; runner approval and budget rules still apply' });
+        delete ticket.runnerTimeout;
+        addNotice(state, ticket.id, recoveringRunner
+          ? { code: 'RUNNER_REPLAY_REQUESTED', quiet: false, message: `Recovery requested for Runner operation ${ticket.operation.id}` }
+          : { code: 'TASK_RESUMED', quiet: false, message: 'Scheduler pause removed; runner approval and budget rules still apply' });
       } else {
         if (ticket.status === 'completed' && !ticket.operation && !ticket.followups.length && !ticket.activeFollowup) throw new Error('Task is already completed with no pending work to cancel');
         ticket.cancelRequest = { requestedAt: now, ...(reason === undefined ? {} : { reason }) };
-        if (hasPendingRoleRecovery(ticket)) cancelUncertainRole(state, ticket);
+        if (ticket.runnerTimeout) cancelTimedOutRunner(state, ticket);
+        else if (hasPendingRoleRecovery(ticket)) cancelUncertainRole(state, ticket);
         else if (ticket.operation) {
           addNotice(state, ticket.id, { code: 'CANCEL_REQUESTED', quiet: false, message: 'Cancellation requested; the dispatched operation may still have side effects before settling' });
         } else cancelAtBoundary(state, ticket);
@@ -955,7 +971,9 @@ export class OrchestratorEngine {
         result = { ...this.#failure(error), status: 'blocked' };
       }
     }
-    result ??= await this.#execute(ticket, operation).catch(error => this.#failure(error));
+    result ??= await this.#execute(ticket, operation).catch(error => error?.code === 'RUNNER_TIMEOUT'
+      ? { status: 'runner_result_unknown', error: error.message }
+      : this.#failure(error));
     const cancelling = result.status === 'completed' && (ticket.exports?.length || ticket.publishCommit)
       ? (await this.#store.read()).tickets[ticket.id].cancelRequest : false;
     if (!cancelling && result.status === 'completed' && ticket.exports?.length && !ticket.publication) {
@@ -1024,6 +1042,17 @@ export class OrchestratorEngine {
   #commit(state, ticket, result, publication, commitPublication) {
     if (result.status === 'operation_unknown') {
       this.#holdUncertainRole(state, ticket, result.error);
+      return;
+    }
+    if (result.status === 'runner_result_unknown') {
+      const now = new Date().toISOString();
+      state.version = Math.max(state.version, 7);
+      ticket.runnerTimeout = { operationId: ticket.operation.id, detectedAt: now, message: result.error };
+      ticket.updatedAt = now;
+      ticket.turn = ++state.turn;
+      if (ticket.pause) ticket.pause.effectiveAt ??= now;
+      addNotice(state, ticket.id, { code: 'RUNNER_RESULT_UNKNOWN', quiet: false, message: result.error });
+      if (ticket.cancelRequest) cancelTimedOutRunner(state, ticket);
       return;
     }
     const dispatched = ticket.operation;

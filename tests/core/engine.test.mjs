@@ -11,7 +11,7 @@ import { materializeImports } from '../../src/core/artifacts.mjs';
 
 const runnerProgram = String.raw`
 import assert from 'node:assert/strict';
-import { access, appendFile } from 'node:fs/promises';
+import { access, appendFile, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -47,6 +47,16 @@ switch (subcommand) {
       if (request.prompt === 'slow-fail') send({ status: 'failed', opaqueToken: null, error: 'late failure' });
       else if (request.prompt === 'slow-handback') send({ status: 'handback', opaqueToken: null, handback: { reason: 'cannot continue', prompt: 'replacement' } });
       else complete('released');
+    } else if (request.prompt === 'timeout-after-write') {
+      const receipt = path.join(request.workspace, 'receipt.json');
+      try {
+        await writeFile(receipt, JSON.stringify(request), { flag: 'wx' });
+        await delay(10_000);
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        assert.deepEqual(JSON.parse(await readFile(receipt, 'utf8')), request);
+        complete('recovered receipt');
+      }
     } else if (request.prompt === 'review-flow') {
       send({ status: 'running', opaqueToken: { phase: 'work' } });
     } else if (request.prompt === 'gate') {
@@ -662,6 +672,46 @@ test('a reopened engine replays a persisted operation using its original ID', as
   assert.equal((await reopened.getTicket(ticket.id)).output, 'resume');
   const [call] = await calls(ticket.id);
   assert.equal(call.request.operationId, 'persisted-operation');
+});
+
+test('a runner timeout after a write preserves the operation and keeps dependents waiting for recovery', async t => {
+  const { engine, config, calls, store } = await setup(t, { clientOptions: { timeoutMs: 1_500 } });
+  const requestId = 'runner-timeout';
+  const { ticketIds } = await engine.dispatchMessage({ requestId, runnerId: 'test-runner', tasks: [
+    { id: 'source', prompt: 'timeout-after-write', maxOperations: 1 },
+    { id: 'dependent', prompt: 'needs source', dependsOn: ['source'] },
+    { id: 'independent', prompt: 'independent' },
+    { id: 'cancelled', prompt: 'timeout-after-write' },
+  ] });
+  await engine.waitForIdle();
+  assert.equal((await store.read()).version, 7);
+  const reopened = new OrchestratorEngine(config);
+  await reopened.waitForIdle();
+  const held = await reopened.getTicket(ticketIds.source);
+  const [first] = await calls(held.id);
+  assert.deepEqual(JSON.parse(await readFile(path.join(held.workspace.path, 'receipt.json'), 'utf8')), first.request);
+  assert.equal(held.outcome, null);
+  assert.equal(held.operation.id, first.request.operationId);
+  assert.equal(held.operationCount, 1);
+  assert.equal((await reopened.getTicket(ticketIds.dependent)).status, 'queued');
+  assert.equal((await reopened.getTicket(ticketIds.independent)).outcome, 'completed');
+  assert.ok((await reopened.getInbox()).attention.some(ticket => ticket.id === held.id));
+  const progress = await reopened.waitForDispatch(requestId, { timeoutMs: 0 });
+  assert.ok(progress.milestones.some(item => item.ticketId === held.id && item.status === 'runner_result_unknown'));
+  assert.deepEqual(await calls(held.id), [first]);
+  await reopened.controlTask({ ticketId: ticketIds.cancelled, action: 'cancel' });
+  assert.equal((await reopened.getTicket(ticketIds.cancelled)).cancellation.settledAs, 'runner_result_unknown');
+  assert.equal((await calls(ticketIds.cancelled)).length, 1);
+  const resume = { ticketId: held.id, action: 'resume', requestId: 'resume-after-runner-timeout' };
+  await reopened.controlTask(resume);
+  await reopened.controlTask(resume);
+  await reopened.waitForIdle();
+  const completed = await reopened.getTicket(held.id);
+  assert.equal(completed.output, 'recovered receipt');
+  assert.equal(completed.operationCount, 1);
+  assert.equal(completed.runnerTimeout, undefined);
+  assert.deepEqual(await calls(held.id), [first, first]);
+  assert.equal((await reopened.getTicket(ticketIds.dependent)).outcome, 'completed');
 });
 
 test('replacing a runner under the same ID holds its saved operation until the original binding returns', async t => {

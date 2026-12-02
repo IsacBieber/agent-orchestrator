@@ -68,7 +68,9 @@ export class SpiRunnerClient {
         if (error) {
           const detail = stderr.trim().slice(0, 2048);
           const code = error.code ?? (error.killed ? 'timeout' : error.signal);
-          reject(new Error(`${label} exited unsuccessfully (${code})${detail ? `: ${detail}` : ''}`, { cause: error }));
+          const failure = new Error(`${label} exited unsuccessfully (${code})${detail ? `: ${detail}` : ''}`, { cause: error });
+          if (code === 'timeout') failure.code = 'RUNNER_TIMEOUT';
+          reject(failure);
         } else {
           resolve(stdout);
         }

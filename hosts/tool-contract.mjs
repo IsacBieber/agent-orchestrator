@@ -104,7 +104,7 @@ export function createTools({ engine, registry, store, call }) {
   register('orch_decide', 'Queue an explicit human decision. Supply the checkpointId the human reviewed. It is required for tickets created or continued with orch_dispatch.',
     schema({ ticketId: text, checkpointId: text, decision: { type: 'object' } }, ['ticketId', 'decision']),
     ({ ticketId, checkpointId, decision }) => engine.submitDecision(ticketId, decision, { checkpointId }));
-  register('orch_control_task', 'Pause, resume or cancel one ticket. Dispatched operations settle before the control takes effect; no process killing or rollback. Use a stable requestId for delivery retries.',
+  register('orch_control_task', 'Pause, resume or cancel one ticket. Resume also replays a held Runner timeout with its original operation ID. Dispatched operations settle before the control takes effect; no process killing or rollback. Use a stable requestId for delivery retries.',
     schema({ ticketId: text, action: { type: 'string', enum: ['pause', 'resume', 'cancel'] }, reason: text, requestId: text }, ['ticketId', 'action']),
     args => engine.controlTask(args));
   register('orch_retry_role', 'Authorize one retry of an uncertain role operation after the user has reconciled it and confirmed a retry is safe. Use the recoveryId from the current ticket state and record the reconciliation reason. The original operationId is retained.',
