@@ -333,6 +333,20 @@ test('Git worktrees under a directory alias are reopened and verified at their p
   assert.equal(await manager.remove('alias'), true);
 });
 
+test('Git ticket verification requires the original branch in its linked worktree', async t => {
+  const root = await repository(t);
+  const manager = new GitWorktreeManager(root);
+  const workspace = await manager.create('owned');
+  await manager.verifyWorkspace(workspace);
+
+  git(workspace.path, 'switch', '-c', 'different-work');
+  await assert.rejects(manager.verifyWorkspace(workspace), /expected ticket branch/);
+  git(workspace.path, 'switch', '--detach');
+  await assert.rejects(manager.verifyWorkspace(workspace), /expected ticket branch/);
+  git(workspace.path, 'switch', workspace.branch);
+  await manager.verifyWorkspace(workspace);
+});
+
 test('Git workspace selection ignores another repository inherited from a hook environment', async t => {
   const root = await repository(t);
   const other = await repository(t);

@@ -240,6 +240,16 @@ export class GitWorktreeManager {
   }
 
   async verifyWorkspace(workspace) {
+    await this.#verifyWorkspaceLink(workspace);
+    const branch = await git(workspace.path, 'symbolic-ref', '--quiet', 'HEAD').then(({ stdout }) => stdout.trim(), error => {
+      if (error.code !== 1) throw error;
+    });
+    if (branch !== `refs/heads/${workspace.branch}`) {
+      throw new Error(`Worktree is no longer on the expected ticket branch ${workspace.branch}: ${workspace.path}`);
+    }
+  }
+
+  async #verifyWorkspaceLink(workspace) {
     const marker = path.join(workspace.path, '.git');
     if (!(await fileInfo(marker))?.isFile()) throw new Error(`Linked worktree Git link is missing: ${marker}`);
     const physicalMarker = await realpath(marker);
@@ -389,7 +399,7 @@ export class GitWorktreeManager {
     if (!(await fileInfo(workspace.path))?.isDirectory()) {
       throw new Error(`Registered worktree directory is missing: ${workspace.path}`);
     }
-    await this.verifyWorkspace(workspace);
+    await this.#verifyWorkspaceLink(workspace);
     return true;
   }
 
