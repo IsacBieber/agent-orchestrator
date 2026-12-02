@@ -176,7 +176,19 @@ test('an incomplete integration journal requires the original Git base on replay
   assert.equal(git(consumer.path, 'rev-parse', 'HEAD'), previous);
   assert.equal(await readFile(journalFile, 'utf8'), prepared);
   git(consumer.path, 'reset', '--keep', baseCommit);
+  // A merge reached HEAD before the operation could record its result.
+  git(consumer.path, 'merge', '--no-ff', '--no-edit', sources[0].commit);
+  const merged = git(consumer.path, 'rev-parse', 'HEAD');
+  await writeFile(path.join(consumer.path, 'manual.txt'), 'unrelated local commit');
+  git(consumer.path, 'add', 'manual.txt');
+  git(consumer.path, 'commit', '-m', 'unrelated local commit');
+  const local = git(consumer.path, 'rev-parse', 'HEAD');
+  await assert.rejects(manager.integrate('consumer', { operationId, sources }), { code: 'INTEGRATION_CHANGED' });
+  assert.equal(git(consumer.path, 'rev-parse', 'HEAD'), local);
+  assert.equal(await readFile(journalFile, 'utf8'), prepared);
+  git(consumer.path, 'reset', '--keep', merged);
   const result = await manager.integrate('consumer', { operationId, sources });
+  assert.equal(result.commit, merged);
   assert.equal(result.baseCommit, baseCommit);
   git(consumer.path, 'merge-base', '--is-ancestor', baseCommit, result.commit);
   git(consumer.path, 'merge-base', '--is-ancestor', sources[0].commit, result.commit);

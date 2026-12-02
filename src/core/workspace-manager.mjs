@@ -199,6 +199,7 @@ export class GitWorktreeManager {
         if (head !== journal.result.commit) throw new Error('Integration workspace HEAD changed after preparation');
         return journal.result;
       }
+      if (journal && head !== journal.baseCommit) await this.#checkIntegrationReplay(workspace.path, journal, head);
       if (!journal) {
         journal = { ticketId: id, operationId, sources, baseCommit: head };
         await this.#writeJournal(file, journal);
@@ -290,6 +291,25 @@ export class GitWorktreeManager {
       if (error.code === 1) return false;
       throw error;
     });
+  }
+
+  async #checkIntegrationReplay(workspace, { baseCommit, sources }, head) {
+    const { stdout } = await git(workspace, 'rev-list', '--first-parent', '--reverse', '--parents',
+      `--max-count=${sources.length + 1}`, `${baseCommit}..${head}`, '--');
+    const commits = stdout.trim().split('\n').filter(Boolean).map(line => line.trim().split(' '));
+    let previous = baseCommit;
+    let index = 0;
+    for (const { commit: source } of sources) {
+      if (previous === head) return;
+      if (await this.#includesCommit(workspace, source, previous)) continue;
+      const parents = commits[index++];
+      if (parents?.length !== 3 || parents[1] !== previous || parents[2] !== source) break;
+      [previous] = parents;
+    }
+    if (previous !== head) {
+      throw Object.assign(new Error('Integration workspace HEAD contains changes outside the prepared merge sequence'),
+        { code: 'INTEGRATION_CHANGED' });
+    }
   }
 
   async #checkIgnoredMergePaths(workspace, source) {
