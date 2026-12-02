@@ -52,9 +52,9 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def require(condition, message):
+def require(condition, message, *, exception=ValueError):
     if not condition:
-        raise ValueError(message)
+        raise exception(message)
 
 
 def artifact_tree_sha(directory):
@@ -176,7 +176,7 @@ class Harness:
         return native[f"cmd_{command}"](args)
 
 
-class LedgerWriteError(Exception):
+class UnconfirmedOperation(Exception):
     pass
 
 
@@ -197,7 +197,7 @@ class Adapter:
         try:
             write(self.file, json.dumps(self.ledger, ensure_ascii=False) + "\n")
         except OSError as error:
-            raise LedgerWriteError(f"Cannot persist the Harness ledger: {error}") from error
+            raise UnconfirmedOperation(f"Cannot persist the Harness ledger: {error}") from error
 
     def check_local_paths(self, label, *targets):
         junction = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
@@ -286,14 +286,39 @@ class Adapter:
     def append(self, prompt, state):
         require(isinstance(prompt, str) and prompt.strip(), "Prompt is required")
         file = self.root / RAW
-        original = read(file, "# 原始输入\n\n")
+        try:
+            current = file.read_bytes()
+        except FileNotFoundError:
+            current = None
+        before = None if current is None else hashlib.sha256(current).hexdigest()
+        processed = self.processed_digest()
+        plan = self.pending.get("inputAppend")
+        if plan is not None:
+            require(processed == plan["processedSha"], "Processed input changed during message append",
+                    exception=UnconfirmedOperation)
+            if before == plan["afterSha"]:
+                return
+            require(before == plan["beforeSha"], "Raw input changed during message append",
+                    exception=UnconfirmedOperation)
+
+        original = ("# 原始输入\n\n" if current is None else
+                    current.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
         section = f"## {state['revision']}\n\n{quoted(prompt)}\n\n"
-        if original.endswith(section):
-            return
-        require(f"## {state['revision']}\n" not in original, "Input revision already exists")
-        # The native hash covers all bytes up to the next heading, including trailing blank lines.
-        separator = "" if original.endswith("\n") else "\n\n"
-        write(file, original + separator + section)
+        updated = None
+        after = before
+        if not original.endswith(section):
+            require(f"## {state['revision']}\n" not in original, "Input revision already exists")
+            # The native hash covers all bytes up to the next heading, including trailing blank lines.
+            separator = "" if original.endswith("\n") else "\n\n"
+            updated = original + separator + section
+            after = hashlib.sha256(updated.encode("utf-8")).hexdigest()
+        if plan is None:
+            self.pending["inputAppend"] = {"beforeSha": before, "afterSha": after, "processedSha": processed}
+            self.save()
+        else:
+            require(after == plan["afterSha"], "Prepared message append changed", exception=UnconfirmedOperation)
+        if updated is not None:
+            write(file, updated)
 
     def new_input(self, *, close_review=False):
         self.check_local_paths("Harness input path", RAW, PROCESSED)
@@ -329,8 +354,16 @@ class Adapter:
 
     def emit_input(self, state, output=None):
         self.check_local_paths("Harness input path", RAW, PROCESSED)
+        raw_sha = digest(self.root / RAW)
+        processed_sha = self.processed_digest()
+        plan = self.pending.get("inputAppend")
+        if plan is not None:
+            require(raw_sha == plan["afterSha"], "Raw input changed during message append",
+                    exception=UnconfirmedOperation)
+            require(processed_sha == plan["processedSha"], "Processed input changed during message append",
+                    exception=UnconfirmedOperation)
         self.emit("INPUT_PROCESSING", "running", {
-            **state, "rawPrefixSha": digest(self.root / RAW), "processedBeforeSha": self.processed_digest(),
+            **state, "rawPrefixSha": raw_sha, "processedBeforeSha": processed_sha,
         }, output=output)
 
     def process_input(self, state):
@@ -667,8 +700,10 @@ class Adapter:
         require(field(draft, "review_id") == rid and field(draft, "决策") == "PENDING",
                 "Native decision is not pending for this review")
         require(not os.path.lexists(self.root / history), "Review already archived")
-        plan = {"files": {str(file): read(self.root / file) for file in (RAW, REVIEW, DECISION)},
-                "dirs": [history.as_posix()]}
+        plan = {
+            "files": {str(file): (self.root / file).read_bytes().decode("utf-8") for file in (RAW, REVIEW, DECISION)},
+            "dirs": [history.as_posix()],
+        }
         if release:
             self.check_local_paths("Native release path", RELEASES)
             names = [path.name for path in (self.root / RELEASES).glob("release_*")
@@ -683,6 +718,14 @@ class Adapter:
     def restore_consume(self):
         plan = self.pending["consume"]
         self.check_local_paths("Native transaction path", *plan["files"], *plan["dirs"])
+        append = self.pending.get("inputAppend")
+        if append is not None:
+            try:
+                raw_sha = digest(self.root / RAW)
+            except FileNotFoundError:
+                raw_sha = None
+            require(raw_sha in (append["beforeSha"], append["afterSha"]),
+                    "Raw input changed during message append", exception=UnconfirmedOperation)
         for name in plan["dirs"]:
             path = self.root / name
             require(path.resolve().is_relative_to(self.root), "Native transaction path escaped workspace")
@@ -762,7 +805,7 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (LedgerWriteError, subprocess.TimeoutExpired) as error:
+    except (UnconfirmedOperation, subprocess.TimeoutExpired) as error:
         print(f"ORCH_RUNNER_RESULT_UNKNOWN: {error}", file=sys.stderr)
         sys.exit(75)
     except Exception as error:

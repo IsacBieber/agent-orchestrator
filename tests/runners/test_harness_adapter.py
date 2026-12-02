@@ -362,6 +362,63 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.assertEqual(started["output"]["revision"], "Input 002")
         self.assertEqual(raw.read_bytes().split(b"## Input 002\n", 1)[0], previous.encode("utf-8"))
 
+    def test_replayed_input_append_refuses_changes_before_its_receipt(self):
+        raw = self.write("1_input/raw.md", "# Input\n\n## Input 001\n\n> prior requirement\n")
+        processed = self.write("1_input/processed.md", "已处理至：Input 001\n- [R1][ACTIVE] prior requirement\n")
+        request = {"ticketId": "ticket", "operationId": "interrupted-start", "workspace": str(self.workspace),
+                   "mandate": None, "prompt": "next requirement"}
+        self.interrupt_input_append("start", request)
+        appended = raw.read_bytes()
+        self.assertIn(b"## Input 002\n\n> next requirement\n", appended)
+        for file, message in ((raw, "Raw input changed"), (processed, "Processed input changed")):
+            with self.subTest(file=file.name):
+                original = file.read_bytes()
+                edited = original.replace(b"prior requirement", b"edited requirement")
+                file.write_bytes(edited)
+                self.assertIn(message, self.run_request("start", request, succeeds=False))
+                self.assertEqual(file.read_bytes(), edited)
+                file.write_bytes(original)
+        accepted = self.run_request("start", request)
+        self.assertEqual(accepted["output"]["revision"], "Input 002")
+        self.assertEqual(raw.read_bytes(), appended)
+        self.assertEqual(self.run_request("start", request), accepted)
+
+    def test_replayed_followup_preserves_raw_input_changed_after_the_append(self):
+        self.start()
+        review = self.until_approval()
+        raw = self.workspace / "1_input/raw.md"
+        request = {"ticketId": "ticket", "operationId": "interrupted-followup", "workspace": str(self.workspace),
+                   "opaqueToken": self.token, "mandate": None, "prompt": "next requirement"}
+        self.interrupt_input_append("followup", request)
+        appended = raw.read_bytes()
+        edited = appended.replace(b"next requirement", b"edited requirement")
+        raw.write_bytes(edited)
+        self.assertIn("Raw input changed", self.run_request("followup", request, succeeds=False))
+        self.assertEqual(raw.read_bytes(), edited)
+        self.assertEqual(self.snapshot(self.token), review["output"])
+        raw.write_bytes(appended)
+        accepted = self.run_request("followup", request)
+        self.assertEqual(accepted["output"]["revision"], "Input 002")
+        self.assertEqual(raw.read_bytes(), appended)
+
+    def interrupt_input_append(self, command, request):
+        inject_interruption = """
+import json
+import runpy
+import sys
+
+sys.stdin.reconfigure(encoding='utf-8')
+adapter = runpy.run_path(sys.argv[1])['Adapter']
+adapter.emit_input = lambda *args, **kwargs: sys.exit(17)
+adapter(json.load(sys.stdin)).invoke(sys.argv[2])
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", inject_interruption, str(self.script), command], cwd=self.workspace,
+            input=json.dumps(request, ensure_ascii=False), encoding="utf-8",
+            capture_output=True, timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 17, proc.stderr)
+
     def test_reused_requirement_id_stops_before_the_processed_cursor_advances(self):
         processed = self.write("1_input/processed.md", "# Project\n\n已处理至：Input 000\n"
                                "- [R7][ACTIVE] Preserve this requirement.\n"

@@ -106,6 +106,17 @@ runpy.run_path(sys.argv[0], run_name='__main__')
   const { operationId } = interrupted.runnerResultUnknown;
 
   const reopened = open();
+  const edited = content.replace('只追加一次', '换成别的需求');
+  await writeFile(raw, edited);
+  await reopened.controlTask({ ticketId: id, action: 'resume' });
+  await reopened.waitForIdle();
+  const held = await reopened.getTicket(id);
+  assert.equal(held.runnerResultUnknown.operationId, operationId);
+  assert.match(held.runnerResultUnknown.message, /Raw input changed during message append/);
+  assert.equal(held.outcome, null);
+  assert.equal(await readFile(raw, 'utf8'), edited);
+
+  await writeFile(raw, content);
   await reopened.controlTask({ ticketId: id, action: 'resume' });
   await reopened.waitForIdle();
   const recovered = await reopened.getTicket(id);
