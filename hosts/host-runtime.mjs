@@ -136,6 +136,7 @@ export async function createHost(options = {}) {
     policies, roleExecutor, roleCommand = process.env.ORCH_ROLE_COMMAND && JSON.parse(process.env.ORCH_ROLE_COMMAND),
     roleBackends = process.env.ORCH_ROLE_BACKENDS,
     opencode = process.env.ORCH_OPENCODE,
+    openCodeConfigContent = process.env.OPENCODE_CONFIG_CONTENT,
     autoPump = true, maxConcurrency = Number(process.env.ORCH_MAX_CONCURRENCY ?? 2),
     maxOperations = Number(process.env.ORCH_MAX_OPERATIONS ?? 200),
   } = await expandProjectConfig(options);
@@ -157,7 +158,7 @@ export async function createHost(options = {}) {
     throw new Error('Set ORCH_MODELS or --models when using a role process');
   }
   const useOpenCode = !roleExecutor && !roleCommand && opencode;
-  const inheritedOpenCodeConfig = useOpenCode ? process.env.OPENCODE_CONFIG_CONTENT : undefined;
+  const inheritedOpenCodeConfig = useOpenCode ? openCodeConfigContent : undefined;
   const inlineOpenCodeConfig = useOpenCode ? openCodeRoleConfig(inheritedOpenCodeConfig) : undefined;
   const openCodeBinding = inheritedOpenCodeConfig
     ? ['opencode', opencode, JSON.stringify(inlineOpenCodeConfig)] : ['opencode', opencode];

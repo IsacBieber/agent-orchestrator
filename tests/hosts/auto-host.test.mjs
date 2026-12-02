@@ -147,6 +147,25 @@ test('a running scheduler freezes the role backend table and can stop after the 
   await until(async () => !await readDescriptor(settings.file));
 });
 
+test('automatic clients reject a different inline OpenCode role config', async t => {
+  const { options } = await setup(t);
+  const configured = { ...options, opencode: process.execPath, models: ['mock/model'], roleCommand: null };
+  const previous = process.env.OPENCODE_CONFIG_CONTENT;
+  t.after(() => {
+    if (previous === undefined) delete process.env.OPENCODE_CONFIG_CONTENT;
+    else process.env.OPENCODE_CONFIG_CONTENT = previous;
+  });
+  process.env.OPENCODE_CONFIG_CONTENT = '{"permission":{"bash":"deny"}}';
+  const original = await createAutoHost(configured);
+  try {
+    assert.ok((await original.call('orch_list_runners', {})).runners.some(runner => runner.id === runnerId));
+    process.env.OPENCODE_CONFIG_CONTENT = '{"permission":{"bash":"ask"}}';
+    const changed = await createAutoHost(configured);
+    try { await assert.rejects(changed.call('orch_list_runners', {}), /different openCodeConfigContent/); }
+    finally { await changed.close(); }
+  } finally { await original.close(); }
+});
+
 test('stale discovery never permits stealing a live embedded host lease', { timeout: 15_000 }, async t => {
   const { options, settings } = await setup(t);
   const host = await createHost({ ...options, autoPump: false });

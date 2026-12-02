@@ -35,9 +35,15 @@ export async function serviceSettings(options = {}, { identityOnly = false } = {
     if (!Number.isSafeInteger(launch[key]) || launch[key] < 1) throw new RangeError(`${key} must be a positive integer`);
   }
   if (launch.opencode && /[/\\]/.test(launch.opencode)) launch.opencode = path.resolve(launch.opencode);
+  if (launch.opencode && !launch.roleCommand && !launch.roleBackends) {
+    launch.openCodeConfigContent = options.openCodeConfigContent === undefined
+      ? process.env.OPENCODE_CONFIG_CONTENT ?? null : options.openCodeConfigContent;
+  }
   const hashes = Object.fromEntries(Object.entries(launch).map(([key, value]) => [key, hash(value ?? null)]));
   const explicit = ['root', 'store', ...Object.keys(envKeys).filter(key => options[key] !== undefined || process.env[envKeys[key]] !== undefined)];
   if (options.policies !== undefined) explicit.push('policies');
+  if (Object.hasOwn(hashes, 'openCodeConfigContent') && (options.openCodeConfigContent !== undefined ||
+      process.env.OPENCODE_CONFIG_CONTENT !== undefined)) explicit.push('openCodeConfigContent');
   return { file, hashes, explicit, launch: { ...launch, serviceDirectory: directory } };
 }
 
