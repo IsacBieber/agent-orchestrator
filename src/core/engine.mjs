@@ -1131,24 +1131,25 @@ export class OrchestratorEngine {
       holdPausedInputs(state, ticket, dispatched);
       return;
     }
-    settleDispatchFollowup(state, ticket.activeFollowup, result.status);
+    const message = ticket.activeFollowup;
+    settleDispatchFollowup(state, message, result.status);
     const replacements = new Map();
     if (result.status === 'handback') {
       ticket.handback = result.handback;
-      const message = ticket.activeFollowup;
       if (message && canPromoteFollowup(message)) {
         const promoted = promote(state, ticket, message, result.handback.prompt ?? message.prompt);
         ticket.handback = { ...result.handback, promotedTicketId: promoted.id };
         replacements.set(message.subscriptionKey, promoted);
-      } else if (message?.targetPinned) {
+      }
+    }
+    if (closedToFollowups.has(result.status)) {
+      if (message && !canPromoteFollowup(message)) {
         ticket.heldInputs ??= { followups: [] };
         ticket.heldInputs.activeFollowup = message;
       }
-    }
-    delete ticket.activeFollowup;
-    if (closedToFollowups.has(result.status)) {
       delete ticket.pause;
       promoteQueuedFollowups(state, ticket, replacements);
     }
+    delete ticket.activeFollowup;
   }
 }

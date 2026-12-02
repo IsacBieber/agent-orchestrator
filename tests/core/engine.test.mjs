@@ -109,7 +109,8 @@ switch (subcommand) {
     else if (request.prompt === 'send back') send({ status: 'running', opaqueToken: { phase: 'return' } });
     else if (request.prompt === 'return as is') {
       send({ status: 'handback', opaqueToken: null, handback: { reason: 'new ticket needed' } });
-    } else complete({ prompt: request.prompt, mandate: request.mandate });
+    } else if (request.prompt === 'followup fails') send({ status: 'failed', opaqueToken: null, error: 'could not apply followup' });
+    else complete({ prompt: request.prompt, mandate: request.mandate });
     break;
   default:
     throw new Error('Unsupported test command');
@@ -195,12 +196,14 @@ test('one dispatch atomically queues a DAG and explicit followup and survives un
   assert.equal((await store.read()).version, 6);
 });
 
-test('dispatch follows the exact input through handback, queued failure, and cancellation without creating replacement tickets', async t => {
+test('dispatch preserves original inputs through handback, failure and cancellation without replacing tickets', async t => {
   const { engine, store } = await setup(t);
   const returning = await engine.submitTask(task('existing'));
-  const failing = await engine.submitTask(task('fail'));
+  const failing = await engine.submitTask(task('existing'));
   const cancelling = await engine.submitTask(task('another'));
-  await engine.dispatchMessage({ requestId: 'returns', followups: [{ ticketId: returning.id, prompt: 'send back' }] });
+  await engine.dispatchMessage({ requestId: 'returns', followups: [
+    { ticketId: returning.id, prompt: 'send back' }, { ticketId: failing.id, prompt: 'followup fails' },
+  ] });
   const pending = { requestId: 'pending', followups: [
     { ticketId: returning.id, prompt: 'later edit' },
     { ticketId: failing.id, prompt: 'needs an open ticket' },
@@ -210,11 +213,15 @@ test('dispatch follows the exact input through handback, queued failure, and can
   await engine.controlTask({ ticketId: cancelling.id, action: 'cancel' });
   await engine.waitForIdle();
   assert.deepEqual(await engine.dispatchMessage(pending), receipt);
-  assert.equal((await engine.getDispatch('returns')).followups[0].status, 'handback');
+  assert.deepEqual((await engine.getDispatch('returns')).followups.map(entry => entry.status), ['handback', 'failed']);
   assert.deepEqual((await engine.getDispatch('pending')).followups.map(entry => entry.status), ['held', 'held', 'cancelled']);
   assert.equal(Object.keys((await store.read()).tickets).length, 3);
-  assert.equal((await engine.getTicket(returning.id)).handback.promotedTicketId, undefined);
-  assert.equal((await engine.getTicket(failing.id)).heldInputs.followups[0].prompt, 'needs an open ticket');
+  const returned = await engine.getTicket(returning.id);
+  const failed = await engine.getTicket(failing.id);
+  assert.equal(returned.handback.promotedTicketId, undefined);
+  assert.equal(returned.heldInputs.activeFollowup.prompt, 'send back');
+  assert.equal(failed.heldInputs.activeFollowup.prompt, 'followup fails');
+  assert.equal(failed.heldInputs.followups[0].prompt, 'needs an open ticket');
 });
 
 test('a queued dispatch followup invalidates prior review decisions and binds approval to the new checkpoint', async t => {
