@@ -65,7 +65,8 @@ test('Git ticket verification requires the original repository as well as the br
 
   const otherManager = new GitWorktreeManager(other, { workspaceBase: path.dirname(workspace.path) });
   const replacement = await otherManager.create('original-repository');
-  assert.deepEqual(replacement, workspace);
+  assert.equal(replacement.path, workspace.path);
+  assert.equal(replacement.branch, workspace.branch);
   await otherManager.verifyWorkspace(replacement);
   await assert.rejects(new GitWorktreeManager(source).verifyWorkspace(workspace), /different Git repository/);
   await manager.verifyWorkspace({ ...workspace, path: moved });
@@ -394,6 +395,13 @@ test('Git ticket verification requires the original branch in its linked worktre
   await assert.rejects(manager.verifyWorkspace(workspace), /expected ticket branch/);
   git(workspace.path, 'switch', workspace.branch);
   await manager.verifyWorkspace(workspace);
+
+  const moved = path.join(root, 'saved-ticket');
+  git(root, 'worktree', 'move', workspace.path, moved);
+  git(moved, 'switch', '-c', 'retired-workspace');
+  const replacement = await manager.create('owned');
+  await manager.verifyWorkspace(replacement);
+  await assert.rejects(manager.verifyWorkspace(workspace), /Worktree directory changed/);
 });
 
 test('Git workspace selection ignores another repository inherited from a hook environment', async t => {

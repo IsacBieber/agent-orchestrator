@@ -106,19 +106,21 @@ export class GitWorktreeManager {
   create(id) {
     return this.#run(async () => {
       const workspace = await this.#workspace(id, { createBase: true });
-      if (await this.#isRegistered(workspace)) return workspace;
-      if (await fileInfo(workspace.path)) throw new Error(`Workspace path is occupied: ${workspace.path}`);
-      const ref = `refs/heads/${workspace.branch}`;
-      const exists = await git(this.#root, 'show-ref', '--verify', '--quiet', ref).then(() => true, error => {
-        if (error.code === 1) return false;
-        throw error;
-      });
-      // A relative path keeps Git for Windows' checkout subprocess below its explicit GIT_DIR length limit.
-      const source = await realpath(this.#root);
-      const target = path.relative(source, workspace.path);
-      const branchArgs = exists ? ['--', target, workspace.branch] : ['-b', workspace.branch, '--', target, 'HEAD'];
-      await git(source, 'worktree', 'add', ...branchArgs);
-      return workspace;
+      if (!(await this.#isRegistered(workspace))) {
+        if (await fileInfo(workspace.path)) throw new Error(`Workspace path is occupied: ${workspace.path}`);
+        const ref = `refs/heads/${workspace.branch}`;
+        const exists = await git(this.#root, 'show-ref', '--verify', '--quiet', ref).then(() => true, error => {
+          if (error.code === 1) return false;
+          throw error;
+        });
+        // A relative path keeps Git for Windows' checkout subprocess below its explicit GIT_DIR length limit.
+        const source = await realpath(this.#root);
+        const target = path.relative(source, workspace.path);
+        const branchArgs = exists ? ['--', target, workspace.branch] : ['-b', workspace.branch, '--', target, 'HEAD'];
+        await git(source, 'worktree', 'add', ...branchArgs);
+      }
+      const entry = await lstat(workspace.path, { bigint: true });
+      return { ...workspace, directoryIdentity: directoryIdentity(entry) };
     });
   }
 
@@ -250,6 +252,12 @@ export class GitWorktreeManager {
 
   async verifyWorkspace(workspace) {
     await this.#verifyWorkspaceLink(workspace);
+    if (workspace.directoryIdentity !== undefined) {
+      const entry = await lstat(workspace.path, { bigint: true });
+      if (!entry.isDirectory() || directoryIdentity(entry) !== workspace.directoryIdentity) {
+        throw new Error(`Worktree directory changed: ${workspace.path}`);
+      }
+    }
     const branch = await git(workspace.path, 'symbolic-ref', '--quiet', 'HEAD').then(({ stdout }) => stdout.trim(), error => {
       if (error.code !== 1) throw error;
     });
