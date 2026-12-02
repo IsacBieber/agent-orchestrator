@@ -311,6 +311,18 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         gate = self.dispatch("step", operationId=f"op-{self.serial}")
         self.assertEqual(gate["input"]["requirements"], reviewer["input"]["requirements"])
 
+    def test_advancing_an_open_ticket_rejects_a_changed_native_harness(self):
+        started = self.start()
+        native = self.workspace / "2_tools/harness.py"
+        original = native.read_bytes()
+        native.write_bytes(original + b"\n# Harness changed during ticket\n")
+        error = self.dispatch("step", succeeds=False)
+        self.assertIn("Native Harness changed during the ticket", error)
+        self.assertFalse((self.workspace / "3_runs").exists())
+        self.assertEqual(self.snapshot(started["opaqueToken"]), started["output"])
+        native.write_bytes(original)
+        self.assertEqual(self.dispatch("step", operationId=f"op-{self.serial - 1}")["role"], "gate")
+
     def test_start_preserves_the_previous_raw_section_exactly(self):
         previous = "# 原始输入\n\n## Input 001\n\n> 已记录的需求\n"
         raw = self.write("1_input/raw.md", previous)

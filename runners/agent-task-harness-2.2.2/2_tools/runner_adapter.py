@@ -226,6 +226,10 @@ class Adapter:
             head = self.ledger["head"]
             require(self.request.get("opaqueToken") == head, "Expected the latest committed token")
             require((command == "start") == (head is None), "Invalid start state")
+            self.check_local_paths("Harness tool path", self.harness.script)
+            native_sha = digest(self.harness.script)
+            require(self.ledger.setdefault("nativeHarnessSha", native_sha) == native_sha,
+                    "Native Harness changed during the ticket")
             self.previous = self.lookup(head)["state"] if head else None
             self.pending = self.ledger["pending"]
             if self.pending:

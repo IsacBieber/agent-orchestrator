@@ -1,6 +1,6 @@
 # Agent Task Harness 2.2.2 runner
 
-The manifest discovers the Python adapter. The adapter uses the ticket checkout's own `2_tools/harness.py` and requires protocol 2.2.2.
+The manifest discovers the Python adapter. The adapter uses the ticket checkout's own `2_tools/harness.py` and requires protocol 2.2.2. Keep that file fixed while the ticket is open. The adapter records its hash before advancing a ticket.
 
 1. Use a checkout of [IsacBieber/Agent-Friendly-Repo-Structure](https://github.com/IsacBieber/Agent-Friendly-Repo-Structure) at Harness 2.2.2. Copy this pack's `runner.manifest.json` to the checkout root and `2_tools/runner_adapter.py` beside its existing `2_tools/harness.py`.
 2. Commit the drop-in files and keep `1_input/raw.md` in UTF-8 with LF endings. Exclude `.agent-orchestrator/` from Git. Point `orch --root` at the checkout and use `--runners /path/to/checkout/runner.manifest.json` to discover its manifest. If needed, set `command` to the absolute Python 3.9+ executable in the manifest.
