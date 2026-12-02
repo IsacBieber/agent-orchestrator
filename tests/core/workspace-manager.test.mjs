@@ -37,6 +37,26 @@ test('a broken Git source link cannot silently switch to directory snapshots', a
   assert.ok(await createWorkspaceManager(root) instanceof DirWorkspaceManager);
 });
 
+test('Git ticket verification requires the original repository as well as the branch', async t => {
+  const source = await repository(t);
+  const other = await repository(t);
+  const manager = new GitWorktreeManager(source);
+  const workspace = await manager.create('original-repository');
+  await manager.verifyWorkspace(workspace);
+  const moved = path.join(source, 'moved-ticket');
+  git(source, 'worktree', 'move', workspace.path, moved);
+
+  const otherManager = new GitWorktreeManager(other, { workspaceBase: path.dirname(workspace.path) });
+  const replacement = await otherManager.create('original-repository');
+  assert.deepEqual(replacement, workspace);
+  await otherManager.verifyWorkspace(replacement);
+  await assert.rejects(new GitWorktreeManager(source).verifyWorkspace(workspace), /different Git repository/);
+  await manager.verifyWorkspace({ ...workspace, path: moved });
+
+  const fromLinkedCheckout = new GitWorktreeManager(moved);
+  await fromLinkedCheckout.verifyWorkspace({ ...workspace, path: moved });
+});
+
 test('Git creates isolated branches, merges parallel commits, and removes clean worktrees', async t => {
   const root = await repository(t);
   const manager = await createWorkspaceManager(root);

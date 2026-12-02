@@ -88,6 +88,7 @@ async function previewMergeTree(workspace, source) {
 export class GitWorktreeManager {
   #root;
   #base;
+  #commonDirectory;
   #tail = Promise.resolve();
 
   constructor(root, { workspaceBase = defaultBase } = {}) {
@@ -266,6 +267,20 @@ export class GitWorktreeManager {
     if (!linkedMarker || path.relative(physicalMarker, linkedMarker) !== '') {
       throw new Error(`Worktree Git link does not point back to ${marker}`);
     }
+    const common = await readFile(path.join(directory, 'commondir'), 'utf8');
+    const worktreeRepository = await realpath(path.resolve(directory, common.replace(/\r?\n$/, '')));
+    if (path.relative(await this.#sourceCommonDirectory(), worktreeRepository) !== '') {
+      throw new Error(`Worktree belongs to a different Git repository: ${workspace.path}`);
+    }
+  }
+
+  #sourceCommonDirectory() {
+    return this.#commonDirectory ??= git(this.#root, 'rev-parse', '--git-common-dir')
+      .then(({ stdout }) => realpath(path.resolve(this.#root, stdout.replace(/\r?\n$/, ''))))
+      .catch(error => {
+        this.#commonDirectory = undefined;
+        throw error;
+      });
   }
 
   #includesCommit(workspace, commit, descendant = 'HEAD') {
