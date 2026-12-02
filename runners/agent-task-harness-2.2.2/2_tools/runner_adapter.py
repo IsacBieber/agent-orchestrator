@@ -186,18 +186,23 @@ class Adapter:
 
     def check_local_paths(self, label, *targets):
         junction = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
+        checked = set()
         for target in targets:
             relative = (self.root / target).relative_to(self.root)
             require(".." not in relative.parts, f"{label} escaped workspace: {relative}")
             path = self.root
             for part in relative.parts:
                 path /= part
+                key = str(path)
+                if key in checked:
+                    continue
                 try:
                     info = path.lstat()
                 except FileNotFoundError:
                     break
                 require(not stat.S_ISLNK(info.st_mode) and getattr(info, "st_reparse_tag", 0) != junction,
                         f"{label} contains a link: {path.relative_to(self.root)}")
+                checked.add(key)
 
     def invoke(self, command):
         self.check_local_paths("Harness runtime path", self.lock, self.file)
@@ -271,6 +276,7 @@ class Adapter:
         write(file, original + separator + section)
 
     def new_input(self, *, close_review=False):
+        self.check_local_paths("Harness input path", RAW, PROCESSED)
         if "input" not in self.pending:
             status = self.harness.status()
             require(close_review or status["stage"] != "DECISION", "A native review is already pending")
@@ -296,6 +302,8 @@ class Adapter:
         self.new_input(close_review=self.previous["stage"] == "WAIT_HUMAN")
 
     def process_input(self, state):
+        self.check_local_paths("Harness input path", RAW, PROCESSED)
+        self.check_local_paths("Harness round path", RUNS)
         file = self.root / PROCESSED
         content = read(file, "# 项目：Agent Orchestrator\n\n已处理至：Input 000\n最大业务返工轮数：3\n")
         cursor = int(field(content, "已处理至", "Input 000").split()[-1])
@@ -339,6 +347,9 @@ class Adapter:
         require(number <= 999, "Harness round numbering exhausted")
         round_name = f"round_{number:03d}"
         folder = self.root / RUNS / round_name
+        self.check_local_paths("Harness round path", *(folder / name for name in (
+            "artifact", "evidence", "input.md", "assignment.md", "meta.md", "gate.md",
+        )))
         for directory in ("artifact", "evidence"):
             (folder / directory).mkdir(parents=True, exist_ok=True)
         source = read(self.root / PROCESSED)
@@ -402,6 +413,7 @@ class Adapter:
         return result["model"], output
 
     def check_frozen(self, folder, state):
+        self.check_local_paths("Harness round path", folder, *(folder / name for name in state["frozen"]))
         for name, sha in state["frozen"].items():
             require(digest(folder / name) == sha, f"Frozen round file changed: {name}")
 
@@ -456,6 +468,7 @@ class Adapter:
     def seal(self, folder, state, *, write_manifest=False):
         require_artifact_tree(folder / "artifact")
         if write_manifest:
+            self.check_local_paths("Harness evidence path", folder / "evidence/artifact.manifest")
             return self.harness.mutate("seal", "--round", state["round"], "--write")
         return self.harness.call("seal", "--round", state["round"])
 
@@ -481,6 +494,7 @@ class Adapter:
         entries = output.get("evidence", [])
         require(isinstance(entries, list), "Check evidence must be an array")
         index = folder / "evidence/index.md"
+        self.check_local_paths("Harness evidence path", index)
         write(index, "# 证据索引\n\n")
         passed = set()
         for number, entry in enumerate(entries, 1):

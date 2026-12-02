@@ -16,7 +16,11 @@ const harnessId = 'agent-task-harness-2.2.2';
 const mockId = 'simple-v3-mock';
 const git = (root, ...args) => exec('git', ['-C', root, ...args], { windowsHide: true });
 
-test('the Harness adapter never writes its ledger through a workspace runtime link', async t => {
+for (const [directory, message] of [
+  ['.agent-orchestrator', /Harness runtime path contains a link/],
+  ['1_input', /Harness input path contains a link/],
+  ['3_runs', /Harness round path contains a link/],
+]) test(`the Harness adapter refuses a link in ${directory}`, async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'orch-harness-link-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const workspace = path.join(root, 'ticket');
@@ -24,16 +28,24 @@ test('the Harness adapter never writes its ledger through a workspace runtime li
   const tools = path.join(workspace, '2_tools');
   await Promise.all([mkdir(tools, { recursive: true }), mkdir(other)]);
   await copyFile(path.join(repo, 'tests', 'fixtures', harnessId, '2_tools', 'harness.py'), path.join(tools, 'harness.py'));
-  try { await symlink(other, path.join(workspace, '.agent-orchestrator'), 'junction'); }
+  const registry = await RunnerRegistry.discover(path.join(repo, 'runners', harnessId));
+  const client = registry.client(harnessId);
+  const request = { ticketId: 'linked', operationId: 'start-linked', workspace, prompt: 'Preserve the other directory', mandate: null };
+  const started = directory === '3_runs' ? await client.start(request) : undefined;
+  try { await symlink(other, path.join(workspace, directory), 'junction'); }
   catch (error) {
     if (['EPERM', 'EACCES'].includes(error.code)) return t.skip('Host does not permit directory links');
     throw error;
   }
-  const registry = await RunnerRegistry.discover(path.join(repo, 'runners', harnessId));
-  await assert.rejects(registry.client(harnessId).start({ ticketId: 'linked', operationId: 'start-linked',
-    workspace, prompt: 'Preserve the other directory', mandate: null }), /Harness runtime path contains a link/);
+  if (started) {
+    await assert.rejects(client.step({ ticketId: request.ticketId, operationId: 'step-linked', workspace,
+      opaqueToken: started.opaqueToken, mandate: null }), message);
+    await assert.rejects(readFile(path.join(workspace, '1_input', 'processed.md')), { code: 'ENOENT' });
+  } else {
+    await assert.rejects(client.start(request), message);
+    await assert.rejects(readFile(path.join(workspace, '1_input', 'raw.md')), { code: 'ENOENT' });
+  }
   assert.deepEqual(await readdir(other), []);
-  await assert.rejects(readFile(path.join(workspace, '1_input', 'raw.md')), { code: 'ENOENT' });
 });
 
 test('a Harness ledger write failure after appending input keeps the original operation recoverable', async t => {
