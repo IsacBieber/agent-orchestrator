@@ -296,6 +296,21 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.assertFalse((self.workspace / "3_runs").exists())
         self.assertEqual(self.snapshot(started["opaqueToken"]), started["output"])
 
+    def test_business_rework_rejects_changed_requirements_without_a_new_revision(self):
+        self.start()
+        reviewer = self.until_reviewer(check_verdict="FAIL")
+        rework = self.role("reviewer", "auditor", verdict="PASS")
+        self.assertEqual(rework["opaqueToken"]["stage"], "REWORK")
+        relative = "1_input/processed.md"
+        original = (self.workspace / relative).read_text(encoding="utf-8")
+        self.write(relative, original.replace("实现中文交付", "换掉已核对的需求"))
+        error = self.dispatch("step", succeeds=False)
+        self.assertIn("Processed input changed before creating the round", error)
+        self.assertFalse((self.workspace / "3_runs/round_002").exists())
+        self.write(relative, original)
+        gate = self.dispatch("step", operationId=f"op-{self.serial}")
+        self.assertEqual(gate["input"]["requirements"], reviewer["input"]["requirements"])
+
     def test_start_preserves_the_previous_raw_section_exactly(self):
         previous = "# 原始输入\n\n## Input 001\n\n> 已记录的需求\n"
         raw = self.write("1_input/raw.md", previous)

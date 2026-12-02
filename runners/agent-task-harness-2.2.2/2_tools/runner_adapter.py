@@ -365,6 +365,7 @@ class Adapter:
         self.create_round({**state, "rawPrefixSha": raw_prefix, "processedSha": prepared}, "new_input")
 
     def create_round(self, state, reason):
+        self.check_local_paths("Harness input path", RAW, PROCESSED)
         parent = state["parent"] if reason == "new_input" else state["round"]
         raw_prefix = state.get("rawPrefixSha")
         if reason == "business_rework" and raw_prefix is None:
@@ -379,7 +380,7 @@ class Adapter:
             "artifact", "evidence", "input.md", "assignment.md", "meta.md", "gate.md",
         )))
         source = read(self.root / PROCESSED)
-        prepared = state.get("processedSha")
+        prepared = state["frozen"]["input.md"] if reason == "business_rework" else state.get("processedSha")
         if prepared is not None:
             require(hashlib.sha256(source.encode("utf-8")).hexdigest() == prepared,
                     "Processed input changed before creating the round")
