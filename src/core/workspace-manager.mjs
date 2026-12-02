@@ -40,6 +40,17 @@ async function fileInfo(file) {
   });
 }
 
+async function occupiedPath(root, relative) {
+  let current = root;
+  for (const part of relative.split('/')) {
+    current = path.join(current, part);
+    const entry = await fileInfo(current);
+    if (!entry) return false;
+    if (!entry.isDirectory()) return true;
+  }
+  return true;
+}
+
 /** Manage ticket branches in linked worktrees of a Git repository. */
 export class GitWorktreeManager {
   #root;
@@ -81,8 +92,10 @@ export class GitWorktreeManager {
           await this.#pendingGitOperation(this.#root)) {
         throw new Error('Source checkout must be clean before merging');
       }
+      const source = `refs/heads/${workspace.branch}`;
+      await this.#checkIgnoredMergePaths(this.#root, source);
       try {
-        await git(this.#root, 'merge', '--no-edit', `refs/heads/${workspace.branch}`);
+        await git(this.#root, 'merge', '--no-edit', '--no-overwrite-ignore', source);
       } catch (error) {
         if (await this.#mergeInProgress()) {
           try {
@@ -141,9 +154,10 @@ export class GitWorktreeManager {
       }
       for (const source of sources) {
         if (await this.#includesCommit(workspace.path, source.commit)) continue;
+        await this.#checkIgnoredMergePaths(workspace.path, source.commit);
         try {
           await git(workspace.path, '-c', 'user.name=Agent Orchestrator', '-c', 'user.email=orchestrator@localhost',
-            '-c', 'commit.gpgsign=false', 'merge', '--no-ff', '--no-edit', source.commit);
+            '-c', 'commit.gpgsign=false', 'merge', '--no-ff', '--no-edit', '--no-overwrite-ignore', source.commit);
         } catch (error) {
           const merging = await git(workspace.path, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD').then(() => true, () => false);
           if (merging) {
@@ -178,6 +192,37 @@ export class GitWorktreeManager {
       if (error.code === 1) return false;
       throw error;
     });
+  }
+
+  async #checkIgnoredMergePaths(workspace, source) {
+    // Git's non-fast-forward merge can overwrite ignored files despite --no-overwrite-ignore.
+    const { stdout: ignored } = await git(workspace, 'ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z');
+    if (!ignored) return;
+    const { stdout: incoming } = await git(workspace, 'diff', '--name-only', '--diff-filter=AMT', '--no-renames', '-z', `HEAD...${source}`, '--');
+    const pathKey = relative => process.platform === 'win32' ? relative.toLowerCase() : relative;
+    const protectedPaths = new Map();
+    for (const relative of ignored.split('\0').filter(Boolean)) {
+      const directory = relative.endsWith('/');
+      const key = pathKey(directory ? relative.slice(0, -1) : relative);
+      protectedPaths.set(key, directory ? 'directory' : 'file');
+      for (let parent = path.posix.dirname(key); parent !== '.'; parent = path.posix.dirname(parent)) {
+        if (!protectedPaths.has(parent)) protectedPaths.set(parent, 'ancestor');
+      }
+    }
+    for (const relative of incoming.split('\0').filter(Boolean)) {
+      const key = pathKey(relative);
+      let conflict = protectedPaths.has(key);
+      for (let parent = path.posix.dirname(key); !conflict && parent !== '.'; parent = path.posix.dirname(parent)) {
+        const kind = protectedPaths.get(parent);
+        if (kind === 'file') conflict = true;
+        if (kind === 'directory') {
+          conflict = await occupiedPath(workspace, relative);
+          break;
+        }
+      }
+      if (conflict) throw Object.assign(new Error(`Git merge would overwrite an ignored local path: ${relative}`),
+        { code: 'GIT_IGNORED_PATH_CONFLICT' });
+    }
   }
 
   async #verifyCommit(commit) {

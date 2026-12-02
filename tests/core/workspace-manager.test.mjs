@@ -75,6 +75,49 @@ test('a conflicting Git merge restores the clean root and retains ticket changes
   assert.equal(await manager.remove('conflict'), true);
 });
 
+test('source merges and DAG integration preserve colliding ignored local files', async t => {
+  const root = await repository(t);
+  const relative = 'local-output.txt';
+  await writeFile(path.join(root, '.gitignore'), `${relative}\nignored/\n.agent-orchestrator/\n`);
+  git(root, 'add', '.gitignore');
+  git(root, 'commit', '-m', 'ignore local output');
+  const base = git(root, 'rev-parse', 'HEAD');
+  const manager = new GitWorktreeManager(root);
+  const producer = await manager.create('producer');
+  const consumer = await manager.create('consumer');
+  await writeFile(path.join(producer.path, relative), 'committed producer version');
+  await mkdir(path.join(producer.path, 'ignored'));
+  await writeFile(path.join(producer.path, 'ignored', 'new.txt'), 'new tracked sibling');
+  git(producer.path, 'add', '-f', relative, 'ignored/new.txt');
+  git(producer.path, 'commit', '-m', 'publish colliding path');
+  const published = await manager.captureCommit('producer', { operationId: 'publish' });
+  await writeFile(path.join(root, relative), 'source local file');
+  await writeFile(path.join(consumer.path, relative), 'consumer local file');
+  for (const directory of [root, consumer.path]) {
+    await mkdir(path.join(directory, 'ignored'));
+    await writeFile(path.join(directory, 'ignored', 'keep.txt'), 'existing ignored sibling');
+  }
+
+  const results = await Promise.allSettled([
+    manager.merge('producer'),
+    manager.integrate('consumer', { operationId: 'integrate', sources: [published] }),
+  ]);
+  assert.equal(await readFile(path.join(root, relative), 'utf8'), 'source local file');
+  assert.equal(await readFile(path.join(consumer.path, relative), 'utf8'), 'consumer local file');
+  assert.deepEqual(results.map(result => result.status), ['rejected', 'rejected']);
+  assert.ok(results.every(result => result.reason?.code === 'GIT_IGNORED_PATH_CONFLICT'));
+  assert.equal(git(root, 'rev-parse', 'HEAD'), base);
+  assert.equal(git(consumer.path, 'rev-parse', 'HEAD'), base);
+
+  for (const directory of [root, consumer.path]) await rm(path.join(directory, relative));
+  await manager.merge('producer');
+  await manager.integrate('consumer', { operationId: 'integrate', sources: [published] });
+  for (const directory of [root, consumer.path]) {
+    assert.equal(await readFile(path.join(directory, 'ignored', 'keep.txt'), 'utf8'), 'existing ignored sibling');
+    assert.equal(await readFile(path.join(directory, 'ignored', 'new.txt'), 'utf8'), 'new tracked sibling');
+  }
+});
+
 test('a clean-looking worktree with an unfinished cherry-pick cannot publish a commit', async t => {
   const root = await repository(t);
   const manager = new GitWorktreeManager(root);
