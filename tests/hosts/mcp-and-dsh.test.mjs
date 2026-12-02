@@ -5,7 +5,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promi
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -105,6 +105,30 @@ test('cancelling an MCP dispatch wait releases it without cancelling a ticket or
   } finally {
     waiting.resolve({ timedOut: true });
     input.end();
+    await serving;
+    reader.close();
+  }
+});
+
+test('an oversized MCP line is discarded and the following request is still parsed', async () => {
+  const input = Readable.from([
+    '{"jsonrpc":"2.0","method":"ping","id":"large","params":{"data":"',
+    'x'.repeat(600 * 1024),
+    'y'.repeat(600 * 1024),
+    '"}}\n{"jsonrpc":"2.0","method":"ping","id":"next"}\n',
+  ]);
+  const output = new PassThrough();
+  const reader = createInterface({ input: output });
+  const replies = reader[Symbol.asyncIterator]();
+  const serving = serveMcp({ call: () => assert.fail('No tool should run') }, { input, output });
+  try {
+    const oversized = JSON.parse((await replies.next()).value);
+    assert.equal(oversized.id, null);
+    assert.match(oversized.error.message, /1 MiB/);
+    const next = JSON.parse((await replies.next()).value);
+    assert.deepEqual(next, { jsonrpc: '2.0', id: 'next', result: {} });
+  } finally {
+    input.destroy();
     await serving;
     reader.close();
   }

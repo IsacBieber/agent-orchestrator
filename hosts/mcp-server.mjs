@@ -8,21 +8,31 @@ export { createTools } from './tool-contract.mjs';
 
 const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const maxMessageBytes = 1024 * 1024;
 
 async function* messageLines(input) {
   let pending = [];
+  let size = 0;
   for await (const chunk of input) {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     let start = 0;
     for (let end = bytes.indexOf(0x0a); end !== -1; end = bytes.indexOf(0x0a, start)) {
       const part = bytes.subarray(start, end);
-      yield pending.length ? Buffer.concat([...pending, part]) : part;
+      const length = size + part.length;
+      let line;
+      if (length <= maxMessageBytes) line = pending.length ? Buffer.concat([...pending, part], length) : part;
       pending = [];
+      size = 0;
       start = end + 1;
+      yield line;
     }
-    if (start < bytes.length) pending.push(bytes.subarray(start));
+    if (start < bytes.length) {
+      size = Math.min(maxMessageBytes + 1, size + bytes.length - start);
+      if (size <= maxMessageBytes) pending.push(bytes.subarray(start));
+      else pending = [];
+    }
   }
-  if (pending.length) yield Buffer.concat(pending);
+  if (size) yield size <= maxMessageBytes ? Buffer.concat(pending, size) : undefined;
 }
 
 /** Serve one MCP connection over UTF-8 newline-delimited JSON-RPC. */
@@ -39,6 +49,10 @@ export async function serveMcp(host, { input = process.stdin, output = process.s
   });
   const fail = (id, code, message) => send(id, { error: { code, message } });
   for await (const bytes of messageLines(input)) {
+    if (bytes === undefined) {
+      await fail(null, -32600, 'Message exceeds the 1 MiB input limit');
+      continue;
+    }
     if (!isUtf8(bytes)) {
       await fail(null, -32700, 'Invalid UTF-8');
       continue;
