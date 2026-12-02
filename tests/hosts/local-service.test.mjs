@@ -7,6 +7,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -345,7 +346,24 @@ test('loopback API authenticates all calls, rejects browser origins and invalid 
     Buffer.from([0xff]), Buffer.from('"}}'),
   ]);
   assert.equal((await fetch(service.url + '/tools/call', { method: 'POST', headers, body: badEncoding })).status, 400);
-  assert.equal((await fetch(service.url + '/tools/call', { method: 'POST', headers, body: 'x'.repeat(1024 * 1024 + 1) })).status, 413);
+  const json = JSON.stringify({ name: 'orch_status' });
+  for (const [contentType, status] of [['Application/JSON; charset=UTF-8', 200], ['application/jsonp', 415]]) {
+    assert.equal((await fetch(service.url + '/tools/call', {
+      method: 'POST', headers: { ...headers, 'Content-Type': contentType }, body: json,
+    })).status, status);
+  }
+  const chunked = Readable.from([Buffer.alloc(1024 * 1024 + 1)]);
+  assert.equal((await fetch(service.url + '/tools/call', { method: 'POST', headers, body: chunked, duplex: 'half' })).status, 413);
+  const oversized = http.request(service.url + '/tools/call', {
+    method: 'POST', headers: { ...headers, 'Content-Length': 1024 * 1024 + 1 },
+  });
+  try {
+    const replied = once(oversized, 'response');
+    oversized.flushHeaders();
+    const response = await Promise.race([replied, delay(1_000, [], { ref: false })]);
+    assert.equal(response[0]?.statusCode, 413);
+    response[0].resume();
+  } finally { oversized.destroy(); }
   const remote = createRemoteHost({ url: service.url, token });
   const tools = createTools(remote);
   assert.deepEqual((await tools.get('orch_status').execute()).tickets, []);

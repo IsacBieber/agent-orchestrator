@@ -58,19 +58,28 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       send(404, { error: 'Not found' });
       return;
     }
-    if (!req.headers['content-type']?.startsWith('application/json')) {
+    const mediaType = req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
+    if (mediaType !== 'application/json') {
       req.resume();
       send(415, { error: 'Expected application/json' });
+      return;
+    }
+    const rejectOversized = () => {
+      res.setHeader('Connection', 'close');
+      send(413, { error: 'Request body too large' });
+      req.resume();
+    };
+    if (Number(req.headers['content-length']) > maxBody) {
+      rejectOversized();
       return;
     }
     try {
       let size = 0;
       const chunks = [];
-      for await (const chunk of req) {
+      for await (const chunk of req.iterator({ destroyOnReturn: false })) {
         size += chunk.length;
         if (size > maxBody) {
-          send(413, { error: 'Request body too large' });
-          req.resume();
+          rejectOversized();
           return;
         }
         chunks.push(chunk);
