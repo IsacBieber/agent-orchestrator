@@ -31,7 +31,7 @@
 
 operation 在发给 Runner 或模型前持久化。重启后，Runner SPI 操作与支持安全重放的角色操作沿用原 `operationId` 恢复后再结算已有控制。其他角色操作进入 `operation_unknown`。如已有取消请求，调度器记录该操作结果不明并完成本地取消。
 
-如果 Runner 调用超时、输出超限、成功退出却返回无效回执，或主动报告无法确认结果，票据保留原操作。派工里程碑报告 `runner_result_unknown`。状态和收件箱对调用超时使用 `runnerTimeout`，对其他回执错误使用 `runnerResultUnknown`。调度器等待用户 `resume` 或 `cancel`，重启也会保留这个等待状态。恢复使用原 `operationId` 和请求，沿用已计的操作预算。取消会记录该操作结果未确认。
+如果 Runner 调用超时、被系统信号终止、输出超限、成功退出却返回无效回执，或主动报告无法确认结果，票据保留原操作。派工里程碑报告 `runner_result_unknown`。状态和收件箱对调用超时使用 `runnerTimeout`，对其他回执错误使用 `runnerResultUnknown`。调度器等待用户 `resume` 或 `cancel`，重启也会保留这个等待状态。恢复使用原 `operationId` 和请求，沿用已计的操作预算。取消会记录该操作结果未确认。
 
 原 Runner 配置缺失或变更时，`cancel` 可以就地结束等待恢复的操作。`cancellation` 保留原 `operationId` 并记录 `settledAs: runner_binding_changed`。已排队的取消在重启后同样会结算。
 

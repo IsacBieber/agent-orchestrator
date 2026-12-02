@@ -71,7 +71,7 @@ export class SpiRunnerClient {
           const code = error.code ?? (error.killed ? 'timeout' : error.signal);
           const failure = new Error(`${label} exited unsuccessfully (${code})${detail ? `: ${detail}` : ''}`, { cause: error });
           if (code === 'timeout') failure.code = 'RUNNER_TIMEOUT';
-          else if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ||
+          else if (error.signal || code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ||
               (code === 75 && detail.startsWith('ORCH_RUNNER_RESULT_UNKNOWN:'))) {
             failure.code = 'RUNNER_RESULT_UNKNOWN';
           }
