@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -217,6 +217,13 @@ test('directory workspace aliases cannot reuse or remove a source directory as a
   assert.equal(await readFile(path.join(created.path, 'ticket-existing', 'keep.txt'), 'utf8'), 'source data');
   await assert.rejects(readFile(path.join(created.path, 'snapshots')), { code: 'ENOENT' });
   assert.equal(await manager.remove('safe'), true);
+
+  const pinned = await manager.create('pinned');
+  const replacement = path.join(root, 'replacement');
+  await mkdir(replacement);
+  await unlink(nestedAlias);
+  await symlink(replacement, nestedAlias, 'junction');
+  assert.equal(await readFile(path.join(pinned.path, 'ticket-existing', 'keep.txt'), 'utf8'), 'source data');
 });
 
 test('directory snapshots copy nested worktree files without retaining their original Git link', async t => {

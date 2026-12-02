@@ -341,10 +341,11 @@ export class DirWorkspaceManager {
 
   /** Copy the source into a ticket directory or reopen an existing snapshot. */
   async create(id) {
-    const workspace = { kind: 'directory', path: workspacePath(this.#base, id) };
+    const requested = workspacePath(this.#base, id);
     await mkdir(this.#base, { recursive: true });
     const { source, base } = await this.#snapshotRoots();
-    const destination = workspacePath(base, id);
+    const destination = path.join(base, path.basename(requested));
+    const workspace = { kind: 'directory', path: destination };
     const existing = await fileInfo(destination);
     if (existing?.isDirectory()) return workspace;
     if (existing) throw new Error(`Workspace path is occupied: ${destination}`);
