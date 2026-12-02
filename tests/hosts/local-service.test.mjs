@@ -76,6 +76,33 @@ test('host ownership is exclusive, canonical, released on close and on initializ
   } finally { await host.close(); }
 });
 
+test('a stopped scheduler cannot resume a persisted store in a different source project', async t => {
+  const config = await setup(t);
+  const other = await setup(t);
+  const options = { ...config, token, serviceDirectory: path.join(config.root, 'services') };
+  const first = await createHost({ ...options, autoPump: false });
+  const ticket = await first.engine.submitTask({ runnerId, prompt: 'must run in original source' });
+  await first.close();
+
+  await assert.rejects(async () => {
+    const wrongProject = await startLocalService({ ...options, root: other.root });
+    await wrongProject.close();
+  }, { code: 'STORE_SOURCE_CHANGED' });
+  const { file } = await serviceSettings(options);
+  await assert.rejects(readFile(file), { code: 'ENOENT' });
+
+  const original = await startLocalService(options);
+  try {
+    const remote = createRemoteHost(original);
+    await remote.call('orch_pump', { wait: true });
+    const finished = await remote.call('orch_status', { ticketId: ticket.id });
+    assert.equal(finished.status, 'completed');
+    assert.ok(path.relative(config.root, finished.workspace.path).startsWith('.agent-orchestrator'));
+  } finally {
+    await original.close();
+  }
+});
+
 test('service shutdown still owns the store when removing its discovery descriptor', async t => {
   const config = await setup(t);
   const options = { ...config, token, serviceDirectory: path.join(config.root, 'services') };

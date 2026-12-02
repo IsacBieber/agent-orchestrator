@@ -94,6 +94,8 @@ export class GitWorktreeManager {
     this.#base = location(this.#root, workspaceBase);
   }
 
+  get sourceRoot() { return this.#root; }
+
   /** Create or reopen a linked worktree for the ticket. */
   create(id) {
     return this.#run(async () => {
@@ -394,6 +396,8 @@ export class DirWorkspaceManager {
     this.#base = location(this.#root, workspaceBase);
   }
 
+  get sourceRoot() { return this.#root; }
+
   /** Copy the source into a ticket directory or reopen an existing snapshot. */
   async create(id) {
     const requested = workspacePath(this.#base, id);
@@ -463,11 +467,11 @@ export class DirWorkspaceManager {
 
 /** Use a linked worktree for Git checkouts and a directory snapshot otherwise. */
 export async function createWorkspaceManager(root, options) {
-  root = path.resolve(root);
+  root = await realpath(path.resolve(root));
   if (!(await stat(root)).isDirectory()) throw new Error(`Source root is not a directory: ${root}`);
   try {
     const { stdout } = await git(root, 'rev-parse', '--show-toplevel');
-    return new GitWorktreeManager(stdout.replace(/\r?\n$/, ''), options);
+    return new GitWorktreeManager(await realpath(stdout.replace(/\r?\n$/, '')), options);
   } catch (error) {
     if (error.code === 128 && error.stderr?.includes('not a git repository')) {
       return new DirWorkspaceManager(root, options);

@@ -148,7 +148,7 @@ export async function createHost(options = {}) {
   const lease = await acquireStoreLease(storePath);
   try {
     let writable = true;
-    const store = new AtomicFileStore(lease.file, { assertWritable() {
+    const store = new AtomicFileStore(lease.file, { sourceRoot: workspaceManager.sourceRoot, assertWritable() {
       if (!writable) throw new Error('Host store is closed');
     } });
     const engine = new OrchestratorEngine({

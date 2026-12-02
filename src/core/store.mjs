@@ -14,10 +14,12 @@ function emptyState() {
 export class AtomicFileStore {
   #file;
   #assertWritable;
+  #sourceRoot;
 
-  constructor(file, { assertWritable = () => {} } = {}) {
+  constructor(file, { assertWritable = () => {}, sourceRoot } = {}) {
     this.#file = path.resolve(file);
     this.#assertWritable = assertWritable;
+    this.#sourceRoot = sourceRoot;
   }
 
   #key() {
@@ -39,7 +41,10 @@ export class AtomicFileStore {
       throw error;
     }
     const state = JSON.parse(content);
-    if (![1, 2, 3, 4, 5, 6, 7, 8].includes(state?.version)) throw new Error('Unsupported store version');
+    if (![1, 2, 3, 4, 5, 6, 7, 8, 9].includes(state?.version)) throw new Error('Unsupported store version');
+    if (this.#sourceRoot && state.sourceRoot !== undefined && path.relative(this.#sourceRoot, state.sourceRoot) !== '') {
+      throw Object.assign(new Error(`Store belongs to a different source project: ${state.sourceRoot}`), { code: 'STORE_SOURCE_CHANGED' });
+    }
     return state;
   }
 
@@ -67,8 +72,13 @@ export class AtomicFileStore {
         void Promise.resolve(result).catch(() => {});
         throw new TypeError('Store mutator must be synchronous');
       }
-      const after = JSON.stringify(state);
+      let after = JSON.stringify(state);
       if (after !== before) {
+        if (this.#sourceRoot && state.sourceRoot === undefined) {
+          state.sourceRoot = this.#sourceRoot;
+          state.version = Math.max(state.version, 9);
+          after = JSON.stringify(state);
+        }
         await this.#write(after);
         for (const notify of [...(commitListeners.get(key) ?? [])]) {
           // Observers cannot turn an already committed write into a failed transaction.
