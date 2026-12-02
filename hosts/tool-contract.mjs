@@ -101,7 +101,7 @@ export function createTools({ engine, registry, store, call }) {
     });
   register('orch_checkpoint', 'Read the latest committed checkpoint, its ID, and the ticket workspace for resolving evidence paths. Present the evidence when a human review is required.',
     schema({ ticketId: text }, ['ticketId']), ({ ticketId }) => engine.getCheckpointRecord(ticketId));
-  register('orch_decide', 'Queue an explicit human decision. Supply the checkpointId the human reviewed. It is required for tickets created or continued with orch_dispatch.',
+  register('orch_decide', 'Queue an explicit human decision. Supply the checkpointId the human reviewed. It is required for tickets created or continued with orch_dispatch. Resend the same decision and checkpoint ID after uncertain delivery to read the current ticket without repeating the decision.',
     schema({ ticketId: text, checkpointId: text, decision: { type: 'object' } }, ['ticketId', 'decision']),
     ({ ticketId, checkpointId, decision }) => engine.submitDecision(ticketId, decision, { checkpointId }));
   register('orch_control_task', 'Pause, resume or cancel one ticket. Resume also replays a held Runner timeout with its original operation ID. Dispatched operations settle before the control takes effect; no process killing or rollback. Use a stable requestId for delivery retries.',

@@ -53,6 +53,7 @@ onUnload(() => port.close());
 - 调度器因落盘等故障停止派工时，尚未结束的请求会在 `orch_wait_dispatch` 和 `orch_status` 中返回 `schedulerError`。等待立即结束，回执保留最后一次成功保存的进度。调度器恢复后用相同的 `requestId` 查询。
 - `runner_binding_changed` 表示票据的 Runner 配置与原始执行绑定不符。原操作和验收状态会保留。恢复原 Runner 配置并重启调度器后，沿用原票据和 `operationId` 继续。也可以取消票据，保留中断操作的记录。
 - `runner_result_unknown` 表示 Runner 调用超时，可能已产生副作用。票据在收件箱的 attention 中等待处理。通过 `orch_control_task` 的 `resume` 用原 `operationId` 恢复，或用 `cancel` 放弃后续执行。
+- 如果 `orch_decide` 返回前连接中断，使用同一个 `checkpointId` 和相同决策重投，调度器会返回票据当前状态。更改决策内容前，先获取当前检查点。
 - 有人工验收时，用 `orch_checkpoint` 获取证据、票据的 `workspace` 和 `checkpointId`。Harness 返回的证据路径相对于该工作区。用户明确决定后，将该 ID 一起交给 `orch_decide`。新版派工创建或补充过的票据要求绑定检查点，过期的决定会被拒绝。`waiting_for_prior_review` 表示这条补充排在另一轮复核之后，所显示的检查点属于前序工作。
 
 接收回执证明结构化计划已保存。实际处理进度由调度器和 Runner 的状态提供。补充在可消费的操作边界执行。宿主在回合内可以等待里程碑，离开回合后可用状态查询恢复。

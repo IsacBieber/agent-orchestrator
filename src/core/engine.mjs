@@ -751,8 +751,16 @@ export class OrchestratorEngine {
   /** Persist one decision for a ticket paused for human input. */
   async submitDecision(ticketId, decision, { checkpointId } = {}) {
     requireObject(decision, 'Decision');
+    const payload = JSON.parse(JSON.stringify(decision));
+    requireObject(payload, 'Decision');
+    if (checkpointId !== undefined) requireText(checkpointId, 'Checkpoint ID');
     const updated = await this.#store.update(state => {
       const ticket = this.#requireTicket(state, ticketId);
+      const received = checkpointId === undefined ? undefined : lookup(ticket.decisionReceipts ?? {}, checkpointId);
+      if (received !== undefined) {
+        if (!isDeepStrictEqual(received, payload)) throw new Error('Checkpoint changed; it already accepted a different decision');
+        return ticket;
+      }
       if (ticket.bindCheckpoints && checkpointId === undefined) {
         throw new Error('checkpointId is required for a decision on this ticket');
       }
@@ -765,7 +773,11 @@ export class OrchestratorEngine {
       if (ticket.bindCheckpoints && !ticket.activeFollowup && ticket.followups.length) {
         throw new Error('Queued followup may change this checkpoint; wait for the updated review');
       }
-      ticket.decision = decision;
+      ticket.decision = payload;
+      if (checkpointId !== undefined) {
+        ticket.decisionReceipts ??= {};
+        ticket.decisionReceipts[checkpointId] = payload;
+      }
       return ticket;
     });
     this.#kick();

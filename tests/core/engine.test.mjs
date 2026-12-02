@@ -212,7 +212,7 @@ test('dispatch follows the exact input through handback, queued failure, and can
 });
 
 test('a queued dispatch followup invalidates prior review decisions and binds approval to the new checkpoint', async t => {
-  const { engine } = await setup(t);
+  const { engine, config, calls } = await setup(t);
   const target = await engine.submitTask(task('pause'));
   await engine.waitForIdle();
   const previous = await engine.getCheckpointRecord(target.id);
@@ -231,6 +231,11 @@ test('a queued dispatch followup invalidates prior review decisions and binds ap
   ] }), /processing a decision/);
   await engine.waitForIdle();
   assert.equal((await engine.getDispatch('changes')).followups[0].status, 'completed');
+  const reopened = new OrchestratorEngine(config);
+  assert.equal((await reopened.submitDecision(target.id, { action: 'approve' }, current)).status, 'completed');
+  await assert.rejects(reopened.submitDecision(target.id, { action: 'reject' }, current), /different decision/);
+  await reopened.waitForIdle();
+  assert.equal((await calls(target.id)).filter(call => call.subcommand === 'decide').length, 1);
 });
 
 test('dispatch wait reports a review once, then a blocked followup if its operation budget runs out', async t => {
