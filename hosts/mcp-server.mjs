@@ -158,9 +158,10 @@ export async function serveMcp(host, { input = process.stdin, output = process.s
       }
     }
   } catch (error) {
-    stopWaiting();
     throw writeError ?? error;
   } finally {
+    // MCP clients close stdin to shut down. Release observers and settle durable calls.
+    stopWaiting();
     await Promise.all(Array.from(pendingCalls.values(), ({ pending }) => pending));
     output.off('error', onOutputError);
   }

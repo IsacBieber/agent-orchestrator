@@ -150,6 +150,33 @@ test('an MCP output failure releases observers and lets a durable call finish', 
   assert.equal(output.listenerCount('error'), 0);
 });
 
+test('MCP stdin shutdown releases a dispatch observer', { timeout: 3000 }, async () => {
+  const input = Readable.from([
+    { method: 'initialize', id: 1, params: { protocolVersion: '2025-11-25' } },
+    { method: 'notifications/initialized' },
+    { method: 'tools/call', id: 2, params: { name: 'orch_wait_dispatch', arguments: { requestId: 'existing-dispatch' } } },
+  ].map(message => JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n'));
+  const sent = [];
+  const output = new Writable({ write(bytes, _encoding, callback) {
+    sent.push(JSON.parse(bytes).id);
+    callback();
+  } });
+  const wait = Promise.withResolvers();
+  const serving = serveMcp({ call(name, _args, { signal }) {
+    assert.equal(name, 'orch_wait_dispatch');
+    signal.addEventListener('abort', () => wait.resolve({ cancelled: true }), { once: true });
+    return wait.promise;
+  } }, { input, output });
+  try {
+    assert.deepEqual(await Promise.race([wait.promise, delay(500, null)]), { cancelled: true });
+    await serving;
+    assert.deepEqual(sent, [1]);
+  } finally {
+    wait.resolve({ timedOut: true });
+    await serving;
+  }
+});
+
 test('an oversized MCP line is discarded and the following request is still parsed', async () => {
   const fragmented = Buffer.from('{"jsonrpc":"2.0","method":"ping","id":"下一条"}\n');
   const input = Readable.from([
