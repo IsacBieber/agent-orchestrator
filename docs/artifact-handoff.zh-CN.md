@@ -109,6 +109,7 @@ node bin/orch.mjs --root "D:/project" goal examples/harness-artifact-goal.json
 `your-git-aware-runner` 是接口示意，须替换为本地实际配置的、能提交代码的 Runner；**不是内置可直接调用的 ID**。普通 Harness 示例仍优先走发布文件交接，不会因为配置了 publishCommit 就替你提交尚未验收的文件。
 
 - `publishCommit: true` 要求首次完成时工作区已提交且干净；未跟踪的业务文件也不能遗漏。仅 `.agent-orchestrator` 运行时目录排除在检查之外。发布时用仓库的 `refs/agent-orchestrator/publications/` 引用保留确切的 HEAD SHA。即使票据分支随后被改写，Git 清理也会保留该提交，发布 journal 中断后可由原引用恢复。
+- Windows 上，工作树创建向 Git 传递相对路径（同盘时）。工作区管理器为自己的 Git 调用启用长路径支持，设置仅在命令进程内生效。
 - 编排器发起的 Git 命令、Runner 与外部角色进程都继承 `GIT_NO_REPLACE_OBJECTS=1`，读取发布 SHA 对应的原始对象。替换引用保留在仓库中。
 - `integrate` 只接受同一 DAG 中声明了 `publishCommit: true` 的直接依赖。`dependsOn` 仍然必须显式填写；两个列表不互相猜测，也不触发远端 fetch。
 - 所有 Git 集成通过 workspace manager 串行执行。目标是消费票据自己的 worktree，以创建时的 source HEAD 为底，再按声明顺序执行 `merge --no-ff --no-edit --no-overwrite-ignore <SHA>`。集成 journal 固定 baseCommit、来源与 operationId；已包含的提交在重放时不重复合并。集成以及显式合并到源工作区前，都会检查传入变更与现有 Git 忽略文件是否冲突。两边的改动可能触发目录重命名时，还会预览 Git 生成的目标路径。这个预览需要 Git 2.38 或更新版本。

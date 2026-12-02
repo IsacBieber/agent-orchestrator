@@ -14,7 +14,8 @@ const gitOperationMarkers = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'R
 const gitObjectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
 function git(root, ...args) {
-  return exec('git', ['-C', root, ...args], {
+  const options = process.platform === 'win32' ? ['-c', 'core.longpaths=true'] : [];
+  return exec('git', ['-C', root, ...options, ...args], {
     windowsHide: true,
     env: workspaceEnvironment({ LC_ALL: 'C' }),
   });
@@ -110,8 +111,11 @@ export class GitWorktreeManager {
         if (error.code === 1) return false;
         throw error;
       });
-      const branchArgs = exists ? [workspace.path, workspace.branch] : ['-b', workspace.branch, workspace.path, 'HEAD'];
-      await git(this.#root, 'worktree', 'add', ...branchArgs);
+      // A relative path keeps Git for Windows' checkout subprocess below its explicit GIT_DIR length limit.
+      const source = await realpath(this.#root);
+      const target = path.relative(source, workspace.path);
+      const branchArgs = exists ? ['--', target, workspace.branch] : ['-b', workspace.branch, '--', target, 'HEAD'];
+      await git(source, 'worktree', 'add', ...branchArgs);
       return workspace;
     });
   }

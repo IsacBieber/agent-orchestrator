@@ -16,8 +16,12 @@ async function temporaryRoot(t) {
   return root;
 }
 
-async function repository(t) {
-  const root = await temporaryRoot(t);
+async function repository(t, { longWindowsPath = false } = {}) {
+  let root = await temporaryRoot(t);
+  if (longWindowsPath) {
+    root = path.join(root, 'p'.repeat(Math.max(4, 156 - root.length)));
+    await mkdir(root);
+  }
   git(root, 'init', '-b', 'main');
   git(root, 'config', 'user.name', 'Orchestrator Test');
   git(root, 'config', 'user.email', 'test@example.invalid');
@@ -27,6 +31,19 @@ async function repository(t) {
   git(root, 'commit', '-m', 'base');
   return root;
 }
+
+test('Windows worktree checkout and publication support a deeply nested source directory',
+  { skip: process.platform !== 'win32' }, async t => {
+    const root = await repository(t, { longWindowsPath: true });
+    const manager = new GitWorktreeManager(root);
+    const ticketId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+    const operationId = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+    const workspace = await manager.create(ticketId);
+    assert.match(await readFile(path.join(workspace.path, 'base.txt'), 'utf8'), /^base\r?\n$/);
+    const result = await manager.captureCommit(ticketId, { operationId });
+    assert.equal(result.commit, git(root, 'rev-parse', 'HEAD'));
+    assert.deepEqual(await manager.captureCommit(ticketId, { operationId }), result);
+  });
 
 test('a broken Git source link cannot silently switch to directory snapshots', async t => {
   const root = await temporaryRoot(t);
