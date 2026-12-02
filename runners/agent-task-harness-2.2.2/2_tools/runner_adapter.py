@@ -758,12 +758,14 @@ class Adapter:
         evidence = self.harness.call("evidence", "--round", state["round"], "verify")
         require(evidence["index_sha"] == state["evidenceSha"], "Evidence index changed during review")
         tree_field = f"artifact_tree_sha：{state['artifactTreeSha']}\n" if "artifactTreeSha" in state else ""
-        write(folder / "check.md", f"# Check\n\nartifact_sha：{state['artifactSha']}\n"
-              f"{tree_field}"
-              f"index_sha：{state['evidenceSha']}\n结论：{verdict}\n\n"
-              f"## Check ({line(check['model'])})\n{quoted(check['summary'])}\n\n"
-              f"## Reviewer ({line(model)})\n{quoted(output['summary'])}\n")
+        report = (f"# Check\n\nartifact_sha：{state['artifactSha']}\n{tree_field}"
+                  f"index_sha：{state['evidenceSha']}\n结论：{verdict}\n\n"
+                  f"## Check ({line(check['model'])})\n{quoted(check['summary'])}\n\n"
+                  f"## Reviewer ({line(model)})\n{quoted(output['summary'])}\n")
+        hashes = self.write_round_files(folder, {"check.md": report}, {}, "Harness reviewer")
         status = self.harness.status()
+        require(digest_if_present(folder / "check.md") == hashes["check.md"], "Final check changed during review",
+                exception=UnconfirmedOperation)
         require(not status["anomalies"] and status["check_verdict"] == verdict, "Native check identity mismatch")
         if status["stage"] == "REWORK":
             state["failures"] += 1
@@ -774,7 +776,7 @@ class Adapter:
         else:
             require(status["stage"] in ("REVIEW", "BLOCKED"), "Unexpected native check stage")
             kind = "PASS" if verdict == "PASS" else "BLOCKED_CHECK"
-        self.emit("REVIEW", "running", {**state, "kind": kind, "checkSha": digest(folder / "check.md")},
+        self.emit("REVIEW", "running", {**state, "kind": kind, "checkSha": hashes["check.md"]},
                   output={"verdict": verdict})
 
     def check_candidate(self, folder, state):

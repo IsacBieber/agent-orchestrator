@@ -463,7 +463,7 @@ adapter(json.load(sys.stdin)).invoke(sys.argv[2])
         raw = (self.workspace / gate["input"]["rawInputPath"]).read_text(encoding="utf-8")
         self.assertIn("## Input 001\n\n" + "\n".join("> " + line for line in prompt.splitlines()), raw)
 
-    def interrupt_before_role(self, request):
+    def interrupt_step(self, request, before="ask"):
         interrupt = """
 import json
 import runpy
@@ -471,11 +471,11 @@ import sys
 
 sys.stdin.reconfigure(encoding='utf-8')
 adapter = runpy.run_path(sys.argv[1])['Adapter']
-adapter.ask = lambda *args, **kwargs: sys.exit(17)
+setattr(adapter, sys.argv[2], lambda *args, **kwargs: sys.exit(17))
 adapter(json.load(sys.stdin)).invoke('step')
 """
         proc = subprocess.run(
-            [sys.executable, "-c", interrupt, str(self.script)], cwd=self.workspace,
+            [sys.executable, "-c", interrupt, str(self.script), before], cwd=self.workspace,
             input=json.dumps(request, ensure_ascii=False), encoding="utf-8",
             capture_output=True, timeout=30, check=False,
         )
@@ -485,7 +485,7 @@ adapter(json.load(sys.stdin)).invoke('step')
         self.start()
         request = {"ticketId": "ticket", "operationId": "pending-round", "workspace": str(self.workspace),
                    "opaqueToken": self.token, "mandate": None}
-        self.interrupt_before_role(request)
+        self.interrupt_step(request)
         assignment = self.workspace / "3_runs/round_001/assignment.md"
         original = assignment.read_bytes()
         updated = original + b"manually updated after interruption\n"
@@ -501,7 +501,7 @@ adapter(json.load(sys.stdin)).invoke('step')
         gate_request = {**request, "operationId": "pending-gate", "opaqueToken": resumed["opaqueToken"],
                         "roleResult": {"role": "gate", "model": "builder",
                                        "output": {"summary": "gate evidence", "verdict": "ADMIT"}}}
-        self.interrupt_before_role(gate_request)
+        self.interrupt_step(gate_request)
         gate = self.workspace / "3_runs/round_001/gate.md"
         initial_gate = gate.read_bytes()
         changed_gate = initial_gate + b"manual review note\n"
@@ -519,7 +519,7 @@ adapter(json.load(sys.stdin)).invoke('step')
         request = {"ticketId": "ticket", "operationId": "pending-work", "workspace": str(self.workspace),
                    "opaqueToken": self.token, "mandate": None,
                    "roleResult": {"role": "work", "model": "builder", "output": {"summary": "original work"}}}
-        self.interrupt_before_role(request)
+        self.interrupt_step(request)
         manifest = self.workspace / "3_runs/round_001/evidence/artifact.manifest"
         original_manifest = manifest.read_bytes()
         artifact.write_bytes(b"edited outside the work operation\n")
@@ -550,7 +550,7 @@ adapter(json.load(sys.stdin)).invoke('step')
                            "summary": "checked", "verdict": "PASS", "evidence": rows,
                        },
                    }}
-        self.interrupt_before_role(request)
+        self.interrupt_step(request)
         index = self.workspace / (check["input"]["evidenceDir"] + "/index.md")
         original_index = index.read_bytes()
         changes = ((log, log.read_bytes() + b"edited after interruption\n"),
@@ -565,6 +565,27 @@ adapter(json.load(sys.stdin)).invoke('step')
         resumed = self.run_request("step", request)
         self.assertEqual(resumed["role"], "reviewer")
         self.assertEqual(index.read_bytes(), original_index)
+
+    def test_interrupted_reviewer_preserves_the_final_report(self):
+        self.start()
+        self.until_reviewer()
+        request = {"ticketId": "ticket", "operationId": "pending-reviewer", "workspace": str(self.workspace),
+                   "opaqueToken": self.token, "mandate": None, "roleResult": {
+                       "role": "reviewer", "model": "auditor", "output": {
+                           "summary": "reviewed", "verdict": "PASS",
+                       },
+                   }}
+        self.interrupt_step(request, before="emit")
+        report = self.workspace / "3_runs/round_001/check.md"
+        original = report.read_bytes()
+        changed = original + b"manually added review note\n"
+        report.write_bytes(changed)
+        self.assertIn("ORCH_RUNNER_RESULT_UNKNOWN:", self.run_request("step", request, succeeds=False))
+        self.assertEqual(report.read_bytes(), changed)
+        report.write_bytes(original)
+        result = self.run_request("step", request)
+        self.assertEqual(result["opaqueToken"]["stage"], "REVIEW")
+        self.assertEqual(self.run_request("step", request), result)
 
     def test_interrupted_review_preserves_edits_and_replays_its_own_output(self):
         self.start()
