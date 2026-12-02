@@ -84,6 +84,10 @@ def requirements(text):
     return dict(entries)
 
 
+def check_draft_text(check):
+    return json.dumps(check, ensure_ascii=False, indent=2) + "\n"
+
+
 @contextmanager
 def locked(path):
     # The OS releases this lock if the adapter is interrupted.
@@ -473,7 +477,7 @@ class Adapter:
                 "PASS requires passing evidence for every active requirement")
         state["evidenceSha"] = self.harness.call("evidence", "--round", state["round"], "verify")["index_sha"]
         state["check"] = {"model": model, "verdict": verdict, "summary": output["summary"]}
-        write(folder / "check-draft.json", json.dumps(state["check"], ensure_ascii=False, indent=2) + "\n")
+        write(folder / "check-draft.json", check_draft_text(state["check"]))
         self.ask("REVIEWER", state)
 
     def reviewer(self, folder, state, model, output):
@@ -482,6 +486,8 @@ class Adapter:
         require(verdict in VERDICTS, "Reviewer verdict must be PASS, FAIL or BLOCKED")
         self.require_seal(folder, state)
         check = state["check"]
+        require((folder / "check-draft.json").read_bytes() == check_draft_text(check).encode("utf-8"),
+                "Check draft changed during review")
         verdict = max((verdict, check["verdict"]), key=VERDICTS.index)
         evidence = self.harness.call("evidence", "--round", state["round"], "verify")
         require(evidence["index_sha"] == state["evidenceSha"], "Evidence index changed during review")

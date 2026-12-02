@@ -146,6 +146,18 @@ class AdapterTest(unittest.TestCase):
         self.assertIn("different model", error)
         self.assertEqual(self.snapshot(self.token)["stage"], "REVIEWER")
 
+    def test_reviewer_cannot_accept_a_changed_check_draft(self):
+        self.start()
+        reviewer = self.until_reviewer()
+        draft_path = reviewer["input"]["checkPath"]
+        draft = json.loads((self.workspace / draft_path).read_text(encoding="utf-8"))
+        draft["summary"] = "另一版检查结论"
+        self.write(draft_path, json.dumps(draft, ensure_ascii=False, indent=2) + "\n")
+        error = self.role("reviewer", "auditor", verdict="PASS", succeeds=False)
+        self.assertIn("Check draft changed", error)
+        self.assertEqual(self.snapshot(self.token)["stage"], "REVIEWER")
+        self.assertFalse((self.workspace / "3_runs/round_001/check.md").exists())
+
     def test_gate_block_can_be_rejected_and_processed(self):
         self.start()
         self.dispatch("step")
