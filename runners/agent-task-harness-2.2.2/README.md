@@ -27,4 +27,6 @@ If a decision is malformed or attempts an unsupported action, the adapter report
 
 Creating a review records the native output and the two review files' original hashes before writing. An interrupted operation can finish writing its prepared review. Consuming a decision also records the file contents it may change during approval or rejection. Recovery preserves later edits that differ from the recorded versions and reports an unconfirmed operation.
 
+Before a replay removes a release or a review archive, it verifies the existing output against the pending operation. Changes to the output, and partial releases without identifying metadata, require reconciliation before replay can proceed.
+
 The native seal records file contents. For candidates created with this adapter version, `artifactTreeSha` also records the directory layout, including empty directories, and filesystem-reported modes below the artifact root. The adapter checks both fingerprints before approval and on the released copy. Artifact paths must fit on one line in the native manifest. A release mismatch rolls back that release and restores the pending review. Approval rollback preserves the raw input. If rollback cannot finish, the scheduler keeps the approval operation unconfirmed for recovery with its original ID.

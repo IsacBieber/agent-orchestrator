@@ -298,7 +298,7 @@ class Adapter:
             if self.pending:
                 require(self.pending["signature"] == signature, "An unfinished operation must be replayed first")
                 if "consume" in self.pending:
-                    self.restore_consume()
+                    self.restore_consume(replaying=True)
             else:
                 self.pending = self.ledger["pending"] = {"signature": signature}
                 self.save()
@@ -776,6 +776,7 @@ class Adapter:
             "files": {str(file): (self.root / file).read_bytes().decode("utf-8") for file in files},
             "dirs": [history.as_posix()],
             "writes": {},
+            "nativeOutputs": {},
         }
         if release:
             self.check_local_paths("Native release path", RELEASES)
@@ -790,8 +791,12 @@ class Adapter:
 
     def record_consume_write(self, path, content):
         plan = self.pending["consume"]
-        name = str(path.relative_to(self.root))
+        relative = path.relative_to(self.root)
+        name = str(relative)
         if name not in plan["files"]:
+            if relative.name in ("meta.md", "outcome.md") and relative.parent.as_posix() in plan["dirs"]:
+                plan.setdefault("nativeOutputs", {})[relative.as_posix()] = text_sha(content)
+                self.save()
             return
         expected = None if content is None else text_sha(content)
         hashes = plan.setdefault("writes", {}).setdefault(name, [])
@@ -800,9 +805,36 @@ class Adapter:
                 f"Native transaction file changed before writing: {name}", exception=UnconfirmedOperation)
         if expected not in hashes:
             hashes.append(expected)
+            if content is None:
+                key = f"{plan['dirs'][0]}/decision.claimed.md"
+                plan.setdefault("nativeOutputs", {})[key] = current
             self.save()
 
-    def restore_consume(self):
+    def verify_consumed_directory(self, directory, plan):
+        outputs = plan["nativeOutputs"]
+        relative = directory.relative_to(self.root)
+        entries = {entry.name: entry for entry in directory.iterdir()}
+        message = f"Native transaction directory differs from the recorded operation: {relative}"
+        if relative.parent == RELEASES:
+            stage = relative if relative.name.endswith(".tmp") else relative.with_name(f"{relative.name}.tmp")
+            expected = outputs.get((stage / "meta.md").as_posix())
+            metadata = "meta.md.tmp" if "meta.md.tmp" in entries and relative == stage else "meta.md"
+            require(expected is not None and set(entries) == {"artifact", metadata}, message)
+            self.check_local_paths("Native release path", entries[metadata])
+            require(entries[metadata].is_file() and digest(entries[metadata]) == expected, message)
+            self.verify_release_artifact(relative / "artifact", self.previous)
+            return
+
+        claimed = outputs.get(f"{relative.as_posix()}/decision.claimed.md")
+        require(claimed is not None, message)
+        outcome = outputs.get(f"{relative.as_posix()}/outcome.md")
+        allowed = {"REVIEW.md": text_sha(plan["files"][str(REVIEW)]), "decision.claimed.md": claimed,
+                   "outcome.md": outcome, "outcome.md.tmp": outcome}
+        self.check_local_paths("Native history path", *entries.values())
+        for name, entry in entries.items():
+            require(allowed.get(name) is not None and entry.is_file() and digest(entry) == allowed[name], message)
+
+    def restore_consume(self, *, replaying=False):
         plan = self.pending["consume"]
         files = plan["files"].copy()
         if any(Path(name).parent == RELEASES for name in plan["dirs"]):
@@ -831,11 +863,16 @@ class Adapter:
             for name in files:
                 require(can_restore(name, digest_if_present(self.root / name)),
                         f"Native transaction file changed during recovery: {name}", exception=UnconfirmedOperation)
+            directories = []
             for name in plan["dirs"]:
                 path = self.root / name
                 require(path.resolve().is_relative_to(self.root), "Native transaction path escaped workspace")
                 if path.exists():
-                    shutil.rmtree(path)
+                    if replaying and "nativeOutputs" in plan:
+                        self.verify_consumed_directory(path, plan)
+                    directories.append(path)
+            for path in directories:
+                shutil.rmtree(path)
             for name, content in files.items():
                 file = self.root / name
                 current = digest_if_present(file)
@@ -850,7 +887,9 @@ class Adapter:
         release = result.get("release")
         require(isinstance(release, str) and release in self.pending["consume"]["dirs"]
                 and re.fullmatch(r"5_release/release_\d{3,}", release), "Native release path changed during approval")
-        artifact = Path(release) / "artifact"
+        self.verify_release_artifact(Path(release) / "artifact", state)
+
+    def verify_release_artifact(self, artifact, state):
         self.check_local_paths("Native release path", artifact)
         tree_sha = artifact_tree_sha(self.root / artifact)
         released_sha, _ = load_native(self.harness.script)["artifact_manifest"](self.root / artifact)

@@ -565,6 +565,22 @@ adapter(json.load(sys.stdin)).invoke('decide')
         self.assertEqual(decision_file.read_bytes(), updated_decision)
         self.assertTrue((release / "meta.md").is_file())
         decision_file.write_bytes(cleared_decision)
+
+        review_id = waiting["output"]["review"]["review_id"]
+        archive = self.workspace / "4_review/history" / review_id
+        for folder in (release, archive):
+            note = folder / "manual.md"
+            note.write_bytes(b"added independently after the interruption\n")
+            self.assertIn("ORCH_RUNNER_RESULT_UNKNOWN:", self.run_request("decide", request, succeeds=False))
+            self.assertEqual(note.read_bytes(), b"added independently after the interruption\n")
+            self.assertTrue((release / "meta.md").is_file())
+            note.unlink()
+        artifact = release / "artifact/成果.txt"
+        reviewed_artifact = artifact.read_bytes()
+        artifact.write_bytes(b"changed after publishing\n")
+        self.assertIn("ORCH_RUNNER_RESULT_UNKNOWN:", self.run_request("decide", request, succeeds=False))
+        self.assertEqual(artifact.read_bytes(), b"changed after publishing\n")
+        artifact.write_bytes(reviewed_artifact)
         raw = self.workspace / "1_input/raw.md"
         original = raw.read_bytes()
         ledger_path = self.workspace / ".agent-orchestrator/harness-2.2.2/state.json"
