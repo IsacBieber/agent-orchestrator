@@ -30,11 +30,11 @@ async function discover(settings) {
     health = await response.json();
   } catch { return; }
   if (health?.instanceId !== descriptor.instanceId) return;
-  if (health.status === 'starting') return { starting: true, descriptor };
-  if (health.status !== 'ready') return { stopping: true, descriptor };
   for (const key of settings.explicit) {
     if (descriptor.hashes?.[key] !== settings.hashes[key]) throw new Error(`Shared scheduler already running with different ${key}; stop it before changing execution settings`);
   }
+  if (health.status === 'starting') return { starting: true, descriptor };
+  if (health.status !== 'ready') return { stopping: true, descriptor };
   return { remote, descriptor };
 }
 

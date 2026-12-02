@@ -33,8 +33,8 @@ node bin/orch.mjs --root "D:/project" inbox
 - 后台进程意外退出后，下一次工具调用会重新启动并恢复已有状态。相同 operationId 可重放，但外部副作用仍需 Runner / executor 幂等。
 - 不会在传输失败后自动重发一个已经提交的工具调用，因为服务可能已经接受它。消息入口应提供稳定 messageId，再按原请求重投。
 - 当前运行配置不被后来连接的窗口静默覆盖。显式提供不同 runners / models / executor / 并发等参数会报配置冲突；没提供的设置则沿用已运行服务。使用 OpenCode 执行角色时，显式设置的 `OPENCODE_CONFIG_CONTENT` 也参与配置比对。
-- 改执行配置或升级宿主代码时，在同一个终端执行 `node bin/orch.mjs --root "D:/project" stop`。它停止接收新请求并等待当前可运行工作收尾；不是强制取消。等退出后，下一次工具调用会用新配置启动。
-- `stop` 可以停止已发布发现信息、仍在启动的服务。没有可发现的服务时返回 `running: false`。重启电脑后，再次打开客户端并调用工具时才会启动调度器。
+- 改执行配置或升级宿主代码时，执行 `node bin/orch.mjs --root "D:/project" stop`。返回 `running: true, stopping: true` 表示服务已在关闭。已派发的操作会继续结算。再次运行 `stop` 返回 `running: false` 后，下一次工具调用会用新配置启动。
+- `stop` 也能关闭本项目已发布发现信息、仍在启动的服务。重启电脑后，再次打开客户端并调用工具时才会启动调度器。
 
 ## 只停一个任务
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import fs, { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import fs, { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
@@ -277,6 +277,8 @@ test('the service does not report ready before the initial scheduler pass finish
 test('stop can shut down a service that has published discovery but is still starting', async t => {
   const config = await setup(t);
   const options = { ...config, token, serviceDirectory: path.join(config.root, 'services') };
+  const unrelatedRoot = path.join(config.root, 'other-project');
+  await mkdir(unrelatedRoot);
   const { file, launch } = await serviceSettings(options);
   const initialRead = Promise.withResolvers();
   const read = fs.readFile;
@@ -292,6 +294,7 @@ test('stop can shut down a service that has published discovery but is still sta
       if (error.code === 'ENOENT') return false;
       throw error;
     }));
+    await assert.rejects(stopAutoService({ ...options, root: unrelatedRoot }), /different root/);
     assert.deepEqual(await stopAutoService(options), { running: true, stopping: true });
     await assert.rejects(async () => {
       const contender = await acquireStoreLease(config.store);
