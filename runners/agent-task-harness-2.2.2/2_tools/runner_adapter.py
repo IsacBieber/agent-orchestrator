@@ -57,14 +57,18 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def require_artifact_tree(directory):
+def artifact_tree_sha(directory):
     require(directory.is_dir(), f"Missing artifact directory: {directory}")
+    entries = []
     for item in chain([directory], directory.rglob("*")):
         info = item.lstat()
         require(item.name.splitlines() == [item.name], f"Artifact path contains a line break: {str(item)!r}")
         require(not item.is_symlink() and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
                 and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)),
                 f"Artifact must contain regular files and directories: {item}")
+        if item != directory:
+            entries.append((item.relative_to(directory).as_posix(), stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode)))
+    return hashlib.sha256(json.dumps(sorted(entries)).encode("ascii")).hexdigest()
 
 
 def line(value):
@@ -448,6 +452,8 @@ class Adapter:
             role_input["evidenceIndexPath"] = f"{base}/evidence/index.md"
             role_input["evidenceIndexSha"] = state["evidenceSha"]
             role_input["artifactSha"] = state["artifactSha"]
+            if "artifactTreeSha" in state:
+                role_input["artifactTreeSha"] = state["artifactTreeSha"]
         self.emit(stage, "needs_role", state, role=role, role_input=role_input)
 
     def role_result(self, stage):
@@ -514,24 +520,29 @@ class Adapter:
                                             "checkSha": digest(folder / "check.md")})
 
     def seal(self, folder, state, *, write_manifest=False):
-        require_artifact_tree(folder / "artifact")
+        tree_sha = artifact_tree_sha(folder / "artifact")
         if write_manifest:
             self.check_local_paths("Harness evidence path", folder / "evidence/artifact.manifest")
-            return self.harness.mutate("seal", "--round", state["round"], "--write")
-        return self.harness.call("seal", "--round", state["round"])
+            seal = self.harness.mutate("seal", "--round", state["round"], "--write")
+        else:
+            seal = self.harness.call("seal", "--round", state["round"])
+        return {**seal, "tree_sha": tree_sha}
 
     def require_seal(self, folder, state):
         seal = self.seal(folder, state)
         require(seal["sealed"] and seal["artifact_sha"] == state["artifactSha"], "Sealed artifact changed")
+        require("artifactTreeSha" not in state or seal["tree_sha"] == state["artifactTreeSha"],
+                "Sealed artifact layout or mode changed")
 
     def work(self, folder, state, model, output):
         self.harness.call("admit", "--round", state["round"])
-        sha = self.seal(folder, state, write_manifest=True)["artifact_sha"]
+        seal = self.seal(folder, state, write_manifest=True)
+        sha, tree_sha = seal["artifact_sha"], seal["tree_sha"]
         report = folder / "work.md"
-        write(report, f"# Work\n\nmodel：{line(model)}\nartifact_sha：{sha}\n\n"
+        write(report, f"# Work\n\nmodel：{line(model)}\nartifact_sha：{sha}\nartifact_tree_sha：{tree_sha}\n\n"
               + quoted(output["summary"]) + "\n")
         state["frozen"] = {**state["frozen"], report.name: digest(report)}
-        state.update(artifactSha=sha, workModel=model)
+        state.update(artifactSha=sha, artifactTreeSha=tree_sha, workModel=model)
         self.ask("CHECK", state)
 
     def check(self, folder, state, model, output):
@@ -583,7 +594,9 @@ class Adapter:
         verdict = max((verdict, check["verdict"]), key=VERDICTS.index)
         evidence = self.harness.call("evidence", "--round", state["round"], "verify")
         require(evidence["index_sha"] == state["evidenceSha"], "Evidence index changed during review")
+        tree_field = f"artifact_tree_sha：{state['artifactTreeSha']}\n" if "artifactTreeSha" in state else ""
         write(folder / "check.md", f"# Check\n\nartifact_sha：{state['artifactSha']}\n"
+              f"{tree_field}"
               f"index_sha：{state['evidenceSha']}\n结论：{verdict}\n\n"
               f"## Check ({line(check['model'])})\n{quoted(check['summary'])}\n\n"
               f"## Reviewer ({line(model)})\n{quoted(output['summary'])}\n")
@@ -634,6 +647,8 @@ class Adapter:
             acceptance.update(evidenceIndexPath=f"{base}/evidence/index.md",
                               evidenceIndexSha=state["evidenceSha"],
                               artifactDir=f"{base}/artifact", artifactSha=state["artifactSha"])
+        if "artifactTreeSha" in state:
+            acceptance["artifactTreeSha"] = state["artifactTreeSha"]
         self.emit("WAIT_HUMAN", "awaiting_human", {**state, "review": review}, output={
             "review": review, "reviewPath": REVIEW.as_posix(), "decisionPath": DECISION.as_posix(),
             "reviewText": read(self.root / REVIEW),
@@ -676,15 +691,17 @@ class Adapter:
         for name, content in plan["files"].items():
             write(self.root / name, content)
 
-    def verify_release(self, result, artifact_sha):
+    def verify_release(self, result, state):
         release = result.get("release")
         require(isinstance(release, str) and release in self.pending["consume"]["dirs"]
                 and re.fullmatch(r"5_release/release_\d{3,}", release), "Native release path changed during approval")
         artifact = Path(release) / "artifact"
         self.check_local_paths("Native release path", artifact)
-        require_artifact_tree(self.root / artifact)
+        tree_sha = artifact_tree_sha(self.root / artifact)
         released_sha, _ = load_native(self.harness.script)["artifact_manifest"](self.root / artifact)
-        require(released_sha == artifact_sha, "Native release differs from the sealed artifact")
+        require(released_sha == state["artifactSha"], "Native release differs from the sealed artifact")
+        require("artifactTreeSha" not in state or tree_sha == state["artifactTreeSha"],
+                "Native release layout or mode differs from the sealed artifact")
 
     def decide(self):
         state = self.previous
@@ -715,7 +732,7 @@ class Adapter:
         result = self.harness.mutate("consume")
         require(result.get("consumed"), "Native decision was not consumed")
         if approve:
-            self.verify_release(result, state["artifactSha"])
+            self.verify_release(result, state)
             self.emit("APPROVE", "completed", state, output=result)
         else:
             raw = read(self.root / RAW)

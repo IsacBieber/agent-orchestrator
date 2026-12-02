@@ -114,6 +114,10 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(self.snapshot(started["opaqueToken"])["stage"], "INPUT_PROCESSING")
         snapshot = self.snapshot(waiting["opaqueToken"])
         self.assertIn("自动检查：PASS", snapshot["reviewText"])
+        tree_sha = snapshot["acceptance"]["artifactTreeSha"]
+        self.assertRegex(tree_sha, r"^[a-f0-9]{64}$")
+        check = (self.workspace / snapshot["acceptance"]["checkPath"]).read_text(encoding="utf-8")
+        self.assertIn(f"artifact_tree_sha：{tree_sha}", check)
         raw = (self.workspace / "1_input/raw.md").read_text(encoding="utf-8")
         self.assertEqual(raw.count("## Input 001"), 1)
         self.assertNotIn("\n## Input 123", raw)
@@ -206,6 +210,25 @@ class AdapterTest(unittest.TestCase):
         self.assertFalse((self.workspace / "5_release").exists())
         self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
 
+    def test_approval_rejects_a_changed_artifact_directory_layout(self):
+        self.start()
+        waiting = self.until_approval()
+        (self.workspace / "3_runs/round_001/artifact/new-empty-dir").mkdir()
+        error = self.dispatch("decide", decision={"action": "approve"}, succeeds=False)
+        self.assertIn("Sealed artifact layout or mode changed", error)
+        self.assertFalse((self.workspace / "5_release").exists())
+        self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes do not apply to Windows")
+    def test_approval_rejects_a_changed_artifact_file_mode(self):
+        self.start()
+        waiting = self.until_approval()
+        (self.workspace / "3_runs/round_001/artifact/成果.txt").chmod(0o755)
+        error = self.dispatch("decide", decision={"action": "approve"}, succeeds=False)
+        self.assertIn("Sealed artifact layout or mode changed", error)
+        self.assertFalse((self.workspace / "5_release").exists())
+        self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
+
     def test_approval_preserves_an_existing_release_staging_directory(self):
         self.start()
         waiting = self.until_approval()
@@ -233,7 +256,7 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(list(outside.iterdir()), [])
         self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
 
-    def test_approval_rejects_a_release_copy_with_different_bytes(self):
+    def test_approval_rejects_a_release_copy_with_different_contents_or_layout(self):
         self.start()
         waiting = self.until_approval()
         request = {
@@ -247,26 +270,35 @@ import runpy
 import sys
 
 replace = os.replace
+change = sys.argv.pop(1)
 
 def change_staged_copy(source, target):
     source = Path(source)
     if source.name == 'release_001.tmp':
-        (source / 'artifact' / 'unreviewed.txt').write_bytes(b'unreviewed')
+        if change == 'contents':
+            (source / 'artifact' / 'unreviewed.txt').write_bytes(b'unreviewed')
+        else:
+            (source / 'artifact' / 'unreviewed-dir').mkdir()
     return replace(source, target)
 
 os.replace = change_staged_copy
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name='__main__')
 """
-        proc = subprocess.run(
-            [sys.executable, "-X", "utf8", "-c", inject_changed_copy, str(self.script), "decide"],
-            cwd=self.workspace, input=json.dumps(request, ensure_ascii=False), encoding="utf-8",
-            capture_output=True, timeout=30, check=False,
-        )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("Native release differs from the sealed artifact", proc.stderr)
-        self.assertEqual(list((self.workspace / "5_release").iterdir()), [])
-        self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
+        for change, diagnostic in (
+            ("contents", "Native release differs from the sealed artifact"),
+            ("layout", "Native release layout or mode differs from the sealed artifact"),
+        ):
+            with self.subTest(change=change):
+                proc = subprocess.run(
+                    [sys.executable, "-X", "utf8", "-c", inject_changed_copy, change, str(self.script), "decide"],
+                    cwd=self.workspace, input=json.dumps(request, ensure_ascii=False), encoding="utf-8",
+                    capture_output=True, timeout=30, check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(diagnostic, proc.stderr)
+                self.assertEqual(list((self.workspace / "5_release").iterdir()), [])
+                self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
         self.assertEqual(self.run_request("decide", request)["output"]["release"], "5_release/release_001")
 
     def test_gate_rejects_raw_input_edits_after_the_round_snapshot(self):
