@@ -10,6 +10,7 @@ const exec = promisify(execFile);
 const runtimeDir = '.agent-orchestrator';
 const defaultBase = path.join(runtimeDir, 'workspaces');
 const gitOperationMarkers = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'];
+const gitObjectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
 function git(root, ...args) {
   return exec('git', ['-C', root, ...args], {
@@ -177,6 +178,9 @@ export class GitWorktreeManager {
       }
       await this.#requireClean(workspace.path);
       const head = (await git(workspace.path, 'rev-parse', 'HEAD')).stdout.trim();
+      if (journal && head !== journal.baseCommit && !(await this.#includesCommit(workspace.path, journal.baseCommit, head))) {
+        throw Object.assign(new Error('Integration workspace HEAD no longer includes the pinned base commit'), { code: 'INTEGRATION_CHANGED' });
+      }
       if (journal?.result) {
         if (head !== journal.result.commit) throw new Error('Integration workspace HEAD changed after preparation');
         return journal.result;
@@ -210,12 +214,15 @@ export class GitWorktreeManager {
   }
 
   /** Verify a recovered start still runs on the pinned integration or a descendant. */
-  verifyIntegration(id, { commit }) {
+  verifyIntegration(id, { commit, baseCommit }) {
     return this.#run(async () => {
       const workspace = await this.#workspace(id);
       if (!(await this.#isRegistered(workspace))) throw new Error(`No worktree for ticket ${id}`);
       if (!(await this.#includesCommit(workspace.path, commit))) {
         throw Object.assign(new Error('Consumer worktree HEAD no longer includes the pinned integration'), { code: 'INTEGRATION_CHANGED' });
+      }
+      if (baseCommit !== undefined && baseCommit !== commit && !(await this.#includesCommit(workspace.path, baseCommit, commit))) {
+        throw Object.assign(new Error('Pinned integration no longer includes its base commit'), { code: 'INTEGRATION_CHANGED' });
       }
     });
   }
@@ -239,8 +246,9 @@ export class GitWorktreeManager {
     }
   }
 
-  #includesCommit(workspace, commit) {
-    return git(workspace, 'merge-base', '--is-ancestor', commit, 'HEAD').then(() => true, error => {
+  #includesCommit(workspace, commit, descendant = 'HEAD') {
+    if (typeof commit !== 'string' || !gitObjectId.test(commit)) throw new Error('Invalid Git commit SHA');
+    return git(workspace, 'merge-base', '--is-ancestor', commit, descendant).then(() => true, error => {
       if (error.code === 1) return false;
       throw error;
     });
@@ -291,7 +299,7 @@ export class GitWorktreeManager {
   }
 
   async #verifyCommit(commit) {
-    if (typeof commit !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new Error('Invalid published commit SHA');
+    if (typeof commit !== 'string' || !gitObjectId.test(commit)) throw new Error('Invalid published commit SHA');
     await git(this.#root, 'cat-file', '-e', `${commit}^{commit}`);
   }
 

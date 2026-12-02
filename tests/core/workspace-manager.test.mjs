@@ -84,6 +84,41 @@ test('a conflicting Git merge restores the clean root and retains ticket changes
   assert.equal(await manager.remove('conflict'), true);
 });
 
+test('an incomplete integration journal requires the original Git base on replay', async t => {
+  const root = await repository(t);
+  const previous = git(root, 'rev-parse', 'HEAD');
+  const manager = new GitWorktreeManager(root);
+  const producer = await manager.create('producer');
+  await writeFile(path.join(producer.path, 'producer.txt'), 'published work');
+  git(producer.path, 'add', 'producer.txt');
+  git(producer.path, 'commit', '-m', 'producer work');
+  const sources = [await manager.captureCommit('producer', { operationId: 'publish' })];
+  await writeFile(path.join(root, 'baseline.txt'), 'new source baseline');
+  git(root, 'add', 'baseline.txt');
+  git(root, 'commit', '-m', 'update baseline');
+  const baseCommit = git(root, 'rev-parse', 'HEAD');
+  const consumer = await manager.create('consumer');
+  const operationId = 'integrate';
+  const journalDir = path.join(consumer.path, '.agent-orchestrator', 'integrations');
+  await mkdir(journalDir, { recursive: true });
+  const journalFile = path.join(journalDir, `${operationId}.json`);
+  const prepared = JSON.stringify({ ticketId: 'consumer', operationId, sources, baseCommit });
+  await writeFile(journalFile, prepared);
+
+  git(consumer.path, 'reset', '--keep', previous);
+  await assert.rejects(manager.integrate('consumer', { operationId, sources }), { code: 'INTEGRATION_CHANGED' });
+  assert.equal(git(consumer.path, 'rev-parse', 'HEAD'), previous);
+  assert.equal(await readFile(journalFile, 'utf8'), prepared);
+  git(consumer.path, 'reset', '--keep', baseCommit);
+  const result = await manager.integrate('consumer', { operationId, sources });
+  assert.equal(result.baseCommit, baseCommit);
+  git(consumer.path, 'merge-base', '--is-ancestor', baseCommit, result.commit);
+  git(consumer.path, 'merge-base', '--is-ancestor', sources[0].commit, result.commit);
+  await manager.verifyIntegration('consumer', result);
+  await assert.rejects(manager.verifyIntegration('consumer', { ...result, commit: sources[0].commit }),
+    { code: 'INTEGRATION_CHANGED' });
+});
+
 test('source merges and DAG integration preserve colliding ignored local files', async t => {
   const root = await repository(t);
   const relative = 'local-output.txt';

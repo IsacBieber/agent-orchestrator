@@ -114,7 +114,7 @@ node bin/orch.mjs --root "D:/project" goal examples/harness-artifact-goal.json
 - 生成合并提交时使用临时命令级身份 `Agent Orchestrator <orchestrator@localhost>`，关闭本次提交签名；不修改用户 git config。Git hooks 仍可能执行，不保证其外部副作用恰好一次。
 - 成功后 `ticket.integration` / SPI 和角色请求中的 `integration` 记录 operationId、baseCommit、集成 HEAD、生产者 ticketId 和精确 SHA。Runner 直到集成准备成功才启动；**Git 能合并不代表测试通过**，验证与发布仍由消费任务的 Harness / Runner 执行。
 - 冲突时中止当前 merge，保留此前成功集成的提交，消费者进入 `blocked` / attention，错误包含冲突文件。不会 hard reset、force checkout、改动 source HEAD 或删除生产者分支。如果中止失败，保留工作区并报告错误，不能冒称清理成功。
-- 出现 Git 进程/宿主在 merge 中途被强杀而留下 MERGE_HEAD 等异常状态时，恢复检查会阻塞并保留现场，不会擅自回滚不确定的工作。正常合并提交完成但 journal 结果尚未落盘的窗口则可以按祖先关系恢复，不生成重复 merge。
+- 出现 Git 进程/宿主在 merge 中途被强杀而留下 MERGE_HEAD 等异常状态时，恢复检查会阻塞并保留现场，不会擅自回滚不确定的工作。正常合并提交完成但 journal 结果尚未落盘时，只要当前 HEAD 仍包含原始 baseCommit，就可以按祖先关系恢复，不生成重复 merge。
 - 即使 `git status --porcelain` 为空，尚未结束的合并、cherry-pick、revert 或 rebase 也会阻塞新的 Git 交付。
 - 调度器为 Git 工作区命令显式选择仓库和 worktree。Git 命令、Runner 与角色子进程都清除父进程传入的仓库定位变量，避免从其他仓库的 Git hook 启动时选错工作区。
 - 集成已记录、但 `start` 还在等待重放时，Git worktree 的 HEAD 必须仍包含固定的集成提交。HEAD 在此提交基础上继续前进可以恢复。HEAD 已偏离这条历史时，消费者进入 `blocked` 并保留现场。
