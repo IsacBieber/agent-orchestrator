@@ -27,7 +27,7 @@ for (const tool of port.listTools()) {
 onUnload(() => port.close());
 ```
 
-这里的 `protocolVersion: 1` 是工具目录和原生端口的版本。MCP 会按协议握手，Runner 使用另一份 [SPI 1.0](SPI.md)。DeepSeek Harness 的 [原生适配](../hosts/dsh-bundle/README.md)可通过本地 overlay 或 profile bundle 加载。[Codex 项目配置](../hosts/codex-pack/README.md)和 [OpenCode V1/V2 配置](../hosts/opencode-pack/README.md)提供 stdio 模板。其他支持 stdio MCP 的宿主可以复用同一条 server 命令。
+这里的 `protocolVersion: 1` 是工具目录和原生端口的版本。MCP 会按协议握手，Runner 使用另一份 [SPI 1.0](SPI.md)。`port.close()` 会结束该客户端等待派工进展的请求，票据仍由调度器管理。DeepSeek Harness 的 [原生适配](../hosts/dsh-bundle/README.md)可通过本地 overlay 或 profile bundle 加载。[Codex 项目配置](../hosts/codex-pack/README.md)和 [OpenCode V1/V2 配置](../hosts/opencode-pack/README.md)提供 stdio 模板。其他支持 stdio MCP 的宿主可以复用同一条 server 命令。
 
 ## 从一句话到稳定回执
 

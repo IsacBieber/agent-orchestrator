@@ -7,6 +7,7 @@ import { createTools, orchestrationInstructions } from './tool-contract.mjs';
 export function createHostAdapter(options = {}) {
   let active;
   let closing;
+  const observers = new AbortController();
   const open = () => {
     if (closing) throw new Error('Orchestrator adapter is closing');
     return active ??= Promise.resolve().then(() => {
@@ -18,7 +19,14 @@ export function createHostAdapter(options = {}) {
       throw error;
     });
   };
-  const tools = createTools({ call: async (name, args, context) => (await open()).tools.get(name).execute(args, context) });
+  const tools = createTools({ call: async (name, args, context) => {
+    if (name === 'orch_wait_dispatch') {
+      const signal = context?.signal ? AbortSignal.any([context.signal, observers.signal]) : observers.signal;
+      signal.throwIfAborted();
+      context = { ...context, signal };
+    }
+    return (await open()).tools.get(name).execute(args, context);
+  } });
   return {
     protocolVersion: 1,
     instructions: orchestrationInstructions,
@@ -30,10 +38,11 @@ export function createHostAdapter(options = {}) {
       return tool.execute(args, context);
     },
     close() {
-      return closing ??= (async () => {
+      return closing ??= Promise.resolve().then(async () => {
+        observers.abort(new Error('Orchestrator adapter is closing'));
         const { host } = await active?.catch(() => undefined) ?? {};
         await host?.close();
-      })();
+      });
     },
   };
 }

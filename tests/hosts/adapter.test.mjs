@@ -4,6 +4,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createHostAdapter } from 'agent-orchestrator/host';
@@ -64,6 +65,35 @@ test('the CLI rejects corrupt task JSON before queueing anything', async t => {
   stdin.child.stdin.end(plan);
   await assert.rejects(stdin, /Invalid UTF-8/);
   await assert.rejects(readFile(store), { code: 'ENOENT' });
+});
+
+test('closing a native adapter releases active dispatch observers and retains their tickets', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'orch-observer-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const options = { standalone: true, root, store: path.join(root, 'state.json'), runners: runner, autoPump: false, url: '' };
+  const native = createHostAdapter(options);
+  t.after(() => native.close());
+  const requestId = 'still-queued';
+  const receipt = await native.call('orch_dispatch', { requestId, runnerId: 'simple-v3-mock',
+    tasks: [{ id: 'work', prompt: 'keep the ticket' }] });
+  const caller = new AbortController();
+  const waiting = native.call('orch_wait_dispatch', { requestId, timeoutMs: 15_000 }, { signal: caller.signal })
+    .catch(error => error);
+  const closing = native.close();
+  try {
+    const result = await Promise.race([waiting, delay(750, undefined, { ref: false })]);
+    assert.match(result?.message ?? '', /adapter is closing/i);
+    await closing;
+  } finally {
+    caller.abort();
+    await closing;
+  }
+  const reopened = createHostAdapter(options);
+  try {
+    const snapshot = await reopened.call('orch_status', { requestId });
+    assert.equal(snapshot.tasks.work.id, receipt.ticketIds.work);
+    assert.equal(snapshot.tasks.work.status, 'queued');
+  } finally { await reopened.close(); }
 });
 
 test('an independent host can use the same public catalog through Node and a JSON subprocess', async t => {
