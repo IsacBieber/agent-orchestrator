@@ -96,6 +96,15 @@ test('failed mutations keep the previous snapshot and allow later writes', async
   assert.equal(await readFile(file, 'utf8'), before);
   await store.update(state => { state.turn++; });
   assert.equal((await store.read()).turn, 2);
+
+  const corrupt = Buffer.concat([
+    Buffer.from('{"version":1,"turn":2,"tickets":{"a":{"prompt":"'), Buffer.from([0xff]), Buffer.from('"}}}'),
+  ]);
+  await writeFile(file, corrupt);
+  await assert.rejects(store.read(), /UTF-8/);
+  await assert.rejects(store.update(state => { state.turn++; }), /UTF-8/);
+  assert.deepEqual(await readFile(file), corrupt);
+
   await writeFile(file, '{"version":999}');
   await assert.rejects(store.read(), /Unsupported store version/);
 });

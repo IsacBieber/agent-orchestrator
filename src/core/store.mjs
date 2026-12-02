@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -35,12 +36,13 @@ export class AtomicFileStore {
   async read() {
     let content;
     try {
-      content = await readFile(this.#file, 'utf8');
+      content = await readFile(this.#file);
     } catch (error) {
       if (error.code === 'ENOENT') return emptyState();
       throw error;
     }
-    const state = JSON.parse(content);
+    if (!isUtf8(content)) throw new Error('Scheduler state contains invalid UTF-8');
+    const state = JSON.parse(content.toString('utf8'));
     if (![1, 2, 3, 4, 5, 6, 7, 8, 9].includes(state?.version)) throw new Error('Unsupported store version');
     if (this.#sourceRoot && state.sourceRoot !== undefined && path.relative(this.#sourceRoot, state.sourceRoot) !== '') {
       throw Object.assign(new Error(`Store belongs to a different source project: ${state.sourceRoot}`), { code: 'STORE_SOURCE_CHANGED' });
