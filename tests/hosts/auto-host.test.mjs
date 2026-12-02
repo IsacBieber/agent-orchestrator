@@ -101,6 +101,45 @@ test('an existing manually started service is discovered, not duplicated or reco
   assert.equal((await fetch(service.url + '/health', { headers: { Authorization: `Bearer ${service.token}` } })).status, 200);
 });
 
+test('local tools, discovery and shutdown stay on loopback when Node enables an HTTP proxy', { timeout: 15_000 }, async t => {
+  if (!process.allowedNodeEnvironmentFlags.has('--use-env-proxy')) return t.skip('Node has no environment proxy support');
+  const { options, settings } = await setup(t);
+  let proxied = 0;
+  const proxy = http.createServer((request, response) => {
+    proxied++;
+    request.resume();
+    response.writeHead(502, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ error: 'request reached proxy fixture' }));
+  });
+  proxy.on('connect', (_request, socket) => {
+    proxied++;
+    socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+  });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => proxy.close(resolve)));
+  const service = await startLocalService(options);
+  try {
+    const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
+    const proxyKeys = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !proxyKeys.has(key.toUpperCase())));
+    Object.assign(env, { NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: '',
+      ORCH_SERVICE_DIRECTORY: options.serviceDirectory, ORCH_SERVICE_URL: '', ORCH_SERVICE_TOKEN: service.token });
+    const run = async (...args) => JSON.parse((await exec(process.execPath, [cli, ...args], {
+      windowsHide: true, timeout: 5000, env,
+    })).stdout);
+    const direct = await run('--connect', service.url, 'status').catch(error => error);
+    assert.equal(proxied, 0);
+    assert.deepEqual(direct, { tickets: [], goals: [] });
+    assert.deepEqual(await run('--root', options.root, 'status'), { tickets: [], goals: [] });
+    assert.equal((await readDescriptor(settings.file)).instanceId, service.instanceId);
+    assert.deepEqual(await run('--root', options.root, 'stop'), { running: true, stopping: true });
+    await service.closed;
+    assert.equal(proxied, 0);
+  } finally {
+    await service.close();
+  }
+});
+
 test('a client waits for a known starting scheduler without launching a second worker', async t => {
   const { options, settings } = await setup(t);
   const instanceId = 'starting-test-scheduler';

@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createRemoteHost } from './local-service.mjs';
 import { readDescriptor, serviceSettings } from './service-discovery.mjs';
+import { createServiceRequest } from './service-transport.mjs';
 import { acquireStoreLease } from '../src/core/store-lease.mjs';
 
 const startupTimeoutMs = 30_000;
@@ -16,26 +17,25 @@ async function discover(settings) {
       await lease.release();
       return; // A crashed shutdown left stale discovery; the OS lease is authoritative.
     } catch (error) {
-      if (error.code === 'STORE_BUSY') return { stopping: true, descriptor };
+      if (error.code === 'STORE_BUSY') return { stopping: true };
       throw error;
     }
   }
-  let remote;
-  try { remote = createRemoteHost(descriptor); } catch { return; }
+  let request;
+  try { request = createServiceRequest(descriptor); } catch { return; }
   let health;
   try {
-    const response = await fetch(new URL('/health', descriptor.url), { redirect: 'error', signal: AbortSignal.timeout(1500),
-      headers: { Authorization: `Bearer ${descriptor.token}` } });
+    const response = await request('/health', { signal: AbortSignal.timeout(1500) });
     if (!response.ok) return;
-    health = await response.json();
+    health = response.json();
   } catch { return; }
   if (health?.instanceId !== descriptor.instanceId) return;
   for (const key of settings.explicit) {
     if (descriptor.hashes?.[key] !== settings.hashes[key]) throw new Error(`Shared scheduler already running with different ${key}; stop it before changing execution settings`);
   }
-  if (health.status === 'starting') return { starting: true, descriptor };
-  if (health.status !== 'ready') return { stopping: true, descriptor };
-  return { remote, descriptor };
+  if (health.status === 'starting') return { starting: true, request };
+  if (health.status !== 'ready') return { stopping: true };
+  return { remote: createRemoteHost(descriptor), request };
 }
 
 async function findAvailable(settings, deadline = performance.now() + startupTimeoutMs) {
@@ -115,11 +115,8 @@ export async function stopAutoService(options = {}) {
   const found = await discover(settings);
   if (!found) return { running: false };
   if (found.stopping) return { running: true, stopping: true };
-  const response = await fetch(new URL('/shutdown', found.descriptor.url), {
-    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
-    headers: { Authorization: `Bearer ${found.descriptor.token}` },
-  });
+  const response = await found.request('/shutdown', { method: 'POST', signal: AbortSignal.timeout(5000) });
   if (!response.ok) throw new Error(`Scheduler stop failed (${response.status})`);
-  await response.json();
+  response.json();
   return { running: true, stopping: true };
 }

@@ -45,7 +45,7 @@ node bin/orch.mjs --root "D:/project" inbox
 发现文件默认位于用户主目录的 `.agent-orchestrator/services/<store-hash>.json`，不放在项目仓库。`ORCH_SERVICE_DIRECTORY` 可为受控环境指定另外的**私有**目录；所有共享客户端与服务应使用同一目录。发现身份基于规范化后的 store 路径，包含随机实例 ID、loopback 地址、token、PID 和配置哈希；PID 只作诊断，不用于自动杀进程或抢锁。
 
 - 文件使用原子替换，Unix 下以 `0600` 创建，目录以 `0700` 创建；Windows 沿用用户目录的 ACL，不能把发现目录放进共享可读位置。
-- 服务只监听 `127.0.0.1`，每次请求都要 Bearer token；拒绝 Origin，不开放 CORS。自动发现只省掉人工搬运，不会移除认证。
+- 服务只监听 `127.0.0.1`，每次请求都要 Bearer token。发现、工具调用和关闭均通过 loopback 直连。服务拒绝 Origin，且未开启 CORS。
 - 客户端先验证实例身份，再调用工具。旧进程遗留的发现文件不会被当作锁；只有新进程实际拿到 OS lease 后才会替换它。
 - 发现文件含凭据，不要提交到 Git、分享给其他用户或放在公共同步目录。它不是抵御同用户恶意程序的沙箱。
 - 自动模式不支持跨进程传递 JS `roleExecutor` 函数。嵌入程序可继续用 `createHost({ roleExecutor })`；共享后台模式要用真实 roleCommand 或 OpenCode 进程执行器。

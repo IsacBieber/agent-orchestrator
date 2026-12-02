@@ -4,11 +4,11 @@ import http from 'node:http';
 import { parseJson, stringifyJson } from '../src/read-json.mjs';
 import { createHost } from './host-runtime.mjs';
 import { serviceSettings, writeDescriptor, removeDescriptor } from './service-discovery.mjs';
+import { createServiceRequest, headerToken } from './service-transport.mjs';
 import { createTools } from './tool-contract.mjs';
 
 const maxBody = 1024 * 1024;
 const digest = text => createHash('sha256').update(text).digest();
-const headerToken = value => typeof value === 'string' && !/[\s\x00-\x1f\x7f\u0100-\uffff]/.test(value);
 
 /** Authenticated loopback-only service. It owns the engine; clients never open its store. */
 export async function startLocalService({ port = 0, token = randomBytes(32).toString('hex'), projectConfig, ...options } = {}) {
@@ -164,23 +164,16 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
 }
 
 /** A remote host has the same tool definitions but no engine, workspace or store. */
-export function createRemoteHost({ url, token }) {
-  const endpoint = new URL(url);
-  if (endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' || endpoint.username || endpoint.password ||
-      endpoint.pathname !== '/' || endpoint.search || endpoint.hash) {
-    throw new Error('Service URL must be http://127.0.0.1:PORT without a path or credentials');
-  }
-  if (typeof token !== 'string' || !token) throw new Error('Set ORCH_SERVICE_TOKEN or --token to connect');
-  if (!headerToken(token)) throw new TypeError('Service token contains characters invalid in an HTTP authorization header');
+export function createRemoteHost(connection) {
+  const request = createServiceRequest(connection);
   return {
     async call(name, args, { signal } = {}) {
       const timeout = AbortSignal.timeout(660_000);
-      const response = await fetch(new URL('/tools/call', endpoint), {
-        method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      const response = await request('/tools/call', {
+        method: 'POST', signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
         body: stringifyJson({ name, arguments: args }),
       });
-      const body = await response.json();
+      const body = response.json();
       if (!response.ok) throw new Error(body.error ?? `Service returned ${response.status}`);
       return body.result;
     },
