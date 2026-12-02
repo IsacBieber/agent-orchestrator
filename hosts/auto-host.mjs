@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createRemoteHost } from './local-service.mjs';
@@ -70,6 +71,18 @@ function launch(options) {
   });
 }
 
+async function waitForConnection(connection, signal) {
+  if (!signal) return connection;
+  const canceled = Promise.withResolvers();
+  const listener = addAbortListener(signal, () => canceled.reject(signal.reason));
+  try {
+    // Discovery is shared by callers. Cancellation only interrupts this caller's wait.
+    return await Promise.race([connection, canceled.promise]);
+  } finally {
+    listener[Symbol.dispose]();
+  }
+}
+
 /** One-window entry: discover or start a single detached scheduler, then use its tools. */
 export async function createAutoHost(options = {}) {
   const url = options.url ?? process.env.ORCH_SERVICE_URL;
@@ -100,8 +113,9 @@ export async function createAutoHost(options = {}) {
   return {
     async call(name, args, context) {
       if (closed) throw new Error('Host is closing');
-      context?.signal?.throwIfAborted();
-      const remote = await connect();
+      const signal = context?.signal;
+      signal?.throwIfAborted();
+      const remote = await waitForConnection(connect(), signal);
       // Never retry a submitted call: delivery may have succeeded even if the connection failed.
       return remote.call(name, args, context);
     },

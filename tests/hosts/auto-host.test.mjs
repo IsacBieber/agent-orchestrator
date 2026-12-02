@@ -143,13 +143,18 @@ test('local tools, discovery and shutdown stay on loopback when Node enables an 
 test('a client waits for a known starting scheduler without launching a second worker', async t => {
   const { options, settings } = await setup(t);
   const instanceId = 'starting-test-scheduler';
-  let checked = false;
+  const healthChecked = Promise.withResolvers();
+  let ready = false;
+  let calls = 0;
   const server = http.createServer((request, response) => {
     request.resume();
     if (request.url === '/health') {
-      response.end(JSON.stringify({ instanceId, status: checked ? 'ready' : 'starting' }));
-      checked = true;
-    } else response.end(JSON.stringify({ result: { ready: true } }));
+      response.end(JSON.stringify({ instanceId, status: ready ? 'ready' : 'starting' }));
+      healthChecked.resolve();
+    } else {
+      calls++;
+      response.end(JSON.stringify({ result: { ready: true } }));
+    }
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const host = await createAutoHost(options);
@@ -158,8 +163,19 @@ test('a client waits for a known starting scheduler without launching a second w
       url: `http://127.0.0.1:${server.address().port}`, token: 'local-fixture', hashes: settings.hashes });
     t.mock.method(childProcess, 'spawn', () => { throw new Error('A second worker was launched'); });
     syncBuiltinESMExports();
-    assert.deepEqual(await host.call('orch_status', {}), { ready: true });
+    const controller = new AbortController();
+    const canceled = host.call('orch_status', {}, { signal: controller.signal }).catch(error => error);
+    const continuing = host.call('orch_status', {});
+    const continuingResult = continuing.catch(error => error);
+    await healthChecked.promise;
+    const reason = new Error('caller canceled');
+    controller.abort(reason);
+    assert.equal(await Promise.race([canceled, delay(750, 'still waiting for startup', { ref: false })]), reason);
+    ready = true;
+    assert.deepEqual(await continuingResult, { ready: true });
+    assert.equal(calls, 1);
   } finally {
+    ready = true;
     t.mock.restoreAll();
     syncBuiltinESMExports();
     await host.close();
