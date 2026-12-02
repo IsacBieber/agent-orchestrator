@@ -54,93 +54,116 @@ export async function serveMcp(host, { input = process.stdin, output = process.s
   let writeError;
   let phase = 'new';
   let protocolVersion;
+  const stopWaiting = () => {
+    for (const wait of dispatchWaits.values()) wait.abort();
+  };
+  const onOutputError = error => {
+    if (writeError) return;
+    writeError = error;
+    stopWaiting();
+    input.destroy?.();
+  };
   const send = (id, body) => new Promise((resolve, reject) => {
     output.write(JSON.stringify({ jsonrpc: '2.0', id, ...body }) + '\n', 'utf8',
-      error => error ? reject(error) : resolve());
+      error => {
+        if (error) {
+          onOutputError(error);
+          reject(error);
+        } else resolve();
+      });
   });
   const fail = (id, code, message) => send(id, { error: { code, message } });
-  for await (const bytes of messageLines(input)) {
-    if (bytes === undefined) {
-      await fail(null, -32600, 'Message exceeds the 1 MiB input limit');
-      continue;
-    }
-    if (!isUtf8(bytes)) {
-      await fail(null, -32700, 'Invalid UTF-8');
-      continue;
-    }
-    const line = bytes.toString('utf8');
-    if (!line.trim()) continue;
-    let request;
-    try {
-      request = JSON.parse(line);
-    } catch {
-      await fail(null, -32700, 'Parse error');
-      continue;
-    }
-    const id = request?.id;
-    if (!object(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string' ||
-        (id !== undefined && id !== null && !['string', 'number'].includes(typeof id))) {
-      await fail(null, -32600, 'Invalid Request');
-      continue;
-    }
-    const { method, params } = request;
-    if (id === undefined) {
-      if (method === 'notifications/initialized' && phase === 'initializing') phase = 'ready';
-      else if (method === 'notifications/cancelled') dispatchWaits.get(params?.requestId)?.abort();
-      continue;
-    }
-    if (method === 'initialize') {
-      if (phase !== 'new' || typeof params?.protocolVersion !== 'string') {
-        await fail(id, -32602, 'Invalid initialize request');
+  output.on('error', onOutputError);
+  try {
+    for await (const bytes of messageLines(input)) {
+      if (writeError) break;
+      if (bytes === undefined) {
+        await fail(null, -32600, 'Message exceeds the 1 MiB input limit');
         continue;
       }
-      phase = 'initializing';
-      protocolVersion = protocolVersions.includes(params.protocolVersion) ? params.protocolVersion : protocolVersions[0];
-      await send(id, { result: {
-        protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'agent-orchestrator', version: '0.1.0' },
-        instructions: orchestrationInstructions,
-      } });
-    } else if (method === 'ping') {
-      await send(id, { result: {} });
-    } else if (phase !== 'ready') {
-      await fail(id, -32002, 'Server is awaiting initialization');
-    } else if (method === 'tools/list') {
-      const descriptions = [...tools.values()].map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
-      await send(id, { result: { tools: descriptions } });
-    } else if (method === 'tools/call') {
-      const tool = tools.get(params?.name);
-      if (!tool || (params.arguments !== undefined && !object(params.arguments))) {
-        await fail(id, -32602, 'Unknown tool or invalid arguments');
+      if (!isUtf8(bytes)) {
+        await fail(null, -32700, 'Invalid UTF-8');
         continue;
       }
-      const wait = tool.name === 'orch_wait_dispatch' ? new AbortController() : undefined;
-      if (wait) dispatchWaits.set(id, wait);
-      const respond = async () => {
-        let result;
-        try {
-          const value = await tool.execute(params.arguments, { signal: wait?.signal });
-          result = { content: [{ type: 'text', text: JSON.stringify(value) }] };
-          if (protocolVersion >= '2025-06-18') result.structuredContent = value;
-        } catch (error) {
-          result = { content: [{ type: 'text', text: error.message }], isError: true };
+      const line = bytes.toString('utf8');
+      if (!line.trim()) continue;
+      let request;
+      try {
+        request = JSON.parse(line);
+      } catch {
+        await fail(null, -32700, 'Parse error');
+        continue;
+      }
+      const id = request?.id;
+      if (!object(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string' ||
+          (id !== undefined && id !== null && !['string', 'number'].includes(typeof id))) {
+        await fail(null, -32600, 'Invalid Request');
+        continue;
+      }
+      const { method, params } = request;
+      if (id === undefined) {
+        if (method === 'notifications/initialized' && phase === 'initializing') phase = 'ready';
+        else if (method === 'notifications/cancelled') dispatchWaits.get(params?.requestId)?.abort();
+        continue;
+      }
+      if (method === 'initialize') {
+        if (phase !== 'new' || typeof params?.protocolVersion !== 'string') {
+          await fail(id, -32602, 'Invalid initialize request');
+          continue;
         }
-        if (!wait?.signal.aborted) await send(id, { result });
-      };
-      const canWaitInBackground = wait !== undefined || tool.name === 'orch_checkpoint' ||
-        (tool.name === 'orch_pump' && params.arguments?.wait === true);
-      if (canWaitInBackground) {
-        // Keep the connection responsive to controls while long operations settle.
-        const pending = respond().catch(error => { writeError ??= error; }).finally(() => {
-          pendingCalls.delete(pending);
-          if (wait && dispatchWaits.get(id) === wait) dispatchWaits.delete(id);
-        });
-        pendingCalls.add(pending);
-      } else await respond();
-    } else {
-      await fail(id, -32601, 'Method not found');
+        phase = 'initializing';
+        protocolVersion = protocolVersions.includes(params.protocolVersion) ? params.protocolVersion : protocolVersions[0];
+        await send(id, { result: {
+          protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'agent-orchestrator', version: '0.1.0' },
+          instructions: orchestrationInstructions,
+        } });
+      } else if (method === 'ping') {
+        await send(id, { result: {} });
+      } else if (phase !== 'ready') {
+        await fail(id, -32002, 'Server is awaiting initialization');
+      } else if (method === 'tools/list') {
+        const descriptions = [...tools.values()].map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+        await send(id, { result: { tools: descriptions } });
+      } else if (method === 'tools/call') {
+        const tool = tools.get(params?.name);
+        if (!tool || (params.arguments !== undefined && !object(params.arguments))) {
+          await fail(id, -32602, 'Unknown tool or invalid arguments');
+          continue;
+        }
+        const wait = tool.name === 'orch_wait_dispatch' ? new AbortController() : undefined;
+        if (wait) dispatchWaits.set(id, wait);
+        const respond = async () => {
+          let result;
+          try {
+            const value = await tool.execute(params.arguments, { signal: wait?.signal });
+            result = { content: [{ type: 'text', text: JSON.stringify(value) }] };
+            if (protocolVersion >= '2025-06-18') result.structuredContent = value;
+          } catch (error) {
+            result = { content: [{ type: 'text', text: error.message }], isError: true };
+          }
+          if (!writeError && !wait?.signal.aborted) await send(id, { result });
+        };
+        const canWaitInBackground = wait !== undefined || tool.name === 'orch_checkpoint' ||
+          (tool.name === 'orch_pump' && params.arguments?.wait === true);
+        if (canWaitInBackground) {
+          // Keep the connection responsive to controls while long operations settle.
+          const pending = respond().catch(onOutputError).finally(() => {
+            pendingCalls.delete(pending);
+            if (wait && dispatchWaits.get(id) === wait) dispatchWaits.delete(id);
+          });
+          pendingCalls.add(pending);
+        } else await respond();
+      } else {
+        await fail(id, -32601, 'Method not found');
+      }
     }
+  } catch (error) {
+    stopWaiting();
+    throw writeError ?? error;
+  } finally {
+    await Promise.all(pendingCalls);
+    output.off('error', onOutputError);
   }
-  await Promise.all(pendingCalls);
   if (writeError) throw writeError;
 }
 

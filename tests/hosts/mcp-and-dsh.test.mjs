@@ -5,7 +5,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promi
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
-import { PassThrough, Readable } from 'node:stream';
+import { PassThrough, Readable, Writable } from 'node:stream';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -108,6 +108,40 @@ test('cancelling an MCP dispatch wait releases it without cancelling a ticket or
     await serving;
     reader.close();
   }
+});
+
+test('an MCP output failure releases observers and lets a durable call finish', { timeout: 3000 }, async () => {
+  const input = new PassThrough();
+  const brokenPipe = new Error('simulated broken pipe');
+  const output = new Writable({ write(bytes, _encoding, callback) {
+    callback(JSON.parse(bytes).id === 4 ? brokenPipe : undefined);
+  } });
+  const stopped = Promise.withResolvers();
+  const checkpoint = Promise.withResolvers();
+  const serving = serveMcp({ call(name, _args, { signal } = {}) {
+    if (name === 'orch_checkpoint') return checkpoint.promise;
+    signal.addEventListener('abort', () => stopped.resolve({ cancelled: true }), { once: true });
+    return stopped.promise;
+  } }, { input, output });
+  let settled = false;
+  const failure = assert.rejects(serving.finally(() => { settled = true; }), error => error === brokenPipe);
+  const send = (method, id, params) => input.write(JSON.stringify({ jsonrpc: '2.0', method, id, params }) + '\n');
+  try {
+    send('initialize', 1, { protocolVersion: '2025-11-25' });
+    send('notifications/initialized');
+    send('tools/call', 2, { name: 'orch_wait_dispatch', arguments: { requestId: 'existing-dispatch' } });
+    send('tools/call', 3, { name: 'orch_checkpoint', arguments: { ticketId: 'waiting' } });
+    send('ping', 4);
+    assert.deepEqual(await Promise.race([stopped.promise, delay(500, null, { ref: false })]), { cancelled: true });
+    assert.equal(input.destroyed, true);
+    assert.equal(settled, false);
+  } finally {
+    input.destroy();
+    stopped.resolve({ timedOut: true });
+    checkpoint.resolve({ ok: true });
+    await failure;
+  }
+  assert.equal(output.listenerCount('error'), 0);
 });
 
 test('an oversized MCP line is discarded and the following request is still parsed', async () => {
