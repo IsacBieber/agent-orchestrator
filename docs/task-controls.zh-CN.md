@@ -33,6 +33,8 @@ operation 在发给 Runner 或模型前持久化。重启后，Runner SPI 操作
 
 如果 Runner 调用超时，票据保留原操作。派工里程碑报告 `runner_result_unknown`，状态和收件箱提供 `runnerTimeout`。调度器等待用户 `resume` 或 `cancel`，重启也会保留这个等待状态。恢复使用原 `operationId` 和请求，沿用已计的操作预算。取消会记录该操作结果未确认。
 
+原 Runner 配置缺失或变更时，`cancel` 可以就地结束等待恢复的操作。`cancellation` 保留原 `operationId` 并记录 `settledAs: runner_binding_changed`。已排队的取消在重启后同样会结算。
+
 - 不强杀模型进程或进程树，不回滚已发生的文件写入、提交、远端操作或业务发布。一次 operation 可以包含工作区准备、Runner 调用和宿主产物处理；取消不是逐条 OS 命令的中断器。
 - 实际状态仍是 Runner 的 queued/running/needs_role/awaiting_human 等；暂停是独立的调度控制，不伪造 Runner 检查点。inbox 用 `control: pausing / paused / cancelling` 区分请求和生效，最终取消用 `status: cancelled`。
 - 收到取消后不会再派发新 operation。Runner 的当前返回值、opaque token 和错误仍保留；`cancellation` 记录请求、生效时间和当前 operation 的 `settledAs`。即使 settledAs 是 completed，也不能宣称此前没有执行或没有副作用。

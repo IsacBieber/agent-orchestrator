@@ -95,6 +95,7 @@ function cancelAtBoundary(state, ticket, operation, settledAs) {
     ...(operation ? { operationId: operation.id, operationKind: operation.kind, settledAs } : {}),
   };
   ticket.cancelledInputs = takePendingInputs(state, ticket, operation, 'cancelled');
+  delete ticket.operation;
   delete ticket.pause;
   delete ticket.cancelRequest;
   delete ticket.runnerBindingIssue;
@@ -112,7 +113,6 @@ function hasPendingRoleRecovery(ticket) {
 
 function cancelUncertainRole(state, ticket) {
   const { operation, uncertainRole } = ticket;
-  delete ticket.operation;
   delete ticket.uncertainRole;
   delete ticket.roleRequest;
   cancelAtBoundary(state, ticket, operation, 'operation_unknown');
@@ -121,7 +121,6 @@ function cancelUncertainRole(state, ticket) {
 
 function cancelTimedOutRunner(state, ticket) {
   const { operation, runnerTimeout } = ticket;
-  delete ticket.operation;
   delete ticket.runnerTimeout;
   cancelAtBoundary(state, ticket, operation, 'runner_result_unknown');
   ticket.cancellation.runnerTimeout = runnerTimeout;
@@ -646,7 +645,9 @@ export class OrchestratorEngine {
         ticket.cancelRequest = { requestedAt: now, ...(reason === undefined ? {} : { reason }) };
         if (ticket.runnerTimeout) cancelTimedOutRunner(state, ticket);
         else if (hasPendingRoleRecovery(ticket)) cancelUncertainRole(state, ticket);
-        else if (ticket.operation) {
+        else if (ticket.operation && ticket.runnerBinding && ticket.runnerBinding !== this.#registry.binding?.(ticket.runnerId)) {
+          cancelAtBoundary(state, ticket, ticket.operation, 'runner_binding_changed');
+        } else if (ticket.operation) {
           addNotice(state, ticket.id, { code: 'CANCEL_REQUESTED', quiet: false, message: 'Cancellation requested; the dispatched operation may still have side effects before settling' });
         } else cancelAtBoundary(state, ticket);
       }
@@ -816,7 +817,10 @@ export class OrchestratorEngine {
         if (!kind) continue;
         const binding = this.#registry.binding?.(ticket.runnerId);
         if (ticket.runnerBinding && ticket.runnerBinding !== binding) {
-          if (!ticket.runnerBindingIssue) {
+          if (ticket.cancelRequest) {
+            cancelAtBoundary(state, ticket, ticket.operation, 'runner_binding_changed');
+            transitions++;
+          } else if (!ticket.runnerBindingIssue) {
             const message = runnerBindingMessage(ticket.runnerId);
             ticket.runnerBindingIssue = { detectedAt: new Date().toISOString(), message };
             addNotice(state, ticket.id, { code: 'RUNNER_BINDING_CHANGED', message, quiet: false });

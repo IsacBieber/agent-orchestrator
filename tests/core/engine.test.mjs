@@ -755,6 +755,45 @@ console.log(JSON.stringify(process.argv[2] === 'checkpoint'
   assert.equal((await calls(id)).at(-1).request.operationId, 'prepared-decision');
 });
 
+test('an interrupted Runner operation can be cancelled when its original binding is gone', async t => {
+  const { engine, store, config, calls } = await setup(t);
+  const requestId = 'cancel-after-runner-removal';
+  const { ticketIds: { review, dependent, cancelPending } } = await engine.dispatchMessage({ requestId, runnerId: 'test-runner', tasks: [
+    { id: 'review', prompt: 'pause' },
+    { id: 'dependent', prompt: 'needs review', dependsOn: ['review'] },
+    { id: 'cancelPending', prompt: 'pause' },
+  ] });
+  await engine.waitForIdle();
+  const decision = { action: 'approve' };
+  const operation = { kind: 'decide', id: 'interrupted-decision', decision };
+  await store.update(state => {
+    state.tickets[review].operation = operation;
+    state.tickets[cancelPending].operation = { ...operation, id: 'other-interrupted-decision' };
+  });
+  await engine.controlTask({ ticketId: cancelPending, action: 'cancel' });
+
+  const missingRunner = new OrchestratorEngine({ ...config, registry: await RunnerRegistry.discover([]) });
+  await missingRunner.waitForIdle();
+  assert.equal((await missingRunner.getDispatch(requestId)).milestones[0].status, 'runner_binding_changed');
+  const previouslyRequested = await missingRunner.getTicket(cancelPending);
+  assert.equal(previouslyRequested.status, 'cancelled');
+  assert.equal(previouslyRequested.cancellation.operationId, 'other-interrupted-decision');
+  assert.equal(previouslyRequested.cancellation.settledAs, 'runner_binding_changed');
+  await missingRunner.controlTask({ ticketId: review, action: 'cancel', requestId: 'cancel-review' });
+  await missingRunner.waitForIdle();
+  const cancelled = await missingRunner.getTicket(review);
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.operation, undefined);
+  assert.equal(cancelled.cancellation.operationId, operation.id);
+  assert.equal(cancelled.cancellation.settledAs, 'runner_binding_changed');
+  assert.deepEqual(cancelled.cancelledInputs.inFlightDecision, decision);
+  assert.equal((await missingRunner.getTicket(dependent)).status, 'blocked');
+  assert.equal((await missingRunner.getDispatch(requestId)).settled, true);
+  assert.deepEqual((await calls(review)).map(call => call.subcommand), ['start']);
+  assert.deepEqual((await calls(cancelPending)).map(call => call.subcommand), ['start']);
+  assert.deepEqual(await calls(dependent), []);
+});
+
 test('replayed starts verify previously prepared artifact inputs before calling the runner', async t => {
   const { engine, store, stateFile, config, calls, root } = await setup(t, { workspaceBase: 'w' });
   await writeFile(path.join(root, 'source', 'report.txt'), 'producer output');
