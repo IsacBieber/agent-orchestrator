@@ -557,6 +557,14 @@ adapter(json.load(sys.stdin)).invoke('decide')
         release = self.workspace / "5_release/release_001"
         self.assertTrue((release / "meta.md").is_file())
         self.assertEqual(self.snapshot(self.token), waiting["output"])
+        decision_file = self.workspace / "4_review/decision.md"
+        cleared_decision = decision_file.read_bytes()
+        updated_decision = cleared_decision + b"manually recorded after interruption\n"
+        decision_file.write_bytes(updated_decision)
+        self.assertIn("ORCH_RUNNER_RESULT_UNKNOWN:", self.run_request("decide", request, succeeds=False))
+        self.assertEqual(decision_file.read_bytes(), updated_decision)
+        self.assertTrue((release / "meta.md").is_file())
+        decision_file.write_bytes(cleared_decision)
         raw = self.workspace / "1_input/raw.md"
         original = raw.read_bytes()
         ledger_path = self.workspace / ".agent-orchestrator/harness-2.2.2/state.json"

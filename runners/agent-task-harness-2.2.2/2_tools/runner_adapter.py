@@ -59,6 +59,10 @@ def digest_if_present(path):
         return None
 
 
+def text_sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def require(condition, message, *, exception=ValueError):
     if not condition:
         raise exception(message)
@@ -173,13 +177,29 @@ class Harness:
         require(status["protocol_version"] == PROTOCOL, f"Expected Harness {PROTOCOL}")
         return status
 
-    def mutate(self, command, *flags):
+    def mutate(self, command, *flags, record_write=None):
         # Mutations run under the adapter's lock in this process. An interrupted
         # adapter cannot leave a child mutating files after the lock is released.
         native = load_native(self.script)
         args = native["build_parser"]().parse_args(["--root", str(self.root), command, *flags])
         if command == "evidence":
             args.command = args.command_text
+        if record_write:
+            implementation = native["cmd_consume"].__globals__
+            write_atomic = implementation["write_atomic"]
+            archive_review = implementation["archive_review"]
+
+            def tracked_write(path, content):
+                record_write(path, content)
+                write_atomic(path, content)
+
+            def tracked_archive(root, *args):
+                # Archive moves the decision file before the native reset writes the replacement.
+                record_write(root / DECISION, None)
+                return archive_review(root, *args)
+
+            implementation["write_atomic"] = tracked_write
+            implementation["archive_review"] = tracked_archive
         return native[f"cmd_{command}"](args)
 
     def render_review(self, round_name, kind, *, compare_existing=False):
@@ -363,7 +383,7 @@ class Adapter:
             self.save()
         if close_review:
             self.prepare_consume(self.previous["review"], release=False)
-            self.harness.mutate("consume", "--stale")
+            self.harness.mutate("consume", "--stale", record_write=self.record_consume_write)
         state = self.pending["input"]
         self.append(self.request["prompt"], state)
         self.emit_input(state)
@@ -705,7 +725,7 @@ class Adapter:
                                 read(self.root / DECISION, "") != self.pending["reviewBase"])
             review, output = self.harness.render_review(state["round"], state["kind"],
                                                         compare_existing=compare_existing)
-            after = {file: hashlib.sha256(content.encode("utf-8")).hexdigest() for file, content in output.items()}
+            after = {file: text_sha(content) for file, content in output.items()}
             require(not compare_existing or before == after, "Existing native review differs from the pending operation",
                     exception=UnconfirmedOperation)
             plan = self.pending["reviewPlan"] = {"before": before, "after": after, "files": output, "review": review}
@@ -755,6 +775,7 @@ class Adapter:
         plan = {
             "files": {str(file): (self.root / file).read_bytes().decode("utf-8") for file in files},
             "dirs": [history.as_posix()],
+            "writes": {},
         }
         if release:
             self.check_local_paths("Native release path", RELEASES)
@@ -766,6 +787,20 @@ class Adapter:
                 plan["dirs"].append(relative)
         self.pending["consume"] = plan
         self.save()
+
+    def record_consume_write(self, path, content):
+        plan = self.pending["consume"]
+        name = str(path.relative_to(self.root))
+        if name not in plan["files"]:
+            return
+        expected = None if content is None else text_sha(content)
+        hashes = plan.setdefault("writes", {}).setdefault(name, [])
+        current = digest_if_present(path)
+        require(current == text_sha(plan["files"][name]) or current in hashes,
+                f"Native transaction file changed before writing: {name}", exception=UnconfirmedOperation)
+        if expected not in hashes:
+            hashes.append(expected)
+            self.save()
 
     def restore_consume(self):
         plan = self.pending["consume"]
@@ -783,13 +818,31 @@ class Adapter:
                     raw_sha = None
                 require(raw_sha in (append["beforeSha"], append["afterSha"]),
                         "Raw input changed during message append", exception=UnconfirmedOperation)
+            writes = plan.get("writes")
+            original_hashes = {name: text_sha(content) for name, content in files.items()}
+
+            def can_restore(name, current):
+                if writes is None or current == original_hashes[name]:
+                    return True
+                if append and name == str(RAW) and current == append["afterSha"]:
+                    return True
+                return current in writes.get(name, [])
+
+            for name in files:
+                require(can_restore(name, digest_if_present(self.root / name)),
+                        f"Native transaction file changed during recovery: {name}", exception=UnconfirmedOperation)
             for name in plan["dirs"]:
                 path = self.root / name
                 require(path.resolve().is_relative_to(self.root), "Native transaction path escaped workspace")
                 if path.exists():
                     shutil.rmtree(path)
             for name, content in files.items():
-                write(self.root / name, content)
+                file = self.root / name
+                current = digest_if_present(file)
+                require(can_restore(name, current), f"Native transaction file changed during recovery: {name}",
+                        exception=UnconfirmedOperation)
+                if current != original_hashes[name]:
+                    write(file, content)
         except (OSError, ValueError) as error:
             raise UnconfirmedOperation(f"Cannot restore the pending Harness review: {error}") from error
 
@@ -828,17 +881,21 @@ class Adapter:
             require(int(state["revision"].split()[-1]) < 999, "Harness input numbering exhausted")
         review = state["review"]
         self.prepare_consume(review, release=approve)
-        write(self.root / DECISION, "# 人工决策\n\n" +
-              "".join(f"{key}：{value}\n" for key, value in review.items()) +
-              f"\n决策：{action.upper()}\n反馈：{feedback}\n")
-        result = self.harness.mutate("consume")
+        decision_file = self.root / DECISION
+        claimed = ("# 人工决策\n\n" + "".join(f"{key}：{value}\n" for key, value in review.items()) +
+                   f"\n决策：{action.upper()}\n反馈：{feedback}\n")
+        self.record_consume_write(decision_file, claimed)
+        write(decision_file, claimed)
+        result = self.harness.mutate("consume", record_write=self.record_consume_write)
         require(result.get("consumed"), "Native decision was not consumed")
         if approve:
             self.verify_release(result, state)
             self.emit("APPROVE", "completed", state, output=result)
         else:
-            raw = read(self.root / RAW)
-            write(self.root / RAW, raw + "\n")
+            raw_file = self.root / RAW
+            raw = read(raw_file) + "\n"
+            self.record_consume_write(raw_file, raw)
+            write(raw_file, raw)
             self.emit_input({
                 "revision": result["new_input"], "round": None, "parent": state["round"], "failures": 0,
             }, output=result)
