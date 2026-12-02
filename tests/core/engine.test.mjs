@@ -283,6 +283,9 @@ test('dispatch wait reports a review once, then a blocked followup if its operat
   assert.equal(result.settled, true);
   assert.equal(result.milestones[0].status, 'blocked');
   assert.equal(result.followups[0].status, 'blocked');
+  const blocked = await engine.getTicket(ticketId);
+  assert.deepEqual(blocked.heldInputs.decision, { action: 'approve' });
+  assert.equal(Object.hasOwn(blocked, 'decision'), false);
 });
 
 test('dispatch wait uses a committed milestone even when it arrives during a stale initial read', async t => {
@@ -1134,6 +1137,22 @@ test('persisted operation replay does not spend another budget slot', async t =>
   assert.equal(done.operationCount, 1);
   assert.equal((await calls(ticket.id))[0].request.operationId, 'replay-at-limit');
   await assert.rejects(engine.submitTask({ ...task('invalid'), maxOperations: 0 }), /positive integer/);
+});
+
+test('budget exhaustion holds an in-progress automatic followup', async t => {
+  const { engine, calls, store } = await setup(t, { maxOperations: 2 });
+  const ticket = await engine.submitTask({ ...task('first result'), subscriptionKey: 'limited-followup' });
+  await engine.waitForIdle();
+  await engine.routeMessage({ subscriptionKey: 'limited-followup', prompt: 'send back' });
+  await engine.waitForIdle();
+
+  const blocked = await engine.getTicket(ticket.id);
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.outcome, 'completed');
+  assert.equal(blocked.heldInputs?.activeFollowup.prompt, 'send back');
+  assert.equal(blocked.activeFollowup, undefined);
+  assert.equal((await store.read()).subscriptions['limited-followup'].ticketId, ticket.id);
+  assert.deepEqual((await calls(ticket.id)).map(call => call.subcommand), ['start', 'followup']);
 });
 
 

@@ -106,7 +106,7 @@ A response requesting review can carry a structured token and role input.
 
 Goal tasks can declare `exports: [{ name, path }]` and `imports: [{ from, artifact, to }]`. Imports must refer to declared exports of direct dependencies, using goal-local IDs. The engine publishes snapshots before a first completed outcome and materializes verified copies before the consumer start call. Publication identities are engine-owned, never taken from runner response fields. Workspaces remain isolated. File imports imply no Git merge. A separate producer `publishCommit: true` and consumer `integrate: [dependencyId]` prepare clean pinned commits in the consumer worktree before start; conflicts block execution. Neither mechanism changes the source checkout. See [artifact handoff](artifact-handoff.zh-CN.md) for limits, version pinning and recovery semantics.
 
-`maxOperations` is an optional task/goal budget; the engine default is 200. New operations increment persisted `operationCount` before execution; persisted-operation replays do not increment it. Exceeding the budget blocks the ticket and emits an `OPERATION_LIMIT` notice. This is host-side scheduling policy, not an additional runner transition or a token budget.
+`maxOperations` is an optional task/goal budget; the engine default is 200. New operations increment persisted `operationCount` before execution; persisted-operation replays do not increment it. Exceeding the budget blocks the ticket and emits an `OPERATION_LIMIT` notice. Ticket status keeps any active followup or decision still waiting to be sent to the Runner in `heldInputs`. This is host-side scheduling policy, not an additional runner transition or a token budget.
 
 ## Default client startup
 

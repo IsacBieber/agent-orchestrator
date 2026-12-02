@@ -876,11 +876,16 @@ export class OrchestratorEngine {
             ticket.error = `Operation budget exhausted (${limit}); submit a new task with an appropriate budget`;
             ticket.updatedAt = new Date().toISOString();
             addNotice(state, ticket.id, { code: 'OPERATION_LIMIT', message: ticket.error, quiet: false });
-            if (ticket.activeFollowup && !canPromoteFollowup(ticket.activeFollowup)) {
+            if (ticket.activeFollowup) {
               settleDispatchFollowup(state, ticket.activeFollowup, 'blocked');
               ticket.heldInputs ??= { followups: [] };
               ticket.heldInputs.activeFollowup = ticket.activeFollowup;
               delete ticket.activeFollowup;
+            }
+            if (Object.hasOwn(ticket, 'decision')) {
+              ticket.heldInputs ??= { followups: [] };
+              ticket.heldInputs.decision = ticket.decision;
+              delete ticket.decision;
             }
             promoteQueuedFollowups(state, ticket);
             continue;
