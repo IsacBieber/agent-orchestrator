@@ -96,7 +96,9 @@ assert.equal(process.env.GIT_DIR, undefined);
 assert.equal(process.env.GIT_WORK_TREE, undefined);
 assert.equal(req.workspace, process.cwd());
 assert.ok(req.operationId);
-console.log(JSON.stringify({ executor, model: req.model, input: req.input }));
+if (req.input === 'invalid-utf8') {
+  process.stdout.write(Buffer.concat([Buffer.from('{"input":"'), Buffer.from([0xff]), Buffer.from('"}')]));
+} else console.log(JSON.stringify({ executor, model: req.model, input: req.input }));
 `, 'utf8'),
   ]);
 
@@ -119,6 +121,11 @@ console.log(JSON.stringify({ executor, model: req.model, input: req.input }));
   assert.equal(task.status, 'completed', task.error);
   assert.deepEqual(task.ticketModels, { work: models[0], reviewer: models[1] });
   assert.deepEqual(task.output, { executor: 'auditor', model: models[1], input: 'verify' });
+  const bad = await native.call('orch_submit_task', { runnerId: 'custom-runner', prompt: 'invalid-utf8' });
+  await native.call('orch_pump', { wait: true });
+  const held = await native.call('orch_status', { ticketId: bad.id });
+  assert.equal(held.status, 'operation_unknown');
+  assert.match(held.uncertainRole.message, /invalid UTF-8/);
   await native.close();
 
   const conflicting = createHostAdapter({ standalone: true, root, runners: manifest,

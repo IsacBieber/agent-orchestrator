@@ -51,6 +51,10 @@ test('slow checkpoint and drain calls leave MCP controls responsive on the same 
     send('initialize', 1, { protocolVersion: '2025-06-18' });
     assert.equal((await receive()).id, 1);
     send('notifications/initialized');
+    input.write(Buffer.concat([
+      Buffer.from('{"jsonrpc":"2.0","method":"ping","id":"'), Buffer.from([0xff]), Buffer.from('"}\r\n'),
+    ]));
+    assert.equal((await receive()).error?.code, -32700);
     send('tools/call', 2, { name: 'orch_checkpoint', arguments: { ticketId: 'waiting' } });
     send('tools/call', 3, { name: 'orch_pump', arguments: { wait: true } });
     send('tools/call', 4, { name: 'orch_control_task', arguments: { ticketId: 'another', action: 'cancel' } });

@@ -75,7 +75,7 @@ CLI 可用 `dispatch <dispatch.json>` 提交同一份数据，随后用 `status 
 
 要接一套会自己驱动任务状态的 Harness，实现 [SingleTaskRunner SPI](SPI.md) 并提供 `runner.manifest.json`。配置 `--runners` 即可发现，派工按 `runnerId` 选择。现有 [Agent Task Harness 2.2.2 适配器](../runners/agent-task-harness-2.2.2/README.md)接入已封存的需求、检查、复核与人工发布。
 
-要接一套只执行某个角色的 Agent CLI/SDK，写一个小的 stdio 桥接程序。它在票据工作区内接收一份 UTF-8 JSON，按 `role`、`model`、`input` 和 `mandate` 执行，向 stdout 输出一个 JSON 结果。把日志放 stderr，并按 `operationId` 管理重试。接入通用命令 `ORCH_ROLE_COMMAND`，或者在同一个调度器里用 `--role-backends FILE` / `ORCH_ROLE_BACKENDS` 分别配置多个执行端。
+要接一套只执行某个角色的 Agent CLI/SDK，写一个小的 stdio 桥接程序。它在票据工作区内接收一份 UTF-8 JSON，按 `role`、`model`、`input` 和 `mandate` 执行，向 stdout 输出一个 UTF-8 JSON 结果。把日志放 stderr，并按 `operationId` 管理重试。接入通用命令 `ORCH_ROLE_COMMAND`，或者在同一个调度器里用 `--role-backends FILE` / `ORCH_ROLE_BACKENDS` 分别配置多个执行端。
 
 ```json
 [

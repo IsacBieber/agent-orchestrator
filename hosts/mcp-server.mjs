@@ -1,4 +1,4 @@
-import { createInterface } from 'node:readline';
+import { isUtf8 } from 'node:buffer';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createTools, orchestrationInstructions } from './tool-contract.mjs';
@@ -9,10 +9,25 @@ export { createTools } from './tool-contract.mjs';
 const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+async function* messageLines(input) {
+  let pending = [];
+  for await (const chunk of input) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    let start = 0;
+    for (let end = bytes.indexOf(0x0a); end !== -1; end = bytes.indexOf(0x0a, start)) {
+      const part = bytes.subarray(start, end);
+      yield pending.length ? Buffer.concat([...pending, part]) : part;
+      pending = [];
+      start = end + 1;
+    }
+    if (start < bytes.length) pending.push(bytes.subarray(start));
+  }
+  if (pending.length) yield Buffer.concat(pending);
+}
+
 /** Serve one MCP connection over UTF-8 newline-delimited JSON-RPC. */
 export async function serveMcp(host, { input = process.stdin, output = process.stdout } = {}) {
   const tools = createTools(host);
-  const reader = createInterface({ input, crlfDelay: Infinity });
   const pendingCalls = new Set();
   let writeError;
   let phase = 'new';
@@ -22,7 +37,12 @@ export async function serveMcp(host, { input = process.stdin, output = process.s
       error => error ? reject(error) : resolve());
   });
   const fail = (id, code, message) => send(id, { error: { code, message } });
-  for await (const line of reader) {
+  for await (const bytes of messageLines(input)) {
+    if (!isUtf8(bytes)) {
+      await fail(null, -32700, 'Invalid UTF-8');
+      continue;
+    }
+    const line = bytes.toString('utf8');
     if (!line.trim()) continue;
     let request;
     try {
