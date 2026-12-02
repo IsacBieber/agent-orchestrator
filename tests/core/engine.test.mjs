@@ -287,6 +287,34 @@ test('dispatch wait uses a committed milestone even when it arrives during a sta
   assert.equal(reads, 3);
 });
 
+test('a lost state commit wakes dispatch waiters and leaves the persisted operation recoverable', async t => {
+  const { store, config, runnerDir, calls } = await setup(t);
+  let ticketId;
+  const engine = new OrchestratorEngine({ ...config, store: {
+    read: () => store.read(),
+    subscribeToCommits: listener => store.subscribeToCommits(listener),
+    update: mutate => store.update(state => {
+      const result = mutate(state);
+      if (state.tickets[ticketId]?.outcome === 'completed') throw new Error('injected state commit failure');
+      return result;
+    }),
+  } });
+  const { requestId, ticketIds } = await engine.dispatchMessage({ requestId: 'failed-commit',
+    runnerId: 'test-runner', tasks: [{ id: 'slow', prompt: 'slow' }] });
+  ticketId = ticketIds.slow;
+  assert.equal(await engine.pump(), 1);
+  await until(async () => (await calls(ticketId)).length > 0);
+  const waiting = engine.waitForDispatch(requestId, { timeoutMs: 1_000 });
+  await writeFile(path.join(runnerDir, 'release'), 'finish');
+  const result = await waiting;
+  assert.equal(result.settled, false);
+  assert.equal(result.timedOut, false);
+  assert.match(result.schedulerError, /injected state commit failure/);
+  assert.equal((await engine.getDispatch(requestId)).schedulerError, result.schedulerError);
+  assert.equal((await engine.getTicket(ticketId)).operation.id, (await calls(ticketId))[0].request.operationId);
+  await assert.rejects(engine.waitForIdle(), /injected state commit failure/);
+});
+
 test('role operations retain their chosen model on restart and refuse a changed executor binding', async t => {
   const requests = [];
   let release;

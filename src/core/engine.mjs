@@ -488,7 +488,8 @@ export class OrchestratorEngine {
       return { ...entry, ticket: summarizeTicket(state, ticket, this.#maxOperations) };
     });
     const cursor = ['v1', ...milestones.map(milestoneIdentity)].join('.');
-    return { ...acceptance, tasks, followups, milestones, settled: unsettled === 0, cursor };
+    return { ...acceptance, tasks, followups, milestones, settled: unsettled === 0, cursor,
+      ...(unsettled && this.#backgroundError ? { schedulerError: this.#backgroundError.message } : {}) };
   }
 
   /** Wait briefly for a milestone from this dispatch. Ordinary runner progress stays quiet. */
@@ -507,7 +508,10 @@ export class OrchestratorEngine {
     let expired = false;
     // Subscribe before reading, so a commit made while the initial read is pending is visible.
     const unsubscribe = timeoutMs > 0 && typeof this.#store.subscribeToCommits === 'function'
-      ? this.#observeDispatchSnapshots(state => { latest = state; wake?.(); })
+      ? this.#observeDispatchSnapshots(state => {
+        if (state) latest = state;
+        wake?.();
+      })
       : undefined;
     const timer = unsubscribe ? setTimeout(() => {
       expired = true;
@@ -523,8 +527,8 @@ export class OrchestratorEngine {
         if (!dispatch) throw new Error(`Unknown dispatch: ${requestId}`);
         const reached = dispatch.settled || dispatch.cursor.split('.').slice(1).some(id => !observed.has(id));
         const remaining = deadline - performance.now();
-        if (reached || expired || remaining <= 0) {
-          const result = { ...dispatch, timedOut: !reached };
+        if (reached || dispatch.schedulerError !== undefined || expired || remaining <= 0) {
+          const result = { ...dispatch, timedOut: !reached && dispatch.schedulerError === undefined };
           // Waiters may have read the same committed snapshot. Give each caller its own result.
           return unsubscribe ? structuredClone(result) : result;
         }
@@ -757,8 +761,14 @@ export class OrchestratorEngine {
 
   #kick() {
     if (this.#autoPump && !this.#backgroundError) {
-      void this.pump().catch(error => { this.#backgroundError ??= error; });
+      void this.pump().catch(error => this.#halt(error));
     }
+  }
+
+  #halt(error) {
+    if (this.#backgroundError) return;
+    this.#backgroundError = error instanceof Error ? error : new Error(String(error));
+    for (const notify of this.#dispatchObservers) notify();
   }
 
   async #dispatch() {
@@ -835,7 +845,7 @@ export class OrchestratorEngine {
     if (transitions && !selected.length) this.#kick();
     for (const ticket of selected) {
       const work = this.#advance(ticket)
-        .catch(error => { this.#backgroundError ??= error; })
+        .catch(error => this.#halt(error))
         .finally(() => {
           this.#inFlight.delete(ticket.id);
           this.#finished++;

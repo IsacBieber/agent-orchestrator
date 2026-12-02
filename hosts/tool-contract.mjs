@@ -23,6 +23,7 @@ export const orchestrationInstructions = [
   'Use dependsOn for ordering, imports/exports for files, and integrate/publishCommit for reviewed Git commits.',
   'For new tasks, reuse the known project runner when it fits, or discover installed runners if needed. simple-v3-mock only validates a connection.',
   'Report the acceptance receipt and use orch_status with requestId to inspect progress. For a user awaiting results in this turn, use orch_wait_dispatch and its cursor to wait for milestones.',
+  'If a dispatch reports schedulerError, report the scheduler failure and keep its requestId for recovery.',
   'Present the checkpoint evidence and allowed decisions. Call orch_decide with its checkpointId only for a human decision about that review.',
   'If a role result is unknown, ask the user to reconcile the recorded operation. Only authorize orch_retry_role after explicit confirmation that retrying is safe.',
 ].join(' ');
