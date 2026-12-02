@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -896,6 +896,27 @@ test('an interrupted Runner operation can be cancelled when its original binding
   assert.deepEqual((await calls(review)).map(call => call.subcommand), ['start']);
   assert.deepEqual((await calls(cancelPending)).map(call => call.subcommand), ['start']);
   assert.deepEqual(await calls(dependent), []);
+});
+
+test('reopened directory tickets block runner calls after a workspace is redirected', async t => {
+  const { engine, config, calls, root } = await setup(t, { workspaceBase: 'workspaces' });
+  const ticket = await engine.submitTask(task('pause'));
+  await engine.waitForIdle();
+  const pending = await engine.getTicket(ticket.id);
+  assert.equal(pending.status, 'awaiting_human');
+  const workspace = pending.workspace.path;
+  const displaced = path.join(root, 'displaced');
+  const source = path.join(root, 'source');
+  await rename(workspace, displaced);
+  try { await symlink(source, workspace, 'junction'); }
+  catch (error) { if (['EPERM', 'EACCES'].includes(error.code)) return t.skip('Host does not permit directory links'); throw error; }
+
+  const reopened = new OrchestratorEngine(config);
+  await assert.rejects(reopened.getCheckpoint(ticket.id), /Workspace directory changed/);
+  await reopened.submitDecision(ticket.id, { approved: true });
+  await reopened.waitForIdle();
+  assert.equal((await reopened.getTicket(ticket.id)).status, 'blocked');
+  assert.deepEqual((await calls(ticket.id)).map(call => call.subcommand), ['start']);
 });
 
 test('replayed starts verify previously prepared artifact inputs before calling the runner', async t => {

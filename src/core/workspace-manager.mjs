@@ -425,7 +425,7 @@ export class DirWorkspaceManager {
     await mkdir(this.#base, { recursive: true });
     const { source, base } = await this.#snapshotRoots();
     const destination = path.join(base, path.basename(requested));
-    const workspace = { kind: 'directory', path: destination };
+    const workspace = { kind: 'directory', path: destination, canonicalPath: true };
     const existing = await fileInfo(destination);
     if (existing?.isDirectory()) return workspace;
     if (existing) throw new Error(`Workspace path is occupied: ${destination}`);
@@ -441,6 +441,15 @@ export class DirWorkspaceManager {
       return workspace;
     } finally {
       await rm(stage, { recursive: true, force: true });
+    }
+  }
+
+  async verifyWorkspace(workspace) {
+    const directory = workspace.path;
+    // Older snapshots stored a configured base alias instead of a physical path.
+    if (!(await fileInfo(directory))?.isDirectory() ||
+        (workspace.canonicalPath && await realpath(directory) !== directory)) {
+      throw new Error(`Workspace directory changed or is missing: ${directory}`);
     }
   }
 
