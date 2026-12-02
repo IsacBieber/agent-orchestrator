@@ -488,6 +488,10 @@ class Adapter:
 
     def check_candidate(self, folder, state):
         self.check_frozen(folder, state)
+        status = self.harness.status()
+        raw_prefix = field(read(folder / "gate.md"), "raw_prefix_sha")
+        require(raw_prefix and status["processed_cursor"] == state["revision"]
+                and status.get("raw_prefix_sha") == raw_prefix, "Raw input changed since the gate")
         require(digest(folder / "check.md") == state["checkSha"], "Final check changed")
         if "artifactSha" in state:
             self.require_seal(folder, state)

@@ -164,6 +164,16 @@ class AdapterTest(unittest.TestCase):
         self.assertFalse((self.workspace / "5_release").exists())
         self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
 
+    def test_approval_rejects_edits_to_the_reviewed_raw_input(self):
+        self.start()
+        waiting = self.until_approval()
+        raw = self.workspace / "1_input/raw.md"
+        self.write("1_input/raw.md", raw.read_text(encoding="utf-8").replace("实现中文交付", "删掉原定交付"))
+        error = self.dispatch("decide", decision={"action": "approve"}, succeeds=False)
+        self.assertIn("Raw input changed since the gate", error)
+        self.assertFalse((self.workspace / "5_release").exists())
+        self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
+
     def test_reference_template_examples_are_not_requirements(self):
         self.write("1_input/raw.md", "# 原始输入\n\n（尚无输入。）\n")
         self.write("1_input/processed.md",
