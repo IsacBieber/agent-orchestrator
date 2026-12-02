@@ -1,4 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { artifactName, artifactPath, validateExports, publishArtifacts, materializeImports } from './artifacts.mjs';
 
@@ -54,20 +56,30 @@ function addNotice(state, ticketId, notice) {
   });
 }
 
-function takePendingInputs(ticket, operation) {
+function settleDispatchFollowup(state, message, status) {
+  if (!message?.dispatchFollowup) return;
+  const { requestId, index } = message.dispatchFollowup;
+  const entry = state.dispatchReceipts[requestId].followupStates[index];
+  entry.status = status;
+  entry.settledAt = new Date().toISOString();
+}
+
+function takePendingInputs(state, ticket, operation, dispatchStatus) {
   const inputs = {
     followups: ticket.followups.splice(0),
     ...(ticket.activeFollowup ? { activeFollowup: ticket.activeFollowup } : {}),
     ...(Object.hasOwn(ticket, 'decision') ? { decision: ticket.decision } : {}),
     ...(operation?.decision ? { inFlightDecision: operation.decision } : {}),
   };
+  for (const message of inputs.followups) settleDispatchFollowup(state, message, dispatchStatus);
+  settleDispatchFollowup(state, inputs.activeFollowup, dispatchStatus);
   delete ticket.activeFollowup;
   delete ticket.decision;
   return inputs;
 }
 
 function holdPausedInputs(state, ticket, operation) {
-  ticket.heldInputs = takePendingInputs(ticket, operation);
+  ticket.heldInputs = takePendingInputs(state, ticket, operation, 'held');
   delete ticket.pause;
   if (ticket.heldInputs.followups.length || ticket.heldInputs.activeFollowup || ticket.heldInputs.decision) {
     addNotice(state, ticket.id, { code: 'PAUSED_INPUTS_HELD', quiet: false,
@@ -81,7 +93,7 @@ function cancelAtBoundary(state, ticket, operation, settledAs) {
     ...request, effectiveAt: new Date().toISOString(),
     ...(operation ? { operationId: operation.id, operationKind: operation.kind, settledAs } : {}),
   };
-  ticket.cancelledInputs = takePendingInputs(ticket, operation);
+  ticket.cancelledInputs = takePendingInputs(state, ticket, operation, 'cancelled');
   delete ticket.pause;
   delete ticket.cancelRequest;
   ticket.status = 'cancelled';
@@ -141,6 +153,16 @@ function nextOperation(ticket, state) {
   }
 }
 
+const checkpointIdentity = ticket => `${ticket.id}:${ticket.turn}`;
+const milestoneIdentity = milestone => createHash('sha256').update(JSON.stringify(milestone)).digest('base64url').slice(0, 22);
+
+function attentionMilestone(state, ticket) {
+  if (ticket.pause?.effectiveAt && !ticket.operation) return { status: 'paused', effectiveAt: ticket.pause.effectiveAt };
+  if (ticket.status === 'awaiting_human' && !nextOperation(ticket, state) && !ticket.cancelRequest) {
+    return { status: 'awaiting_human', checkpointId: checkpointIdentity(ticket) };
+  }
+}
+
 function promote(state, source, message, prompt = message.prompt) {
   const { subscriptionKey, ...input } = message;
   const ticket = addTicket(state, { ...input, prompt });
@@ -152,10 +174,49 @@ function promote(state, source, message, prompt = message.prompt) {
 
 function promoteQueuedFollowups(state, source, replacements = new Map()) {
   for (const message of source.followups.splice(0)) {
+    if (message.dispatchFollowup) {
+      source.heldInputs ??= { followups: [] };
+      source.heldInputs.followups.push(message);
+      settleDispatchFollowup(state, message, 'held');
+      continue;
+    }
     const replacement = replacements.get(message.subscriptionKey);
     if (replacement) replacement.followups.push(message);
     else replacements.set(message.subscriptionKey, promote(state, source, message));
   }
+}
+
+function persistGoal(state, ordered, { bindCheckpoints = false } = {}) {
+  const id = randomUUID();
+  const tickets = new Map();
+  for (const { task, dependsOn, input, imports, integrate } of ordered) {
+    const bound = imports.map(spec => ({ ...spec, from: tickets.get(spec.from) }));
+    const ticket = addTicket(state, { ...input, ...(bindCheckpoints ? { bindCheckpoints } : {}),
+      ...(bound.length ? { imports: bound } : {}),
+      ...(integrate.length ? { integrate: integrate.map(from => tickets.get(from)) } : {}) },
+    { goalId: id, dependsOn: dependsOn.map(key => tickets.get(key)) });
+    tickets.set(task.id, ticket.id);
+  }
+  const record = { id, ticketIds: Object.fromEntries(tickets) };
+  state.goals[id] = record;
+  return record;
+}
+
+function summarizeTicket(state, ticket, defaultMaxOperations) {
+  return {
+    id: ticket.id, prompt: ticket.prompt.slice(0, 160), runnerId: ticket.runnerId,
+    status: ticket.status, goalId: ticket.goalId,
+    waitingOn: ticket.dependsOn.filter(id => state.tickets[id].outcome !== 'completed'),
+    ...(ticket.cancelRequest ? { control: 'cancelling' } : ticket.pause ? { control: ticket.operation ? 'pausing' : 'paused' } : {}),
+    ...(ticket.cancellation ? { cancelledInputs: ticket.cancelledInputs.followups.length + (ticket.cancelledInputs.activeFollowup ? 1 : 0) } : {}),
+    ...(ticket.heldInputs ? { heldInputs: ticket.heldInputs.followups.length + (ticket.heldInputs.activeFollowup ? 1 : 0) } : {}),
+    operations: ticket.operationCount ?? 0, maxOperations: ticket.maxOperations ?? defaultMaxOperations,
+    pendingFollowups: ticket.followups.length + (ticket.activeFollowup ? 1 : 0),
+    ...(ticket.operation ? { operation: ticket.operation.kind } : {}),
+    ...(ticket.error ? { error: ticket.error } : {}),
+    ...(ticket.workspace ? { workspace: ticket.workspace.path } : {}),
+    ...(ticket.updatedAt ? { updatedAt: ticket.updatedAt } : {}),
+  };
 }
 
 function blockDependents(state) {
@@ -181,17 +242,20 @@ export class OrchestratorEngine {
   #workspaces;
   #router;
   #roleExecutor;
+  #roleBackendIdentity;
   #slots;
   #maxOperations;
   #autoPump;
   #clientOptions;
   #dispatchTail = Promise.resolve();
+  #dispatchObservers = new Set();
+  #unsubscribeDispatchUpdates;
   #inFlight = new Map();
   #finished = 0;
   #backgroundError;
 
   constructor({
-    store, registry, workspaceManager, roleRouter, roleExecutor, maxConcurrency = 2,
+    store, registry, workspaceManager, roleRouter, roleExecutor, roleBackendIdentity, maxConcurrency = 2,
     autoPump = true, clientOptions, maxOperations = 200,
   }) {
     if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) {
@@ -200,11 +264,13 @@ export class OrchestratorEngine {
     if (!Number.isSafeInteger(maxOperations) || maxOperations < 1) throw new RangeError('maxOperations must be a positive integer');
     this.#maxOperations = maxOperations;
     if (typeof roleExecutor !== 'function') throw new TypeError('roleExecutor must be a function');
+    if (roleBackendIdentity !== undefined && typeof roleBackendIdentity !== 'function') throw new TypeError('roleBackendIdentity must be a function');
     this.#store = store;
     this.#registry = registry;
     this.#workspaces = workspaceManager;
     this.#router = roleRouter;
     this.#roleExecutor = roleExecutor;
+    this.#roleBackendIdentity = roleBackendIdentity;
     this.#slots = maxConcurrency;
     this.#autoPump = autoPump;
     this.#clientOptions = clientOptions;
@@ -228,6 +294,13 @@ export class OrchestratorEngine {
 
   /** Persist an entire goal and its DAG in one update. Dependency IDs are goal-local. */
   async submitGoalDag(goal) {
+    const ordered = this.#prepareGoal(goal);
+    const created = await this.#store.update(state => persistGoal(state, ordered));
+    this.#kick();
+    return created;
+  }
+
+  #prepareGoal(goal) {
     requireObject(goal, 'Goal');
     const ordered = orderDag(goal.tasks).map(node => ({
       ...node,
@@ -251,20 +324,7 @@ export class OrchestratorEngine {
         return { from: spec.from, artifact, to: artifactPath(spec.to) };
       });
     }
-    const created = await this.#store.update(state => {
-      const id = randomUUID();
-      const tickets = new Map();
-      for (const { task, dependsOn, input, imports, integrate } of ordered) {
-        const bound = imports.map(spec => ({ ...spec, from: tickets.get(spec.from) }));
-        const ticket = addTicket(state, { ...input, ...(bound.length ? { imports: bound } : {}), ...(integrate.length ? { integrate: integrate.map(from => tickets.get(from)) } : {}) }, { goalId: id, dependsOn: dependsOn.map(key => tickets.get(key)) });
-        tickets.set(task.id, ticket.id);
-      }
-      const record = { id, ticketIds: Object.fromEntries(tickets) };
-      state.goals[id] = record;
-      return record;
-    });
-    this.#kick();
-    return created;
+    return ordered;
   }
 
   /** Link a conversation key to an existing ticket. */
@@ -324,12 +384,158 @@ export class OrchestratorEngine {
     return routed;
   }
 
+  /** Commit the complete plan for one chat message, including its stable receipt. */
+  async dispatchMessage(input) {
+    requireObject(input, 'Dispatch');
+    const payload = JSON.parse(JSON.stringify(input));
+    const { requestId, tasks = [], followups = [] } = payload;
+    requireText(requestId, 'Dispatch request ID');
+    if (!Array.isArray(tasks) || !Array.isArray(followups) || !tasks.length && !followups.length) {
+      throw new TypeError('Dispatch requires at least one task or followup');
+    }
+    const result = await this.#store.update(state => {
+      const receipts = state.dispatchReceipts ?? {};
+      const existing = lookup(receipts, requestId);
+      if (existing) {
+        if (!isDeepStrictEqual(existing.payload, payload)) throw new Error('Dispatch request ID already used with different input');
+        return existing.acceptance;
+      }
+
+      const ordered = tasks.length ? this.#prepareGoal(payload) : [];
+      const seenTargets = new Set();
+      const targets = followups.map(followup => {
+        requireObject(followup, 'Followup');
+        const ticketId = requireText(followup.ticketId, 'Followup ticket ID');
+        if (seenTargets.has(ticketId)) throw new Error(`Combine followups for ticket ${ticketId} into one prompt`);
+        seenTargets.add(ticketId);
+        const ticket = this.#requireTicket(state, ticketId);
+        if (ticket.cancelRequest || closedToFollowups.has(ticket.status)) throw new Error(`Ticket ${ticketId} is closed to followups`);
+        if (Object.hasOwn(ticket, 'decision') || ticket.operation?.kind === 'decide') {
+          throw new Error(`Ticket ${ticketId} is processing a decision; wait for it before sending a followup`);
+        }
+        return { ticket, prompt: requireText(followup.prompt, 'Followup prompt') };
+      });
+
+      const acceptedAt = new Date().toISOString();
+      const goal = ordered.length ? persistGoal(state, ordered, { bindCheckpoints: true }) : null;
+      for (const [index, { ticket, prompt }] of targets.entries()) {
+        ticket.followups.push({ ...this.#taskInput({ prompt }, ticket), dispatchFollowup: { requestId, index } });
+        ticket.bindCheckpoints = true;
+        ticket.updatedAt = acceptedAt;
+      }
+      const acceptance = { requestId, acceptedAt, goalId: goal?.id ?? null,
+        ticketIds: goal?.ticketIds ?? {}, followupTicketIds: targets.map(({ ticket }) => ticket.id) };
+      const followupStates = targets.map(() => ({ status: 'queued' }));
+      // Older engines must not promote explicitly targeted followups into a different ticket.
+      state.version = 3;
+      state.dispatchReceipts = receipts;
+      Object.defineProperty(receipts, requestId, { value: { payload, acceptance, followupStates }, enumerable: true });
+      return acceptance;
+    });
+    this.#kick();
+    return result;
+  }
+
+  /** Inspect only tickets named by this dispatch and the disposition of its own followups. */
+  async getDispatch(requestId) {
+    return this.#dispatchSnapshot(await this.#store.read(), requestId);
+  }
+
+  #dispatchSnapshot(state, requestId) {
+    const record = lookup(state.dispatchReceipts ?? {}, requestId);
+    if (!record) return undefined;
+    const { acceptance, followupStates } = record;
+    const milestones = [];
+    let unsettled = 0;
+    const tasks = Object.fromEntries(Object.entries(acceptance.ticketIds).map(([taskId, ticketId]) => {
+      const ticket = state.tickets[ticketId];
+      if (!ticket.outcome) unsettled++;
+      const milestone = ticket.outcome ? { status: ticket.outcome } : attentionMilestone(state, ticket);
+      if (milestone) milestones.push({ kind: 'task', taskId, ticketId, ...milestone });
+      return [taskId, { ...summarizeTicket(state, ticket, this.#maxOperations), outcome: ticket.outcome }];
+    }));
+    const followups = acceptance.followupTicketIds.map((ticketId, index) => {
+      const ticket = state.tickets[ticketId];
+      const entry = followupStates[index];
+      if (!entry.settledAt) unsettled++;
+      const attention = entry.settledAt ? undefined : attentionMilestone(state, ticket);
+      const milestone = entry.settledAt ? { status: entry.status } : attention;
+      if (milestone) milestones.push({ kind: 'followup', ticketId, ...milestone,
+        ...(attention && entry.status === 'queued' && attention.status === 'awaiting_human' ? { status: 'waiting_for_prior_review' } : {}),
+      });
+      return { ...entry, ticket: summarizeTicket(state, ticket, this.#maxOperations) };
+    });
+    const cursor = ['v1', ...milestones.map(milestoneIdentity)].join('.');
+    return { ...acceptance, tasks, followups, milestones, settled: unsettled === 0, cursor };
+  }
+
+  /** Wait briefly for a milestone from this dispatch. Ordinary runner progress stays quiet. */
+  async waitForDispatch(requestId, { after, timeoutMs = 10_000 } = {}) {
+    requireText(requestId, 'Dispatch request ID');
+    if (after !== undefined && (typeof after !== 'string' || !/^v1(?:\.[A-Za-z0-9_-]{22})*$/.test(after))) {
+      throw new TypeError('Invalid dispatch cursor');
+    }
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 15_000) {
+      throw new RangeError('Dispatch wait timeout must be an integer from 0 to 15000 ms');
+    }
+    const deadline = performance.now() + timeoutMs;
+    const observed = new Set(after?.split('.').slice(1));
+    let latest;
+    let wake;
+    let expired = false;
+    // Subscribe before reading, so a commit made while the initial read is pending is visible.
+    const unsubscribe = timeoutMs > 0 && typeof this.#store.subscribeToCommits === 'function'
+      ? this.#observeDispatchSnapshots(state => { latest = state; wake?.(); })
+      : undefined;
+    const timer = unsubscribe ? setTimeout(() => {
+      expired = true;
+      wake?.();
+    }, Math.max(1, Math.ceil(deadline - performance.now()))) : undefined;
+    try {
+      let state;
+      while (true) {
+        if (!unsubscribe || !state) state = await this.#store.read();
+        state = latest ?? state;
+        latest = undefined;
+        const dispatch = this.#dispatchSnapshot(state, requestId);
+        if (!dispatch) throw new Error(`Unknown dispatch: ${requestId}`);
+        const reached = dispatch.settled || dispatch.cursor.split('.').slice(1).some(id => !observed.has(id));
+        const remaining = deadline - performance.now();
+        if (reached || expired || remaining <= 0) {
+          const result = { ...dispatch, timedOut: !reached };
+          // Waiters may have read the same committed snapshot. Give each caller its own result.
+          return unsubscribe ? structuredClone(result) : result;
+        }
+        if (unsubscribe) await new Promise(resolve => { wake = resolve; });
+        else await delay(Math.min(remaining, 250));
+      }
+    } finally {
+      clearTimeout(timer);
+      unsubscribe?.();
+    }
+  }
+
+  #observeDispatchSnapshots(listener) {
+    this.#unsubscribeDispatchUpdates ??= this.#store.subscribeToCommits(content => {
+      // Parse once for all active waits, and never parse a commit solely for idle clients.
+      const state = JSON.parse(content);
+      for (const notify of this.#dispatchObservers) notify(state);
+    });
+    this.#dispatchObservers.add(listener);
+    return () => {
+      this.#dispatchObservers.delete(listener);
+      if (this.#dispatchObservers.size === 0) {
+        this.#unsubscribeDispatchUpdates();
+        this.#unsubscribeDispatchUpdates = undefined;
+      }
+    };
+  }
+
   /** A small read-only projection: attention first, no opaque runner tokens or role payloads. */
   async getInbox() {
     const state = await this.#store.read();
     const groups = { attention: [], active: [], queued: [], done: [] };
     for (const ticket of Object.values(state.tickets).sort((a, b) => b.turn - a.turn)) {
-      const waitingOn = ticket.dependsOn.filter(id => state.tickets[id].outcome !== 'completed');
       const pending = nextOperation(ticket, state);
       let group = 'active';
       if (ticket.status === 'cancelled' || (ticket.status === 'completed' && !ticket.operation && !ticket.followups.length && !ticket.activeFollowup && !ticket.cancelRequest)) group = 'done';
@@ -337,19 +543,7 @@ export class OrchestratorEngine {
       else if (ticket.pause && !ticket.operation) group = 'attention';
       else if ((ticket.status === 'awaiting_human' && !pending) || closedToFollowups.has(ticket.status)) group = 'attention';
       else if (ticket.status === 'queued' && !ticket.operation) group = 'queued';
-      groups[group].push({
-        id: ticket.id, prompt: ticket.prompt.slice(0, 160), runnerId: ticket.runnerId,
-        status: ticket.status, goalId: ticket.goalId, waitingOn,
-        ...(ticket.cancelRequest ? { control: 'cancelling' } : ticket.pause ? { control: ticket.operation ? 'pausing' : 'paused' } : {}),
-        ...(ticket.cancellation ? { cancelledInputs: ticket.cancelledInputs.followups.length + (ticket.cancelledInputs.activeFollowup ? 1 : 0) } : {}),
-        ...(ticket.heldInputs ? { heldInputs: ticket.heldInputs.followups.length + (ticket.heldInputs.activeFollowup ? 1 : 0) } : {}),
-        operations: ticket.operationCount ?? 0, maxOperations: ticket.maxOperations ?? this.#maxOperations,
-        pendingFollowups: ticket.followups.length + (ticket.activeFollowup ? 1 : 0),
-        ...(ticket.operation ? { operation: ticket.operation.kind } : {}),
-        ...(ticket.error ? { error: ticket.error } : {}),
-        ...(ticket.workspace ? { workspace: ticket.workspace.path } : {}),
-        ...(ticket.updatedAt ? { updatedAt: ticket.updatedAt } : {}),
-      });
+      groups[group].push(summarizeTicket(state, ticket, this.#maxOperations));
     }
     return { maxConcurrency: this.#slots, counts: Object.fromEntries(
       Object.entries(groups).map(([name, tickets]) => [name, tickets.length])), ...groups };
@@ -374,7 +568,7 @@ export class OrchestratorEngine {
       }
       const remember = () => {
         // Version-1 hosts must fail closed rather than ignore a durable scheduler pause/cancel.
-        state.version = 2;
+        state.version = Math.max(state.version, 2);
         if (requestId !== undefined) {
           state.controlReceipts ??= {};
           state.controlReceipts[receiptKey] = { payload, receivedAt: new Date().toISOString() };
@@ -452,19 +646,36 @@ export class OrchestratorEngine {
 
   /** Ask the runner for a checkpoint of the ticket's committed opaque token. */
   async getCheckpoint(ticketId) {
+    return (await this.getCheckpointRecord(ticketId)).checkpoint;
+  }
+
+  async getCheckpointRecord(ticketId) {
     const ticket = this.#requireTicket(await this.#store.read(), ticketId);
     if (!Object.hasOwn(ticket, 'opaqueToken')) throw new Error('Ticket has no runner checkpoint yet');
     const response = await this.#client(ticket).checkpoint(this.#request(ticket, { id: randomUUID() }));
-    return response.checkpoint;
+    return {
+      checkpointId: checkpointIdentity(ticket),
+      workspace: ticket.workspace.path,
+      checkpoint: response.checkpoint,
+    };
   }
 
   /** Persist one decision for a ticket paused for human input. */
-  async submitDecision(ticketId, decision) {
+  async submitDecision(ticketId, decision, { checkpointId } = {}) {
     requireObject(decision, 'Decision');
     const updated = await this.#store.update(state => {
       const ticket = this.#requireTicket(state, ticketId);
+      if (ticket.bindCheckpoints && checkpointId === undefined) {
+        throw new Error('checkpointId is required for a decision on this ticket');
+      }
+      if (checkpointId !== undefined && checkpointId !== checkpointIdentity(ticket)) {
+        throw new Error('Checkpoint changed; retrieve the current checkpoint before submitting a decision');
+      }
       if (ticket.status !== 'awaiting_human' || ticket.operation || ticket.cancelRequest || Object.hasOwn(ticket, 'decision')) {
         throw new Error('Ticket is not available for a human decision');
+      }
+      if (ticket.bindCheckpoints && !ticket.activeFollowup && ticket.followups.length) {
+        throw new Error('Queued followup may change this checkpoint; wait for the updated review');
       }
       ticket.decision = decision;
       return ticket;
@@ -520,12 +731,28 @@ export class OrchestratorEngine {
             ticket.error = `Operation budget exhausted (${limit}); submit a new task with an appropriate budget`;
             ticket.updatedAt = new Date().toISOString();
             addNotice(state, ticket.id, { code: 'OPERATION_LIMIT', message: ticket.error, quiet: false });
+            if (ticket.activeFollowup?.dispatchFollowup) {
+              settleDispatchFollowup(state, ticket.activeFollowup, 'blocked');
+              ticket.heldInputs ??= { followups: [] };
+              ticket.heldInputs.activeFollowup = ticket.activeFollowup;
+              delete ticket.activeFollowup;
+            }
             promoteQueuedFollowups(state, ticket);
             continue;
           }
           ticket.operationCount = (ticket.operationCount ?? 0) + 1;
           const operation = { id: randomUUID(), kind };
-          if (kind === 'followup') ticket.activeFollowup = ticket.followups.shift();
+          if (kind === 'role' && this.#roleBackendIdentity) {
+            const route = this.#router.route(ticket.roleRequest.role, ticket.ticketModels);
+            const backend = route.model ? this.#roleBackendIdentity(route.model) : undefined;
+            operation.roleRoute = { ...route, backend };
+            state.version = 3;
+          }
+          if (kind === 'followup') {
+            ticket.activeFollowup = ticket.followups.shift();
+            const dispatch = ticket.activeFollowup.dispatchFollowup;
+            if (dispatch) state.dispatchReceipts[dispatch.requestId].followupStates[dispatch.index].status = 'in_progress';
+          }
           if (kind === 'decide') {
             operation.decision = ticket.decision;
             delete ticket.decision;
@@ -635,8 +862,11 @@ export class OrchestratorEngine {
     const request = this.#request(ticket, operation);
     if (operation.kind === 'role') {
       const { role, input } = ticket.roleRequest;
-      const { model, warning, violation } = this.#router.route(role, ticket.ticketModels);
+      const { model, warning, violation, backend } = operation.roleRoute ?? this.#router.route(role, ticket.ticketModels);
       if (violation) throw Object.assign(new Error(violation.message), { code: violation.code });
+      if (operation.roleRoute && (!backend || this.#roleBackendIdentity?.(model) !== backend)) {
+        throw Object.assign(new Error(`Executor binding for ${model} changed before operation ${operation.id} could be recovered`), { code: 'ROLE_BACKEND_CHANGED' });
+      }
       const value = await this.#roleExecutor({ ...request, role, model, input });
       const output = JSON.parse(JSON.stringify(value ?? null));
       return {
@@ -699,10 +929,11 @@ export class OrchestratorEngine {
       holdPausedInputs(state, ticket, dispatched);
       return;
     }
+    settleDispatchFollowup(state, ticket.activeFollowup, result.status);
     const replacements = new Map();
     if (result.status === 'handback') {
       ticket.handback = result.handback;
-      if (ticket.activeFollowup) {
+      if (ticket.activeFollowup && !ticket.activeFollowup.dispatchFollowup) {
         const message = ticket.activeFollowup;
         const promoted = promote(state, ticket, message, result.handback.prompt ?? message.prompt);
         ticket.handback = { ...result.handback, promotedTicketId: promoted.id };

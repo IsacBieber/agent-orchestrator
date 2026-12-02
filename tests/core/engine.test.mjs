@@ -88,7 +88,8 @@ switch (subcommand) {
     break;
   case 'followup':
     assert.ok(Object.hasOwn(request, 'opaqueToken'));
-    if (request.prompt === 'send back') send({ status: 'running', opaqueToken: { phase: 'return' } });
+    if (request.prompt === 'updated review') send({ status: 'awaiting_human', opaqueToken: { phase: 'decision', revision: 2 } });
+    else if (request.prompt === 'send back') send({ status: 'running', opaqueToken: { phase: 'return' } });
     else if (request.prompt === 'return as is') {
       send({ status: 'handback', opaqueToken: null, handback: { reason: 'new ticket needed' } });
     } else complete({ prompt: request.prompt, mandate: request.mandate });
@@ -139,6 +140,192 @@ async function setup(t, { roleRouter, ...options } = {}) {
 }
 
 const task = prompt => ({ runnerId: 'test-runner', prompt });
+
+test('one dispatch atomically queues a DAG and explicit followup and survives uncertain delivery', async t => {
+  const { engine, store, config, calls } = await setup(t);
+  const target = await engine.submitTask({ ...task('existing'), mandate: { fixed: true }, subscriptionKey: 'mobile' });
+  const other = await engine.submitTask({ ...task('bound later'), subscriptionKey: 'mobile' });
+  const request = { requestId: '__proto__', runnerId: 'test-runner', tasks: [
+    { id: 'review', prompt: 'review after work', dependsOn: ['work'] },
+    { id: 'work', prompt: 'independent audit' },
+  ], followups: [{ ticketId: target.id, prompt: '补充验收要求' }] };
+  const invalid = { ...request, followups: [...request.followups, { ticketId: 'missing', prompt: 'invalid' }] };
+  const before = await store.read();
+  await assert.rejects(engine.dispatchMessage(invalid), /Unknown ticket/);
+  assert.deepEqual(await store.read(), before);
+
+  const receipts = await Promise.all(Array.from({ length: 6 }, () => engine.dispatchMessage(request)));
+  const first = receipts[0];
+  assert.ok(receipts.every(receipt => JSON.stringify(receipt) === JSON.stringify(first)));
+  await assert.rejects(engine.dispatchMessage({ ...request, tasks: request.tasks.slice(1) }), /different input/);
+  const reopened = new OrchestratorEngine(config);
+  assert.deepEqual(await reopened.dispatchMessage(request), first);
+  assert.equal((await reopened.getDispatch(request.requestId)).followups[0].status, 'queued');
+  assert.deepEqual((await reopened.getDispatch(request.requestId)).tasks.review.waitingOn, [first.ticketIds.work]);
+  await reopened.waitForIdle();
+
+  const status = await reopened.getDispatch(request.requestId);
+  assert.equal(status.tasks.review.status, 'completed');
+  assert.equal(status.followups[0].status, 'completed');
+  assert.equal(status.followups[0].ticket.id, target.id);
+  assert.notEqual(status.tasks.work.workspace, status.tasks.review.workspace);
+  assert.deepEqual((await reopened.getTicket(target.id)).output, { prompt: '补充验收要求', mandate: { fixed: true } });
+  assert.equal((await calls(target.id)).filter(call => call.subcommand === 'followup').length, 1);
+  assert.equal((await reopened.getTicket(other.id)).output, 'bound later');
+  assert.equal((await store.read()).subscriptions.mobile.ticketId, other.id);
+  await reopened.controlTask({ ticketId: target.id, action: 'pause' });
+  assert.equal((await store.read()).version, 3);
+});
+
+test('dispatch follows the exact input through handback, queued failure, and cancellation without creating replacement tickets', async t => {
+  const { engine, store } = await setup(t);
+  const returning = await engine.submitTask(task('existing'));
+  const failing = await engine.submitTask(task('fail'));
+  const cancelling = await engine.submitTask(task('another'));
+  await engine.dispatchMessage({ requestId: 'returns', followups: [{ ticketId: returning.id, prompt: 'send back' }] });
+  const pending = { requestId: 'pending', followups: [
+    { ticketId: returning.id, prompt: 'later edit' },
+    { ticketId: failing.id, prompt: 'needs an open ticket' },
+    { ticketId: cancelling.id, prompt: 'stop before delivery' },
+  ] };
+  const receipt = await engine.dispatchMessage(pending);
+  await engine.controlTask({ ticketId: cancelling.id, action: 'cancel' });
+  await engine.waitForIdle();
+  assert.deepEqual(await engine.dispatchMessage(pending), receipt);
+  assert.equal((await engine.getDispatch('returns')).followups[0].status, 'handback');
+  assert.deepEqual((await engine.getDispatch('pending')).followups.map(entry => entry.status), ['held', 'held', 'cancelled']);
+  assert.equal(Object.keys((await store.read()).tickets).length, 3);
+  assert.equal((await engine.getTicket(returning.id)).handback.promotedTicketId, undefined);
+  assert.equal((await engine.getTicket(failing.id)).heldInputs.followups[0].prompt, 'needs an open ticket');
+});
+
+test('a queued dispatch followup invalidates prior review decisions and binds approval to the new checkpoint', async t => {
+  const { engine } = await setup(t);
+  const target = await engine.submitTask(task('pause'));
+  await engine.waitForIdle();
+  const previous = await engine.getCheckpointRecord(target.id);
+  await engine.dispatchMessage({ requestId: 'changes', followups: [{ ticketId: target.id, prompt: 'updated review' }] });
+  await assert.rejects(engine.submitDecision(target.id, { action: 'approve' }, previous), /Queued followup/);
+  await engine.waitForIdle();
+  const current = await engine.getCheckpointRecord(target.id);
+  assert.equal(current.checkpoint.token.revision, 2);
+  assert.notEqual(current.checkpointId, previous.checkpointId);
+  assert.equal((await engine.getDispatch('changes')).followups[0].status, 'in_progress');
+  await assert.rejects(engine.submitDecision(target.id, { action: 'approve' }), /checkpointId is required/);
+  await assert.rejects(engine.submitDecision(target.id, { action: 'approve' }, previous), /Checkpoint changed/);
+  await engine.submitDecision(target.id, { action: 'approve' }, current);
+  await assert.rejects(engine.dispatchMessage({ requestId: 'after approval', followups: [
+    { ticketId: target.id, prompt: 'arrived during approval' },
+  ] }), /processing a decision/);
+  await engine.waitForIdle();
+  assert.equal((await engine.getDispatch('changes')).followups[0].status, 'completed');
+});
+
+test('dispatch wait reports a review once, then a blocked followup if its operation budget runs out', async t => {
+  const { engine } = await setup(t);
+  const first = await engine.dispatchMessage({ requestId: 'limited', runnerId: 'test-runner', tasks: [
+    { id: 'review', prompt: 'pause', maxOperations: 2 },
+    { id: 'parallel', prompt: 'independent and complete' },
+  ] });
+  const ticketId = first.ticketIds.review;
+  assert.equal((await engine.waitForDispatch(first.requestId, { timeoutMs: 0 })).timedOut, true);
+  await engine.waitForIdle();
+  const requiringReview = await engine.waitForDispatch(first.requestId, { timeoutMs: 0 });
+  assert.equal(requiringReview.milestones[0].status, 'awaiting_human');
+  assert.equal(requiringReview.settled, false);
+  assert.equal((await engine.waitForDispatch(first.requestId, { after: requiringReview.cursor, timeoutMs: 0 })).timedOut, true);
+
+  const plan = await engine.dispatchMessage({ requestId: 'budget-exhausted', followups: [{ ticketId, prompt: 'updated review' }] });
+  const unchanged = await engine.waitForDispatch(first.requestId, { after: requiringReview.cursor, timeoutMs: 0 });
+  assert.equal(unchanged.timedOut, true);
+  assert.deepEqual(unchanged.milestones.map(milestone => milestone.status), ['completed']);
+  await engine.waitForIdle();
+  const review = await engine.getCheckpointRecord(ticketId);
+  await engine.submitDecision(ticketId, { action: 'approve' }, review);
+  await engine.waitForIdle();
+  const result = await engine.waitForDispatch(plan.requestId, { timeoutMs: 0 });
+  assert.equal(result.settled, true);
+  assert.equal(result.milestones[0].status, 'blocked');
+  assert.equal(result.followups[0].status, 'blocked');
+});
+
+test('dispatch wait uses a committed milestone even when it arrives during a stale initial read', async t => {
+  const { engine, store, config, stateFile } = await setup(t);
+  const requestId = 'wait-during-read';
+  const { ticketIds } = await engine.dispatchMessage({
+    requestId, runnerId: 'test-runner', tasks: [{ id: 'a', prompt: 'wait here' }],
+  });
+  const writer = new OrchestratorEngine({ ...config, store: new AtomicFileStore(stateFile) });
+  const originalRead = store.read.bind(store);
+  const { promise: reading, resolve: initialReadStarted } = Promise.withResolvers();
+  const { promise: resume, resolve: releaseRead } = Promise.withResolvers();
+  let reads = 0;
+  store.read = async () => {
+    reads++;
+    const snapshot = await originalRead();
+    initialReadStarted();
+    await resume;
+    return snapshot;
+  };
+  const waiting = Promise.all(Array.from({ length: 2 }, () => engine.waitForDispatch(requestId, { timeoutMs: 1_000 })));
+  try {
+    await reading;
+    await writer.controlTask({ ticketId: ticketIds.a, action: 'pause' });
+  } finally {
+    releaseRead();
+  }
+  const [result, peer] = await waiting;
+  assert.equal(result.timedOut, false);
+  assert.deepEqual(result.milestones.map(milestone => milestone.status), ['paused']);
+  result.ticketIds.a = 'caller-local-change';
+  assert.equal(peer.ticketIds.a, ticketIds.a);
+  assert.equal(reads, 2);
+  const same = await engine.waitForDispatch(requestId, { after: result.cursor, timeoutMs: 25 });
+  assert.equal(same.timedOut, true);
+  assert.equal(same.cursor, result.cursor);
+  assert.equal(reads, 3);
+});
+
+test('role operations retain their chosen model on restart and refuse a changed executor binding', async t => {
+  const requests = [];
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const identity = model => `executor-v1:${model}`;
+  const { config, engine, store } = await setup(t, {
+    roleBackendIdentity: identity,
+    async roleExecutor(request) {
+      requests.push({ id: request.operationId, model: request.model });
+      await pending;
+      return { seen: request.input };
+    },
+  });
+  try {
+    const ticket = await engine.submitTask(task('gate'));
+    await engine.pump();
+    await until(async () => (await engine.getTicket(ticket.id)).status === 'needs_role');
+    await engine.pump();
+    await until(() => requests.length === 1);
+    const original = await store.read();
+    assert.equal(original.version, 3);
+    release();
+    await engine.stop();
+
+    await store.update(state => Object.assign(state, structuredClone(original)));
+    const changed = new OrchestratorEngine({ ...config, roleBackendIdentity: model => `executor-v2:${model}` });
+    await changed.waitForIdle();
+    assert.match((await changed.getTicket(ticket.id)).error, /Executor binding for alpha changed/);
+    assert.equal(requests.length, 1);
+
+    await store.update(state => Object.assign(state, structuredClone(original)));
+    const recovered = new OrchestratorEngine({ ...config, roleRouter: new RoleRouter({ models: ['beta', 'alpha'] }) });
+    await recovered.waitForIdle();
+    assert.deepEqual(requests, [requests[0], requests[0]]);
+    assert.equal((await recovered.getTicket(ticket.id)).status, 'completed');
+  } finally {
+    release();
+    await engine.stop();
+  }
+});
 
 async function until(predicate) {
   const deadline = Date.now() + 15000;

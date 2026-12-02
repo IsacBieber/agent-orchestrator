@@ -2,39 +2,36 @@
 
 ## 结论
 
-不重写成通用多租户平台，也不把每条消息都转换成一个 Agent Team。
-
-保留两层：**Orchestrator 管多个任务的生命周期；Harness 管一个任务的执行、证据与验收。** 聊天消息、任务、Agent 实例是三种不同的身份。用户只有一个，不代表只有一个任务；一个任务也不要求只有一个 Agent。
+**Orchestrator 管多个任务的生命周期，Harness 管一个任务的执行、证据与验收。** 聊天消息用请求 ID，任务用票据 ID，每一次已派发的操作用 operation ID。宿主将一句话转换成计划，调度器检查并一次提交，工作在独立工作区内推进。
 
 ```text
 你：连续发消息 / 同时推进不同项目
                  ↓
-宿主入口（CLI / MCP / DeepSeek Cordis；理解意图、提供稳定消息 ID）
+宿主补丁（MCP / 原生工具插件 / JSON 子进程；理解意图）
                  ↓
 Orchestrator 控制面
-  显式路由 + 消息接收回执 → Ticket / Goal DAG → 有界调度 → 任务收件箱
+  同轮任务和跟进 → 持久回执 → Ticket / Goal DAG → 有界调度 → 收件箱和里程碑
                  ↓
-Runner SPI（start / step / role / followup / decide / checkpoint）
+Runner SPI（start / step / followup / decide / checkpoint，按需请求角色执行端）
                  ↓
 单任务 Harness：冻结输入 → Gate → Work → Check → Review → Release
                  ↓
 每个 Ticket 独立 worktree / 目录 + 可恢复的运行记录
 ```
 
-这里的“消息中心”是可靠的任务入口与状态汇总，不是让所有 Agent 共享完整聊天记录、随意互发消息的聊天室。
+每个执行端只需要自己的任务卡和上下文引用。可插拔的入口、Runner、角色执行端通过[接入契约](host-adapters.zh-CN.md)连接。
 
 ## 调研依据
 
-### DeepSeek Harness：本机源码与文档
+### DeepSeek Super-agent 原型与 Harness
 
-来源：`D:/EGG/deepseek-harness`，remote 为 `https://github.com/deepseek-ai/deepseek-harness.git`，本次查看 commit `183f08e`。这是**本地快照结论，不声称是远端最新版**。用户提到的 “super agent” 名称不够确定；本次实际核对的是 subagent 和实验性 Agent Teams，不将两者冒称为同一产品功能。
+DeepSeek 的 `dsh-superagent` 公开原型监听一个 GitHub 仓库，也可接飞书。核对版本为 `8c32a9dc`。项目明确将公开版本定位为研究原型。 [官方公开原型](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4)
 
-- [Agent Teams 文档](https://github.com/deepseek-ai/deepseek-harness/blob/183f08e/docs/subsystems/agent-team.zh.md)：Lead 持久 roster、共享 DAG、带 revision 的 compare-and-set 更新、持久 mailbox。
-- [Subagent 文档](https://github.com/deepseek-ai/deepseek-harness/blob/183f08e/docs/subsystems/subagent.zh.md)：可插拔提供方、单次执行与可继续会话分开、不支持的能力明确拒绝，不能静默降级。
-- mailbox 先持久化 queued message，目标持久化 pending inbox / 用户消息后再确认送达；目标保留 source identity 去重。**接收、投递、执行完成是不同事实。**
-- 任务 writeScopes 是提示性范围，不是文件锁。共享 checkout 的冲突问题不能只靠任务板解决。
+- 原型将外部事件规范化并去重，依据来源和授权决定是否送给 Router。Router 可新建任务、附到已有任务、忽略或停止。创建票据、授权范围和首个执行分派在同一个事务内提交，随后启动 worker。 [事件入口](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc/src/core/intake.ts#L19)、[Router 工具](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc/src/app/tools/main.ts#L88)、[票据事务](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc/src/core/tickets.ts#L32)
+- 任务拥有固定的 worker 会话和目录，重试产生新分派。原型分别记录事件接收、投递到会话、会话消费及执行结果，按确定性状态生成面向人的关注列表。 [会话恢复](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc/src/app/sessions.ts#L138)、[投递去重](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc/src/app/delivery.ts#L26)、[关注分类](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc/src/core/stage.ts#L9)
+- 更新的 Harness 上游（`841f76d3`）中，Agent Teams 提供共享任务板、依赖和版本检查，通信由普通 subagent 控制负责。团队成员共享 checkout，写入范围用于协调。Harness Workflow 提供单次调用中的 `agent`、`parallel`、`pipeline`。 [Agent Teams](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3/docs/subsystems/agent-team.md)、[Workflow](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/workflow/workflow/README.md)
 
-适合借鉴：稳定身份、持久接收回执、明确的能力边界、恢复后续接。当前项目已有 Cordis 插件入口，应复用而不是再复制一个 DSH Agent Teams 系统。
+本项目借鉴稳定身份、持久接收和面向人的状态投影。当前的 worker 由 Runner/执行端驱动。外部事件监听、永久 worker 聊天会话与渠道通知可以经宿主补丁提供。研究原型的 GitHub/飞书流程未接入本项目。
 
 ### Claude：Subagents / Agent Teams / 多 Agent Research
 
@@ -43,8 +40,9 @@ Runner SPI（start / step / role / followup / decide / checkpoint）
 1. [Claude Code Agent Teams](https://code.claude.com/docs/en/agent-teams)
 2. [Claude Code Subagents](https://code.claude.com/docs/en/sub-agents)
 3. [Anthropic：How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system)
+4. [Claude Code Dynamic Workflows](https://code.claude.com/docs/en/workflows)
 
-关键区别：Subagent 适合目标清晰、完成后向主 Agent 汇报的侧任务；Team 适合独立上下文之间持续交换发现、认领共享任务的协作。Research 的 orchestrator-worker 模式尤其适合宽度优先的独立研究，不代表紧耦合代码修改也能等比例受益。
+Subagent 适合目标清晰并向主会话回传结果的分支。Team 适合持续交换发现、共享任务板和并发认领。动态工作流由模型写脚本、运行时执行并行或流水线，保存的结果可在条件满足时复用。针对本项目，把一次性意图理解留给宿主，把依赖约束和重放交给运行时。
 
 对本项目有用的原则：
 
@@ -55,6 +53,10 @@ Runner SPI（start / step / role / followup / decide / checkpoint）
 - 多 Agent 有明显 token / 协调开销；不把“Agent 更多”当作优化指标。
 
 网页描述会随版本变化，本报告不把特定版本的队友恢复、嵌套或模型限制固化成自家 SPI 契约。
+
+### Codex 和 OpenCode
+
+Codex 的原生子代理使用独立线程，也提供 MCP、Skill 和显式线程接口。OpenCode 用角色文件和独立子会话委派，再由主会话取得结果。两者都适合从单一聊天入口启动任务，并展示子任务结果。宿主角色和会话接口具有版本差异，公共接入只需要标准工具注册。OpenCode 随仓库提供的执行器以 V1 CLI 为目标，V2 的 MCP 入口和执行端按其迁移说明另行配置和验证。 [Codex Subagents](https://developers.openai.com/codex/multi-agent/)、[Codex MCP](https://developers.openai.com/codex/mcp/)、[OpenCode Agents](https://opencode.ai/docs/agents/)、[OpenCode V2 迁移](https://opencode.ai/docs/migrate-v1/)
 
 ## 本地项目审计
 
@@ -67,9 +69,9 @@ Runner SPI（start / step / role / followup / decide / checkpoint）
 - CLI / MCP / Cordis 共享工具实现，不需要另写三套调度器。
 - Structure/Harness 已有冻结输入、封存产物、证据、独立检查、决定绑定和不可变 release。
 
-另一个本地 Structure 仓库存在未提交改动，本次只读调研，未修改或覆盖。
+只读核对的本地 Structure `2_tools/harness.py` 与仓库的 2.2.2 fixture 哈希一致。当前 adapter 验证冻结输入、候选与证据的完整性，按需求核对通过证据，要求不同模型复核，最后按人工决定发布。Check 提供的命令和结果需要真实验证来支持。便携 Skill 的机器回执、逐项复核和外部操作批准属于另外的工作流契约。 [Structure 仓库](https://github.com/IsacBieber/Agent-Friendly-Repo-Structure)、[现有 Runner 说明](../runners/agent-task-harness-2.2.2/README.md)
 
-### 本次已落地：可靠消息入口和收件箱
+### 既有消息入口和收件箱
 
 | 能力 | 行为 |
 |---|---|
@@ -87,13 +89,26 @@ Runner SPI（start / step / role / followup / decide / checkpoint）
 
 注意：这不是 DSH 那种完整 queued→delivered 邮箱实现。这里的回执只证明 Orchestrator **接受并路由了输入**；followup 留在队列里直到 runner 可以处理。receipt 中的 ticketId 是最初接收对象，不保证是 handback 之后的最新替代票据。回执不是审计事件流，也还没有压缩/清理策略。
 
+### 新版一轮派工和接入边界
+
+| 能力 | 行为 |
+| --- | --- |
+| 接收计划 | `orch_dispatch` 一次保存这轮的新任务 DAG、精确旧票据补充和幂等回执。无效项使整批提交失败。 |
+| 查询进度 | 按 `requestId` 查看自己的票据和补充处置。`orch_wait_dispatch` 以短时等待和游标返回人工关注、暂停、结束等里程碑。 |
+| 处理变更 | 显式补充绑定原票据。原票据关闭时记录退回或保留，用户可据此明确安排新任务。 |
+| 绑定验收 | 受新版派工管理的票据，审批需要提交人工实际看过的 `checkpointId`。新的候选有新的 ID。 |
+| 宿主适配 | MCP、ESM 工具注册、JSON 子进程共用目录、参数 schema 和调度状态。Cordis 是薄补丁实例。 |
+| 角色执行 | 本地配置可把不同允许的模型映射到不同执行端。重放按原模型、operation ID 和执行端绑定进行。 |
+
+这三类补丁均独立配置，宿主补丁负责工具，Runner 补丁负责单任务流程，角色执行桥负责模型过程。工作区、依赖、审查状态由当前调度器持有。 [接入契约与例子](host-adapters.zh-CN.md)
+
 ### 明确没有解决的风险
 
 1. **单机宿主所有权已补上，使用范围仍有限。** `createHost` 取得独占 OS lease，默认入口自动发现/后台启动常驻服务，让多个 CLI/MCP/Cordis 客户端共享引擎，无须第二个窗口或复制令牌，第二个本地宿主会拒绝启动。原始 store/engine 基础组件、多机共享存储、硬链接/命名空间隔离不在保护范围；详见[服务指南](local-service.zh-CN.md)。
 2. **数据交接必须显式声明，Git 集成必须显式声明。** DAG 已支持按名称 exports/imports，哈希快照会复制到下游独立工作区；单纯 dependsOn 仍只表达先后。另有 publishCommit / integrate 将干净的固定 SHA 合并到下游独立 worktree，冲突中止并进入 attention；不会自动更新源分支，也不能把合并成功等同于集成验收。见[交接指南](artifact-handoff.zh-CN.md)。
 3. **操作可重放不等于外部副作用 exactly-once。** 模型、发布 API、发送消息等仍需 executor 按 operationId 缓存、查询或业务幂等。未知是否执行成功时不能盲目重试。
-4. **followup 不是实时 steer。** 运行中角色不会被本次输入中途打断，Runner 到可接受阶段后才消费；没有提供取消和抢占 API。
-5. **收件箱是只读投影。** 未增加实时通知、已读游标、Web UI，也未把任何模型的自报进度当作完成凭证。
+4. **followup 在操作边界消费。** 暂停和取消在当前操作结算后生效。实时 steer 和进程树抢占需要执行端提供单独的能力。
+5. **待处理事项可从收件箱和派工里程碑查询。** 等待由当前宿主回合发起，跨回合推送和服务端通知队列仍是可选后续能力。
 6. **没有把“当前会话不需审批”偷换成全产品的自动批准。** Harness 的验收与发布规则原样保留；若未来做自动通过，应显式配置、绑定有效证据，不能无条件伪造 Human Decision。
 7. **目前按 source root 组织 store / workspace。** 多项目的统一 UI 可先聚合多个本地宿主，不要假装一个票据已经能自由选择任意仓库。
 
@@ -101,8 +116,8 @@ Runner SPI（start / step / role / followup / decide / checkpoint）
 
 用户说：
 
-- “帮我修 A；另外调研 B” → 两个 `new` Ticket，独立执行。
-- “刚才那个 A，再加一条验收要求” → 明确 A 的 ticketId，`followup`。
+- “帮我修 A；另外调研 B” → 一次 `orch_dispatch` 中的两个独立任务。
+- “刚才那个 A，再加一条验收要求” → `orch_dispatch` 的 `followups` 指向 A 的 ticketId。
 - “看看目前哪些要处理” → inbox，先呈现 attention，再 active / queued。
 - “A 做完后，根据产物做 C” → 建 DAG 的同时明确数据交接；用 exports/imports 指定文件，或 publishCommit/integrate 指定 Git 代码版本，不能只连一条边。
 
@@ -122,8 +137,22 @@ Runner SPI（start / step / role / followup / decide / checkpoint）
 
 - 取消、重试、暂停需要持久状态与 executor 取消协议，不能只改一个 status 字段。
 - 已实现持久 operation 次数预算，默认每票据 200 次；耗时、精确 token / 金额预算尚未实现。
-- 通知事件序号 + 客户端已读游标；只在需关注、完成、失败时打扰，其他进度默认安静。
+- 派工等待已有基于最新状态的里程碑游标。跨回合通知、已读状态和可重放事件序列需要独立设计。
 - 历史归档、receipt 保留策略、快照损坏恢复。
+
+### 正确性边界与复现
+
+| 环节 | 当前保证与边界 |
+| --- | --- |
+| 接收计划 | 票据、显式补充与接收回执在同一份状态提交。同 ID 同内容取回原回执，参数冲突会拒绝。明确的票据 ID 保护补充目标。 |
+| 重启恢复 | 已派发的操作恢复时沿用原 `operationId`。外部动作是否只产生一次效果取决于执行端能否按该 ID 去重或查回结果。 |
+| 验收与交接 | 决定绑定本轮检查点，产物按固定版本和哈希交接。Harness 核对需求覆盖和证据完整性。检查命令的实际执行仍依赖受信任的验证器。 |
+
+本地故障注入让模拟执行端先记录一次副作用，再强制结束调度器进程。重启后，同一 `operationId` 在日志中出现两次。该实验覆盖进程崩溃窗口，复现只写临时文件。
+
+优先收紧执行端契约。可幂等的外部接口使用 `operationId` 作为幂等键。有查询能力的接口在恢复时先对账。无法去重或查询的动作应保留结果不明的状态，等人工核对。故障注入应覆盖动作前、动作完成后和结果提交后三个位置。 [AWS 幂等重试设计](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/)
+
+单任务验证应由受信任的进程记录命令、工作目录、退出码、日志哈希和被验收的候选版本。模型复核可以在这些记录上逐项判断需求是否满足。
 
 ### P3：可选团队协作
 
@@ -131,7 +160,7 @@ Runner SPI（start / step / role / followup / decide / checkpoint）
 
 ## 验证范围
 
-自动测试覆盖：既有 Runner SPI / DAG / worktree / 模型隔离 / MCP / Cordis / Harness 集成，以及新增的新旧任务路由、并发重投去重、重启后回执、补充不重复、无效请求原子失败、旧状态兼容收件箱和 CLI 并发配置。
+本地自动测试覆盖 Runner SPI、DAG、worktree、隔离的双执行端、原生宿主和子进程宿主目录一致、MCP 等待时仍可提交决定、Cordis 工具注册、重启重放、无效批次回滚、补充去重和抗过期审批。Harness 集成使用与本地 Structure 文件哈希相同的 2.2.2 fixture、真实 Python Runner 和隔离仓库，角色进程使用本地模拟。
 
 没有用真实付费模型做端到端验证。已经测试同机双进程经 createHost 的所有权排斥与常驻服务接入，但不保证绕开该入口的原始 store 写入、多机共享文件系统或外部副作用恰好一次。产物交接已有自动回归；前端、自动更新主分支、进程树监管和真实付费模型验证仍未实现。
 

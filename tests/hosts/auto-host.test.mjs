@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -78,6 +78,24 @@ test('an existing manually started service is discovered, not duplicated or reco
   await assert.rejects(mismatch.call('orch_inbox', {}), /different maxConcurrency/);
   await host.close();
   assert.equal((await fetch(service.url + '/health', { headers: { Authorization: `Bearer ${service.token}` } })).status, 200);
+});
+
+test('a running scheduler freezes the role backend table and can stop after the file changes', async t => {
+  const { options, settings } = await setup(t);
+  const file = path.join(options.root, 'role-backends.json');
+  const backend = { id: 'local', models: ['test/model'], command: process.execPath, args: ['--version'] };
+  await writeFile(file, JSON.stringify([backend]));
+  const configured = { ...options, roleBackends: 'role-backends.json' };
+  const first = await createAutoHost(configured);
+  t.after(() => first.close());
+  assert.ok((await first.call('orch_list_runners', {})).runners.some(runner => runner.id === runnerId));
+  await writeFile(file, JSON.stringify([{ ...backend, args: ['--help'] }]));
+  const mismatched = await createAutoHost(configured);
+  t.after(() => mismatched.close());
+  await assert.rejects(mismatched.call('orch_inbox', {}), /different roleBackends/);
+  await writeFile(file, '{');
+  assert.deepEqual(await stopAutoService(configured), { running: true, stopping: true });
+  await until(async () => !await readDescriptor(settings.file));
 });
 
 test('stale discovery never permits stealing a live embedded host lease', { timeout: 15_000 }, async t => {

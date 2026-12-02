@@ -61,6 +61,6 @@ node bin/orch.mjs --root "D:/project" cancel TICKET_ID "需求取消" --request-
 
 ## 持久化和升级
 
-旧 version-1 状态仍能读取，无需事先迁移。首次有效使用 task control 时，在同一次原子提交中标记为 **store version 2**，后续保留该版本；这不是 SPI 升级，Runner wire contract 仍为 1.0。旧宿主会拒绝 version 2，而不是无视 pause / cancelRequest 并继续执行。不支持手改版本号降级；需要回退应使用控制前的备份并核实外部副作用。
+调度器可直接读取 store v1–v3。首次有效使用 task control 时，存储在同一次原子提交中升至至少 v2。已升为 v3 的状态保留 v3。调度器支持相应版本才可以打开存储，Runner wire contract 继续使用 1.0。回退时使用相应版本的备份并核实外部副作用。
 
 升级代码前先让运行中的后台服务 `stop`，待其退出后再调用工具，避免仍在旧内存代码里的服务不认识新工具。窗口退出、服务重启不会自动解除暂停或丢失取消请求。当前没有自动通知订阅、全进程树取消或付费模型调用计费；这些边界不要宣传成已经实现。

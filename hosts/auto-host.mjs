@@ -61,7 +61,7 @@ function launch(options) {
 export async function createAutoHost(options = {}) {
   const url = options.url ?? process.env.ORCH_SERVICE_URL;
   if (url) return createRemoteHost({ url, token: options.token ?? process.env.ORCH_SERVICE_TOKEN });
-  if (options.roleExecutor) throw new TypeError('Background hosts require roleCommand or opencode, not an in-memory roleExecutor; use createHost for embedding');
+  if (options.roleExecutor) throw new TypeError('Background hosts use roleBackends, roleCommand, or opencode. Use createHost for an in-memory roleExecutor');
   const settings = await serviceSettings(options);
   let pending;
   let closed = false;
@@ -99,8 +99,8 @@ export async function createAutoHost(options = {}) {
 
 /** Stop only an already discovered scheduler. Never start one just to stop it. */
 export async function stopAutoService(options = {}) {
-  const settings = await serviceSettings(options);
-  const found = await discover({ ...settings, explicit: ['root', 'store'] });
+  const settings = await serviceSettings(options, { identityOnly: true });
+  const found = await discover(settings);
   if (!found) return { running: false };
   if (found.stopping) return { running: true, stopping: true };
   const response = await fetch(new URL('/shutdown', found.descriptor.url), {

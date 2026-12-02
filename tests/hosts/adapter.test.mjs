@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { createHostAdapter } from 'agent-orchestrator/host';
+
+const exec = promisify(execFile);
+const cli = fileURLToPath(new URL('../../bin/orch.mjs', import.meta.url));
+const runner = fileURLToPath(new URL('../../runners/simple-v3-mock/runner.manifest.json', import.meta.url));
+
+test('an independent host can use the same public catalog through Node and a JSON subprocess', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'orch-native-adapter-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const store = path.join(root, 'state.json');
+  const native = createHostAdapter({ standalone: true, root, store, runners: runner, autoPump: false, url: '' });
+  t.after(() => native.close());
+
+  const jsonCli = async (args, input) => {
+    const run = exec(process.execPath, [cli, ...args], { windowsHide: true, timeout: 10_000 });
+    run.child.stdin.end(input === undefined ? undefined : JSON.stringify(input), 'utf8');
+    const { stdout, stderr } = await run;
+    assert.equal(stderr, '');
+    return JSON.parse(stdout);
+  };
+  const catalog = await jsonCli(['tools']);
+  assert.equal(catalog.protocolVersion, native.protocolVersion);
+  assert.equal(catalog.instructions, native.instructions);
+  assert.deepEqual(catalog.tools, native.listTools());
+  const dispatchTool = native.listTools().find(tool => tool.name === 'orch_dispatch');
+  dispatchTool.inputSchema.required.length = 0;
+  await assert.rejects(native.call('orch_dispatch', {}), /requestId is required/);
+  await assert.rejects(native.call('missing'), /Unknown orchestrator tool/);
+  assert.deepEqual(await readdir(root), []);
+
+  const request = { requestId: 'portable-chat-turn', runnerId: 'simple-v3-mock', tasks: [{ id: 'work', prompt: '跨宿主派工' }] };
+  const receipt = await native.call('orch_dispatch', request);
+  assert.equal((await native.call('orch_status', { requestId: request.requestId })).tasks.work.status, 'queued');
+  await native.close();
+  await assert.rejects(native.call('orch_status', { requestId: request.requestId }), /closing/);
+
+  const args = ['--standalone', '--root', root, '--store', store, '--runners', runner];
+  assert.deepEqual(await jsonCli([...args, 'call', 'orch_dispatch'], request), receipt);
+  await jsonCli([...args, 'call', 'orch_pump'], { wait: true });
+  const result = await jsonCli([...args, 'status', '--request-id', request.requestId]);
+  assert.equal(result.tasks.work.status, 'completed');
+  assert.equal(result.tasks.work.id, receipt.ticketIds.work);
+});
+
+test('two role backends plug into one provider-free scheduler through the process contract', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'orch-role-backends-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const manifest = path.join(root, 'runner.manifest.json');
+  const runnerScript = path.join(root, 'runner.mjs');
+  const backendScript = path.join(root, 'role.mjs');
+  const backendFile = path.join(root, 'roles.json');
+  const models = ['example/build', 'example/review'];
+  const backends = ['builder', 'auditor'].map((id, index) => ({
+    id, command: process.execPath, args: [backendScript, id], models: [models[index]],
+  }));
+  await Promise.all([
+    writeFile(manifest, JSON.stringify({ id: 'custom-runner', spiVersion: '1.0', command: process.execPath, args: [runnerScript] })),
+    writeFile(backendFile, JSON.stringify(backends)),
+    writeFile(runnerScript, `
+import assert from 'node:assert/strict';
+let input = '';
+for await (const chunk of process.stdin.setEncoding('utf8')) input += chunk;
+const req = JSON.parse(input);
+const [operation] = process.argv.slice(2);
+let result;
+if (operation === 'start') {
+  result = { status: 'needs_role', opaqueToken: 'work', role: 'work', input: req.prompt };
+} else if (req.opaqueToken === 'work') {
+  assert.equal(req.roleResult.output.executor, 'builder');
+  assert.equal(req.roleResult.output.input, '一个第三方宿主的任务');
+  result = { status: 'needs_role', opaqueToken: 'review', role: 'reviewer', input: 'verify' };
+} else {
+  assert.equal(req.roleResult.output.executor, 'auditor');
+  assert.equal(req.roleResult.output.input, 'verify');
+  result = { status: 'completed', opaqueToken: 'done', output: req.roleResult.output };
+}
+console.log(JSON.stringify(result));
+`, 'utf8'),
+    writeFile(backendScript, `
+import assert from 'node:assert/strict';
+let input = '';
+for await (const chunk of process.stdin.setEncoding('utf8')) input += chunk;
+const req = JSON.parse(input);
+const [executor] = process.argv.slice(2);
+assert.equal(req.workspace, process.cwd());
+assert.ok(req.operationId);
+console.log(JSON.stringify({ executor, model: req.model, input: req.input }));
+`, 'utf8'),
+  ]);
+
+  const native = createHostAdapter({ standalone: true, root, runners: manifest, roleBackends: 'roles.json', autoPump: false, url: '' });
+  t.after(() => native.close());
+  const receipt = await native.call('orch_dispatch', { requestId: 'two-backends', runnerId: 'custom-runner',
+    tasks: [{ id: 'task', prompt: '一个第三方宿主的任务' }],
+  });
+  await native.call('orch_pump', { wait: true });
+  const task = await native.call('orch_status', { ticketId: receipt.ticketIds.task });
+  assert.equal(task.status, 'completed', task.error);
+  assert.deepEqual(task.ticketModels, { work: models[0], reviewer: models[1] });
+  assert.deepEqual(task.output, { executor: 'auditor', model: models[1], input: 'verify' });
+  await native.close();
+
+  const conflicting = createHostAdapter({ standalone: true, root, runners: manifest,
+    roleBackends: [...backends, { ...backends[0], id: 'overlapping' }], url: '',
+  });
+  t.after(() => conflicting.close());
+  await assert.rejects(conflicting.call('orch_list_runners'), /belongs to more than one role backend/);
+});

@@ -1,16 +1,17 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
-import { createHost, createTools } from './mcp-server.mjs';
+import { createHost } from './host-runtime.mjs';
 import { serviceSettings, writeDescriptor, removeDescriptor } from './service-discovery.mjs';
+import { createTools } from './tool-contract.mjs';
 
 const maxBody = 1024 * 1024;
 const digest = text => createHash('sha256').update(text).digest();
 
 /** Authenticated loopback-only service. It owns the engine; clients never open its store. */
-export async function startLocalService({ port = 0, token = randomBytes(32).toString('hex'), ...options } = {}) {
+export async function startLocalService({ port = 0, token = randomBytes(32).toString('hex'), projectConfig, ...options } = {}) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Port must be an integer from 0 to 65535');
   if (typeof token !== 'string' || token.length < 32 || /\s/.test(token)) throw new TypeError('Service token must have at least 32 characters and no whitespace');
-  const settings = await serviceSettings(options);
+  const settings = await serviceSettings({ ...options, projectConfig });
   const host = await createHost({ ...options, ...settings.launch, autoPump: true });
   const instanceId = randomUUID();
   let descriptor;

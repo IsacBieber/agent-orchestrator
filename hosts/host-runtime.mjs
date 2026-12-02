@@ -1,0 +1,161 @@
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { acquireStoreLease } from '../src/core/store-lease.mjs';
+import { indexRoleBackends, readRoleBackends } from './role-backends.mjs';
+import { expandProjectConfig } from './project-config.mjs';
+import {
+  AtomicFileStore, createWorkspaceManager, OrchestratorEngine, RoleRouter, RunnerRegistry,
+} from '../src/index.mjs';
+
+const builtInRunners = fileURLToPath(new URL('../runners/', import.meta.url));
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function execute(command, args, input, { cwd, env } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(command, args, {
+      cwd, env, encoding: 'utf8', windowsHide: true, timeout: 600_000, maxBuffer: 8 * 1024 * 1024,
+    }, (error, stdout, stderr) => {
+      if (error) reject(new Error(`Role process failed (${error.code ?? error.signal}): ${stderr.trim().slice(0, 1500)}`));
+      else resolve(stdout);
+    });
+    child.stdin.on('error', error => {
+      if (!['EPIPE', 'ERR_STREAM_DESTROYED'].includes(error.code)) reject(error);
+    });
+    child.stdin.end(input, 'utf8');
+  });
+}
+
+async function executeRole(command, args, request) {
+  return JSON.parse(await execute(command, args, JSON.stringify(request) + '\n', { cwd: request.workspace }));
+}
+
+function openCodeExecutor(command) {
+  return async request => {
+    const { model, workspace, role, operationId } = request;
+    const cache = new AtomicFileStore(path.join(workspace, '.agent-orchestrator', 'opencode-roles.json'));
+    const existing = (await cache.read()).roleResults?.[operationId];
+    if (existing !== undefined) return existing;
+    const prompt = [
+      'Perform this orchestrator role in the current workspace. Use the supplied role input and mandate.',
+      'Use operationId to recognize retries. Keep changes safe to repeat.',
+      'End with exactly one JSON object as the final text, without Markdown fences.',
+      JSON.stringify(request),
+    ].join('\n');
+    const stdout = await execute(command, [
+      'run', '--format', 'json', '--agent', `orch-${role}`, '--model', model, '--dir', workspace,
+    ], prompt + '\n', {
+      cwd: workspace,
+      env: {
+        ...process.env,
+        OPENCODE_CONFIG_CONTENT: JSON.stringify({ mcp: { orch: { enabled: false } } }),
+      },
+    });
+    const parts = [];
+    for (const line of stdout.split(/\r?\n/).filter(Boolean)) {
+      const event = JSON.parse(line);
+      if (event.type === 'error') throw new Error(`OpenCode role failed: ${JSON.stringify(event.error)}`);
+      if (event.type === 'text') parts.push(event.part.text);
+    }
+    const last = parts.at(-1);
+    if (!last) throw new Error('OpenCode returned no text for the role result');
+    const result = JSON.parse(last);
+    if (!object(result)) throw new Error('OpenCode role result must be a JSON object');
+    await cache.update(state => {
+      state.roleResults ??= {};
+      state.roleResults[operationId] = result;
+    });
+    return result;
+  };
+}
+
+/** Build a host with a caller-supplied executor or an explicitly configured role process. */
+export async function createHost(options = {}) {
+  const {
+    root = process.env.ORCH_ROOT ?? process.cwd(),
+    store: storePath = process.env.ORCH_STORE ?? path.join(root, '.agent-orchestrator', 'store.json'),
+    runners = process.env.ORCH_RUNNERS?.split(path.delimiter) ?? builtInRunners,
+    models = process.env.ORCH_MODELS?.split(',').map(model => model.trim()),
+    policies, roleExecutor, roleCommand = process.env.ORCH_ROLE_COMMAND && JSON.parse(process.env.ORCH_ROLE_COMMAND),
+    roleBackends = process.env.ORCH_ROLE_BACKENDS,
+    opencode = process.env.ORCH_OPENCODE,
+    autoPump = true, maxConcurrency = Number(process.env.ORCH_MAX_CONCURRENCY ?? 2),
+    maxOperations = Number(process.env.ORCH_MAX_OPERATIONS ?? 200),
+  } = await expandProjectConfig(options);
+  const [registry, workspaceManager, backends] = await Promise.all([
+    RunnerRegistry.discover(runners), createWorkspaceManager(root), readRoleBackends(roleBackends, root),
+  ]);
+  if (backends && (roleExecutor || roleCommand || opencode)) {
+    throw new Error('Choose roleBackends, roleCommand, opencode, or roleExecutor as the role execution configuration');
+  }
+  const backendByModel = backends && indexRoleBackends(backends);
+  if (backendByModel && models && (!Array.isArray(models) || models.some(model => !backendByModel.has(model)))) {
+    throw new Error('Every configured role model must belong to a role backend');
+  }
+  if (roleCommand && (!Array.isArray(roleCommand) || !roleCommand.length ||
+      roleCommand.some(part => typeof part !== 'string') || !roleCommand[0].trim())) {
+    throw new TypeError('Role command must be a JSON array containing an executable and optional arguments');
+  }
+  if (!roleExecutor && (roleCommand || opencode) && !models) {
+    throw new Error('Set ORCH_MODELS or --models when using a role process');
+  }
+  const executeConfiguredRole = backendByModel ? async request => {
+    const backend = backendByModel.get(request.model);
+    return executeRole(backend.command, backend.args, request);
+  } : roleCommand ? request => {
+    const [program, ...args] = roleCommand;
+    return executeRole(program, args, request);
+  } : opencode ? openCodeExecutor(opencode) : async ({ role }) => {
+    throw new Error(`No executor configured for ${role}. Set ORCH_ROLE_BACKENDS, ORCH_ROLE_COMMAND, or ORCH_OPENCODE`);
+  };
+  const lease = await acquireStoreLease(storePath);
+  try {
+    let writable = true;
+    const store = new AtomicFileStore(lease.file, { assertWritable() {
+      if (!writable) throw new Error('Host store is closed');
+    } });
+    const engine = new OrchestratorEngine({
+      store, registry, workspaceManager, autoPump, maxConcurrency, maxOperations,
+      roleRouter: new RoleRouter({ models: models ?? (backendByModel ? [...backendByModel.keys()] : ['unconfigured']), policies }),
+      roleExecutor: roleExecutor ?? executeConfiguredRole,
+      roleBackendIdentity: backendByModel ? model => backendByModel.get(model)?.identity : undefined,
+    });
+    let closing = false;
+    const calls = new Set();
+    const run = action => {
+      if (closing) return Promise.reject(new Error('Host is closing'));
+      const call = Promise.resolve().then(action);
+      calls.add(call);
+      void call.finally(() => calls.delete(call)).catch(() => {});
+      return call;
+    };
+    // Bind methods to the actual instance so private engine fields stay private.
+    const publicEngine = new Proxy(engine, { get(target, key) {
+      const value = Reflect.get(target, key);
+      return typeof value === 'function' ? (...args) => run(() => value.apply(target, args)) : value;
+    } });
+    let closed;
+    return { engine: publicEngine, registry, store, workspaceManager,
+      close({ drain = autoPump } = {}) {
+        if (closed) return closed;
+        closing = true;
+        closed = (async () => {
+          await Promise.allSettled([...calls]);
+          // Keep ownership while runners/roles are still executing. Paused tickets remain persisted.
+          try {
+            if (drain) await engine.waitForIdle();
+          } finally {
+            await engine.stop();
+            writable = false;
+            await store.flush();
+            await lease.release();
+          }
+        })();
+        return closed;
+      },
+    };
+  } catch (error) {
+    await lease.release();
+    throw error;
+  }
+}

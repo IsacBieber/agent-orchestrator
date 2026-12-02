@@ -86,14 +86,15 @@ test('mixed runner goal reworks, separates role models, releases through Harness
     },
   };
   engine = new OrchestratorEngine(settings);
-  const goal = await engine.submitGoalDag({
+  const requestId = 'chat-with-harness';
+  const dispatch = await engine.dispatchMessage({ requestId,
     tasks: [
       { id: 'implementation', runnerId: harnessId, prompt: '生成已修订的中文交付文件。' },
       { id: 'parallel', runnerId: mockId, prompt: '并行回显', mandate: { awaitApproval: true } },
       { id: 'dependent', runnerId: mockId, prompt: '等待交付发布', dependsOn: ['implementation'] },
     ],
   });
-  const { implementation, parallel, dependent } = goal.ticketIds;
+  const { implementation, parallel, dependent } = dispatch.ticketIds;
   mockTicketId = parallel;
   assert.equal(await engine.pump(), 2);
   await engine.waitForIdle();
@@ -121,21 +122,23 @@ test('mixed runner goal reworks, separates role models, releases through Harness
 
   // Open the same persisted store again before the human decision.
   engine = new OrchestratorEngine(settings);
-  const checkpoint = await engine.getCheckpoint(implementation);
+  const { checkpoint, checkpointId } = await engine.getCheckpointRecord(implementation);
   assert.equal(checkpoint.stage, 'WAIT_HUMAN');
   assert.equal(checkpoint.round, 'round_002');
   assert.equal(checkpoint.review.review_kind, 'PASS');
   assert.match(checkpoint.reviewText, /自动检查：PASS/);
   assert.deepEqual(checkpoint.allowedDecisions, ['approve', 'reject']);
-  assert.equal((await engine.getCheckpoint(parallel)).echoed, '并行回显');
-  await engine.submitDecision(implementation, { action: 'approve', feedback: '验收通过' });
-  await engine.submitDecision(parallel, { action: 'approve' });
+  const parallelCheckpoint = await engine.getCheckpointRecord(parallel);
+  assert.equal(parallelCheckpoint.checkpoint.echoed, '并行回显');
+  await engine.submitDecision(implementation, { action: 'approve', feedback: '验收通过' }, { checkpointId });
+  await engine.submitDecision(parallel, { action: 'approve' }, parallelCheckpoint);
   await engine.waitForIdle();
   const completed = await engine.getTicket(implementation);
   assert.equal(completed.status, 'completed', completed.error);
   assert.equal(completed.output.release, '5_release/release_001');
   assert.equal((await engine.getTicket(dependent)).status, 'completed');
-  assert.equal((await engine.getGoal(goal.id)).status, 'completed');
+  assert.equal((await engine.getGoal(dispatch.goalId)).status, 'completed');
+  assert.equal((await engine.getDispatch(requestId)).tasks.implementation.status, 'completed');
   const release = path.join(completed.workspace.path, completed.output.release);
   const releaseMeta = await readFile(path.join(release, 'meta.md'), 'utf8');
   assert.ok(releaseMeta.includes(`review_id：${checkpoint.review.review_id}`));

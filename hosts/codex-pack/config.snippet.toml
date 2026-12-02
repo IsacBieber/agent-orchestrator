@@ -1,0 +1,9 @@
+# Merge into the target checkout's .codex/config.toml.
+# Use absolute paths. Forward slashes also work on Windows.
+[mcp_servers.orch]
+command = "node"
+args = [
+  "/absolute/path/to/agent-orchestrator/bin/orch.mjs",
+  "--root", "/absolute/path/to/source-checkout",
+  "mcp",
+]

@@ -5,21 +5,28 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canonicalStorePath } from '../src/core/store-lease.mjs';
 import { replaceFile } from '../src/core/atomic-file.mjs';
+import { readRoleBackends } from './role-backends.mjs';
+import { expandProjectConfig } from './project-config.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const defaults = fileURLToPath(new URL('../runners/', import.meta.url));
-const envKeys = { runners: 'ORCH_RUNNERS', models: 'ORCH_MODELS', roleCommand: 'ORCH_ROLE_COMMAND',
+const envKeys = { runners: 'ORCH_RUNNERS', models: 'ORCH_MODELS', roleCommand: 'ORCH_ROLE_COMMAND', roleBackends: 'ORCH_ROLE_BACKENDS',
   opencode: 'ORCH_OPENCODE', maxConcurrency: 'ORCH_MAX_CONCURRENCY', maxOperations: 'ORCH_MAX_OPERATIONS' };
 
-export async function serviceSettings(options = {}) {
+export async function serviceSettings(options = {}, { identityOnly = false } = {}) {
   const root = await realpath(path.resolve(options.root ?? process.env.ORCH_ROOT ?? process.cwd()));
   const store = await canonicalStorePath(options.store ?? process.env.ORCH_STORE ?? path.join(root, '.agent-orchestrator/store.json'));
+  const directory = path.resolve(options.serviceDirectory ?? process.env.ORCH_SERVICE_DIRECTORY ?? path.join(os.homedir(), '.agent-orchestrator/services'));
+  const file = path.join(directory, `${hash(store)}.json`);
+  if (identityOnly) return { file, hashes: { root: hash(root), store: hash(store) }, explicit: ['root', 'store'], launch: { root, store } };
+  options = await expandProjectConfig({ ...options, root });
   const runners = options.runners ?? process.env.ORCH_RUNNERS?.split(path.delimiter) ?? defaults;
   const launch = {
     root, store, runners: (Array.isArray(runners) ? runners : [runners]).map(item => path.resolve(item)),
     models: options.models ?? process.env.ORCH_MODELS?.split(',').map(item => item.trim()),
     policies: options.policies,
     roleCommand: options.roleCommand !== undefined ? options.roleCommand : (process.env.ORCH_ROLE_COMMAND ? JSON.parse(process.env.ORCH_ROLE_COMMAND) : undefined),
+    roleBackends: await readRoleBackends(options.roleBackends ?? process.env.ORCH_ROLE_BACKENDS, root),
     opencode: options.opencode ?? process.env.ORCH_OPENCODE,
     maxConcurrency: options.maxConcurrency !== undefined ? options.maxConcurrency : Number(process.env.ORCH_MAX_CONCURRENCY ?? 2),
     maxOperations: options.maxOperations !== undefined ? options.maxOperations : Number(process.env.ORCH_MAX_OPERATIONS ?? 200),
@@ -28,8 +35,6 @@ export async function serviceSettings(options = {}) {
     if (!Number.isSafeInteger(launch[key]) || launch[key] < 1) throw new RangeError(`${key} must be a positive integer`);
   }
   if (launch.opencode && /[/\\]/.test(launch.opencode)) launch.opencode = path.resolve(launch.opencode);
-  const directory = path.resolve(options.serviceDirectory ?? process.env.ORCH_SERVICE_DIRECTORY ?? path.join(os.homedir(), '.agent-orchestrator/services'));
-  const file = path.join(directory, `${hash(store)}.json`);
   const hashes = Object.fromEntries(Object.entries(launch).map(([key, value]) => [key, hash(value ?? null)]));
   const explicit = ['root', 'store', ...Object.keys(envKeys).filter(key => options[key] !== undefined || process.env[envKeys[key]] !== undefined)];
   if (options.policies !== undefined) explicit.push('policies');

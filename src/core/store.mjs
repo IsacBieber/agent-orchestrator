@@ -4,6 +4,7 @@ import path from 'node:path';
 import { replaceFile } from './atomic-file.mjs';
 
 const writes = new Map();
+const commitListeners = new Map();
 
 function emptyState() {
   return { version: 1, turn: 0, tickets: {}, goals: {}, subscriptions: {}, notices: [] };
@@ -38,8 +39,20 @@ export class AtomicFileStore {
       throw error;
     }
     const state = JSON.parse(content);
-    if (![1, 2].includes(state?.version)) throw new Error('Unsupported store version');
+    if (![1, 2, 3].includes(state?.version)) throw new Error('Unsupported store version');
     return state;
+  }
+
+  /** Observe committed JSON snapshots from writers in this process. */
+  subscribeToCommits(listener) {
+    const key = this.#key();
+    const listeners = commitListeners.get(key) ?? new Set();
+    commitListeners.set(key, listeners);
+    const subscription = content => listener(content);
+    listeners.add(subscription);
+    return () => {
+      if (listeners.delete(subscription) && listeners.size === 0) commitListeners.delete(key);
+    };
   }
 
   /** Commit the changes made by a synchronous mutator and return its result. */
@@ -55,7 +68,13 @@ export class AtomicFileStore {
         throw new TypeError('Store mutator must be synchronous');
       }
       const after = JSON.stringify(state);
-      if (after !== before) await this.#write(after);
+      if (after !== before) {
+        await this.#write(after);
+        for (const notify of [...(commitListeners.get(key) ?? [])]) {
+          // Observers cannot turn an already committed write into a failed transaction.
+          try { notify(after); } catch {}
+        }
+      }
       return result;
     });
     const tail = pending.catch(() => {});

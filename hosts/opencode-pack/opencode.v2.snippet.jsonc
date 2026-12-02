@@ -1,0 +1,17 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "orch": {
+        "type": "local",
+        "protocol": "legacy",
+        "codemode": false,
+        "command": [
+          "node", "/absolute/path/to/agent-orchestrator/bin/orch.mjs",
+          "--root", "/absolute/path/to/source-checkout",
+          "mcp"
+        ]
+      }
+    }
+  }
+}

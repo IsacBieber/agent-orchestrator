@@ -338,6 +338,9 @@ class Adapter:
         if stage == "REVIEWER":
             role_input["checkPath"] = f"{base}/check-draft.json"
             role_input["checkVerdict"] = state["check"]["verdict"]
+            role_input["evidenceIndexPath"] = f"{base}/evidence/index.md"
+            role_input["evidenceIndexSha"] = state["evidenceSha"]
+            role_input["artifactSha"] = state["artifactSha"]
         self.emit(stage, "needs_role", state, role=role, role_input=role_input)
 
     def role_result(self, stage):
@@ -503,9 +506,17 @@ class Adapter:
         require(field(baseline, "review_id", "NONE") in ("NONE", ""), "An existing review is pending")
         write(self.root / DECISION, baseline)
         review = self.harness.mutate("review", "--round", state["round"], "--kind", state["kind"])
+        base = folder.relative_to(self.root).as_posix()
+        acceptance = {"round": state["round"], "revision": state["revision"], "kind": state["kind"],
+                      "inputPath": f"{base}/input.md", "checkPath": f"{base}/check.md"}
+        if "evidenceSha" in state:
+            acceptance.update(evidenceIndexPath=f"{base}/evidence/index.md",
+                              evidenceIndexSha=state["evidenceSha"],
+                              artifactDir=f"{base}/artifact", artifactSha=state["artifactSha"])
         self.emit("WAIT_HUMAN", "awaiting_human", {**state, "review": review}, output={
             "review": review, "reviewPath": REVIEW.as_posix(), "decisionPath": DECISION.as_posix(),
             "reviewText": read(self.root / REVIEW),
+            "acceptance": acceptance,
             "allowedDecisions": ["approve", "reject"] if state["kind"] == "PASS" else ["reject"],
         })
 

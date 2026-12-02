@@ -69,6 +69,26 @@ test('failed mutations keep the previous snapshot and allow later writes', async
   assert.equal(await readFile(file, 'utf8'), before);
   await store.update(state => { state.turn++; });
   assert.equal((await store.read()).turn, 2);
-  await writeFile(file, '{"version":3}');
+  await writeFile(file, '{"version":4}');
   await assert.rejects(store.read(), /Unsupported store version/);
+});
+
+test('commit observers share the file key and only see successful changes', async t => {
+  const { file, store } = await setup(t);
+  const writer = new AtomicFileStore(file);
+  const seen = [];
+  const remove = store.subscribeToCommits(content => seen.push(JSON.parse(content).turn));
+  const removeFailing = store.subscribeToCommits(() => { throw new Error('observer failed'); });
+  t.after(remove);
+  t.after(removeFailing);
+  await writer.update(state => { state.turn = 1; });
+  await writer.update(state => state.turn);
+  await assert.rejects(writer.update(state => {
+    state.turn = 2;
+    throw new Error('mutation failed');
+  }), /mutation failed/);
+  remove();
+  await writer.update(state => { state.turn = 3; });
+  assert.deepEqual(seen, [1]);
+  assert.equal((await store.read()).turn, 3);
 });

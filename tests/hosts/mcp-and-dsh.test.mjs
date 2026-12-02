@@ -20,7 +20,7 @@ const mcp = at('../../hosts/mcp-server.mjs');
 const runner = at('../../runners/simple-v3-mock/runner.manifest.json');
 const runnerId = 'simple-v3-mock';
 const names = [
-  'orch_list_runners', 'orch_submit_task', 'orch_submit_goal_dag', 'orch_route_message',
+  'orch_list_runners', 'orch_submit_task', 'orch_submit_goal_dag', 'orch_route_message', 'orch_dispatch', 'orch_wait_dispatch',
   'orch_inbox', 'orch_status', 'orch_checkpoint', 'orch_decide', 'orch_control_task', 'orch_pump',
 ];
 
@@ -79,6 +79,7 @@ test('stdio MCP negotiates a session and exposes the complete orchestration surf
   } });
   assert.equal(initialized.result.protocolVersion, '2025-06-18');
   assert.deepEqual(initialized.result.capabilities, { tools: {} });
+  assert.match(initialized.result.instructions, /one orch_dispatch call/);
   send({ method: 'notifications/initialized' });
   const listed = (await request('tools/list')).result.tools;
   assert.deepEqual(listed.map(entry => entry.name), names);
@@ -103,12 +104,34 @@ test('stdio MCP negotiates a session and exposes the complete orchestration surf
   });
   await tool('orch_pump', { wait: true });
   assert.equal((await tool('orch_checkpoint', { ticketId: ticket.id })).checkpoint.echoed, '追加输入');
+  await tool('orch_decide', { ticketId: ticket.id, decision: { action: 'approve' } });
+  await tool('orch_pump', { wait: true });
 
   const goal = await tool('orch_submit_goal_dag', { runnerId, tasks: [
     { id: 'one', prompt: '一' }, { id: 'two', prompt: '二', dependsOn: ['one'] },
   ] });
   await tool('orch_pump', { wait: true });
   assert.equal((await tool('orch_status', { goalId: goal.id })).status, 'completed');
+  const dispatch = { requestId: 'chat-turn', runnerId, tasks: [{ id: 'alpha', prompt: '派工' }],
+    followups: [{ ticketId: ticket.id, prompt: '另一个验收要求' }] };
+  const receipt = await tool('orch_dispatch', dispatch);
+  assert.deepEqual(await tool('orch_dispatch', dispatch), receipt);
+  await tool('orch_pump', { wait: true });
+  const status = await tool('orch_status', { requestId: dispatch.requestId });
+  assert.equal(status.tasks.alpha.status, 'completed');
+  assert.equal(status.followups[0].ticket.status, 'awaiting_human');
+  const waiting = ++serial;
+  send({ id: waiting, method: 'tools/call', params: { name: 'orch_wait_dispatch', arguments: {
+    requestId: dispatch.requestId, after: status.cursor, timeoutMs: 3000,
+  } } });
+  assert.deepEqual((await request('ping')).result, {});
+  const { checkpointId } = await tool('orch_checkpoint', { ticketId: ticket.id });
+  await tool('orch_decide', { ticketId: ticket.id, checkpointId, decision: { action: 'approve' } });
+  const response = await receive();
+  assert.equal(response.id, waiting);
+  assert.equal(response.result.structuredContent.followups[0].status, 'completed');
+  assert.equal(response.result.structuredContent.timedOut, false);
+  assert.equal((await tool('orch_status', { requestId: dispatch.requestId })).followups[0].status, 'completed');
   child.stdin.end();
   assert.deepEqual(await closed, [0, null], stderr);
   assert.equal(stderr, '');
