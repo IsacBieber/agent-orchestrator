@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
-import { execFile } from 'node:child_process';
 import { workspaceEnvironment } from '../core/git-environment.mjs';
+import { execFileUntilDeadline } from '../process-output.mjs';
 import { parseJson, stringifyJson } from '../read-json.mjs';
 import { ROLES } from '../routing/role-router.mjs';
 
@@ -58,19 +58,18 @@ export class SpiRunnerClient {
     const manifest = this.#manifest;
     const label = `Runner ${manifest.id} ${command}`;
     const output = await new Promise((resolve, reject) => {
-      const child = execFile(manifest.command, [...manifest.args, command], {
+      const child = execFileUntilDeadline(manifest.command, [...manifest.args, command], {
         cwd: manifest.cwd,
         env: workspaceEnvironment(),
         encoding: 'buffer',
         windowsHide: true,
         shell: false,
         timeout: this.#timeoutMs,
-        killSignal: 'SIGKILL',
         maxBuffer: this.#maxBuffer,
       }, (error, stdout, stderr) => {
         if (error) {
           const detail = stderr.toString('utf8').trim().slice(0, 2048);
-          const code = error.code ?? (error.killed ? 'timeout' : error.signal);
+          const code = error.code === 'PROCESS_TIMEOUT' ? 'timeout' : error.code ?? error.signal;
           const failure = new Error(`${label} exited unsuccessfully (${code})${detail ? `: ${detail}` : ''}`, { cause: error });
           if (code === 'timeout') failure.code = 'RUNNER_TIMEOUT';
           else if (error.signal || code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ||

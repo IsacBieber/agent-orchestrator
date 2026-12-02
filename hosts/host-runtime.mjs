@@ -1,11 +1,11 @@
 import { isUtf8 } from 'node:buffer';
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { workspaceEnvironment } from '../src/core/git-environment.mjs';
 import { acquireStoreLease } from '../src/core/store-lease.mjs';
+import { execFileUntilDeadline } from '../src/process-output.mjs';
 import { parseJson } from '../src/read-json.mjs';
 import { assertRoleExecutorChoice, indexRoleBackends, readRoleBackends } from './role-backends.mjs';
 import { expandProjectConfig } from './project-config.mjs';
@@ -18,9 +18,9 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 
 function execute(command, args, input, { cwd, env } = {}) {
   return new Promise((resolve, reject) => {
-    const child = execFile(command, args, {
+    const child = execFileUntilDeadline(command, args, {
       cwd, env: workspaceEnvironment(env), encoding: 'buffer', windowsHide: true,
-      timeout: 600_000, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024,
+      timeout: 600_000, maxBuffer: 8 * 1024 * 1024,
     }, (error, stdout, stderr) => {
       if (error) {
         const failure = new Error(`Role process failed (${error.code ?? error.signal}): ${stderr.toString('utf8').trim().slice(0, 1500)}`);

@@ -11,6 +11,7 @@ import { materializeImports } from '../../src/core/artifacts.mjs';
 
 const runnerProgram = String.raw`
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { access, appendFile, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -55,12 +56,15 @@ switch (subcommand) {
       if (request.prompt === 'slow-fail') send({ status: 'failed', opaqueToken: null, error: 'late failure' });
       else if (request.prompt === 'slow-handback') send({ status: 'handback', opaqueToken: null, handback: { reason: 'cannot continue', prompt: 'replacement' } });
       else complete('released');
-    } else if (['timeout-after-write', 'oversize-after-write', 'truncated-after-write', 'overflow-after-write', 'signal-after-write'].includes(request.prompt)) {
+    } else if (['timeout-after-write', 'inherited-output-after-write', 'oversize-after-write', 'truncated-after-write', 'overflow-after-write', 'signal-after-write'].includes(request.prompt)) {
       const receipt = path.join(request.workspace, 'receipt.json');
       try {
         await writeFile(receipt, JSON.stringify(request), { flag: 'wx' });
         if (request.prompt === 'timeout-after-write') await delay(10_000);
-        else if (request.prompt === 'oversize-after-write') process.stderr.write('x'.repeat(4096));
+        else if (request.prompt === 'inherited-output-after-write') {
+          spawn(process.execPath, ['-e', 'setTimeout(() => {}, 2500)'], { stdio: ['ignore', 1, 2], windowsHide: true }).unref();
+          complete('complete-looking response before stdout closed');
+        } else if (request.prompt === 'oversize-after-write') process.stderr.write('x'.repeat(4096));
         else if (request.prompt === 'signal-after-write') process.kill(process.pid, 'SIGTERM');
         else if (request.prompt === 'overflow-after-write') process.stdout.write('{"status":"completed","opaqueToken":{"version":1e400}}');
         else process.stdout.write('{"status":"completed","opaqueToken":');
@@ -539,6 +543,24 @@ test('the SPI timeout ends a Runner that ignores SIGTERM', { skip: process.platf
   const observed = client.probe({ mode: 'ignore-timeout' }).catch(error => error.code);
   assert.equal(await Promise.race([observed, delay(1_500, undefined, { ref: false })]), 'RUNNER_TIMEOUT');
   assert.equal(await readFile(path.join(runnerDir, 'timeout-started'), 'utf8'), 'ready');
+});
+
+test('the Runner deadline cannot accept output while an inherited stream is still open', { skip: process.platform === 'win32' }, async t => {
+  const { engine, calls } = await setup(t, { clientOptions: { timeoutMs: 1_200 } });
+  const { ticketIds } = await engine.submitGoalDag({ runnerId: 'test-runner', tasks: [
+    { id: 'source', prompt: 'inherited-output-after-write' },
+    { id: 'consumer', prompt: 'must wait', dependsOn: ['source'] },
+  ] });
+  await engine.waitForIdle();
+  const held = await engine.getTicket(ticketIds.source);
+  assert.ok(held.runnerTimeout);
+  assert.equal(held.runnerTimeout.operationId, held.operation.id);
+  assert.deepEqual(await calls(ticketIds.consumer), []);
+  await engine.controlTask({ ticketId: held.id, action: 'resume', requestId: 'resume-inherited-stream-timeout' });
+  await engine.waitForIdle();
+  assert.equal((await engine.getTicket(held.id)).status, 'completed');
+  assert.deepEqual((await calls(held.id)).map(call => call.request.operationId), [held.operation.id, held.operation.id]);
+  assert.equal((await engine.getTicket(ticketIds.consumer)).status, 'completed');
 });
 
 test('runner discovery loads one manifest when it is named through two directory spellings', async t => {
