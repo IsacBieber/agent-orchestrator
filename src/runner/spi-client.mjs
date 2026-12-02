@@ -64,6 +64,7 @@ export class SpiRunnerClient {
         windowsHide: true,
         shell: false,
         timeout: this.#timeoutMs,
+        killSignal: 'SIGKILL',
         maxBuffer: this.#maxBuffer,
       }, (error, stdout, stderr) => {
         if (error) {

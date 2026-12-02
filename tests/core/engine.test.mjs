@@ -36,6 +36,11 @@ switch (subcommand) {
     else if (request.mode === 'wrong-version') send({ spiVersion: '0.9' });
     else if (request.mode === 'too-large') send({ spiVersion: '1.0', extra: 'x'.repeat(2048) });
     else if (request.mode === 'timeout') await delay(10_000);
+    else if (request.mode === 'ignore-timeout') {
+      process.on('SIGTERM', () => {});
+      await writeFile('timeout-started', 'ready');
+      await delay(2_500);
+    }
     else if (request.mode === 'nonzero') {
       process.stderr.write('diagnostic from runner');
       process.exitCode = 7;
@@ -486,6 +491,14 @@ test('registry discovers manifests and the SPI client reports subprocess and wir
   await assert.rejects(RunnerRegistry.discover(path.join(root, 'plugins')), /Duplicate runner ID/);
   await writeFile(anotherManifest, JSON.stringify({ ...manifest, spiVersion: '2.0' }));
   await assert.rejects(RunnerRegistry.discover(anotherManifest), /Invalid runner manifest/);
+});
+
+test('the SPI timeout ends a Runner that ignores SIGTERM', { skip: process.platform === 'win32' }, async t => {
+  const { runnerDir, registry } = await setup(t);
+  const client = registry.client('test-runner', { timeoutMs: 750 });
+  const observed = client.probe({ mode: 'ignore-timeout' }).catch(error => error.code);
+  assert.equal(await Promise.race([observed, delay(1_500, undefined, { ref: false })]), 'RUNNER_TIMEOUT');
+  assert.equal(await readFile(path.join(runnerDir, 'timeout-started'), 'utf8'), 'ready');
 });
 
 test('runner discovery loads one manifest when it is named through two directory spellings', async t => {

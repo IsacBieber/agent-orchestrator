@@ -30,7 +30,7 @@ Each runner publishes a UTF-8 `runner.manifest.json` with the following fields.
 
 For each call, execute `command [...args] <subcommand>` as a new process. Arguments pass directly to the executable without shell evaluation. On Windows, use a native executable or an interpreter such as `node.exe` with the script in `args`.
 
-Write one UTF-8 JSON object followed by a newline to stdin and close the stream. On success, the runner exits with code zero and writes exactly one UTF-8 JSON object to stdout. Send diagnostics to stderr. Nonzero exits, invalid UTF-8, malformed JSON, and invalid response shapes fail the call. The client defaults to a 60-second timeout and a 1 MiB limit per output stream. The host can override both through `timeoutMs` and `maxBuffer` (bytes).
+Write one UTF-8 JSON object followed by a newline to stdin and close the stream. On success, the runner exits with code zero and writes exactly one UTF-8 JSON object to stdout. Send diagnostics to stderr. Nonzero exits, invalid UTF-8, malformed JSON, and invalid response shapes fail the call. The client defaults to a 60-second timeout and a 1 MiB limit per output stream. The host can override both through `timeoutMs` and `maxBuffer` (bytes). Reaching either limit forcibly terminates the direct runner process.
 
 Except for `probe`, requests from the engine include these fields:
 
