@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { AtomicFileStore } from '../../src/index.mjs';
+import { acquireStoreLease } from '../../src/core/store-lease.mjs';
 
 async function setup(t) {
   const directory = await mkdtemp(path.join(tmpdir(), 'orchestrator-store-'));
@@ -35,6 +36,32 @@ test('commits tickets, goals, subscriptions and quiet notices in one snapshot', 
   assert.deepEqual((await reopened.listNotices({ ticketId: 'a' })).map(n => n.message), ['visible']);
   assert.equal((await reopened.listNotices({ ticketId: 'a', includeQuiet: true })).length, 3);
   assert.deepEqual(await readdir(directory), ['state.json']);
+});
+
+test('a dangling store link shares ownership with its future target and survives the first write', async t => {
+  const { directory } = await setup(t);
+  const alias = path.join(directory, 'alias.json');
+  const target = path.join(directory, 'new-directory', 'state.json');
+  const indirect = path.join(directory, 'indirect.json');
+  try {
+    await symlink(path.relative(directory, target), alias, 'file');
+    await symlink(path.basename(alias), indirect, 'file');
+  } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error.code)) return t.skip('Host does not permit file symlinks');
+    throw error;
+  }
+  const lease = await acquireStoreLease(indirect);
+  try {
+    await assert.rejects(async () => {
+      const competing = await acquireStoreLease(target);
+      await competing.release();
+    }, { code: 'STORE_BUSY' });
+    await new AtomicFileStore(lease.file).update(state => { state.turn = 1; });
+    assert.equal(JSON.parse(await readFile(target, 'utf8')).turn, 1);
+    assert.equal(await readlink(indirect), path.basename(alias));
+    assert.equal(await readlink(alias), path.relative(directory, target));
+    assert.equal((await new AtomicFileStore(indirect).read()).turn, 1);
+  } finally { await lease.release(); }
 });
 
 test('overlapping writers preserve every update and readers only observe committed snapshots', async t => {

@@ -1,17 +1,31 @@
 import { createHash } from 'node:crypto';
-import { mkdir, realpath } from 'node:fs/promises';
+import { lstat, mkdir, readlink, realpath } from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 
 /** Resolve the same store identity for ownership and service discovery. */
 export async function canonicalStorePath(file) {
-  const resolved = path.resolve(file);
-  await mkdir(path.dirname(resolved), { recursive: true });
+  let resolved = path.resolve(file);
   let canonical;
-  try { canonical = await realpath(resolved); }
-  catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-    canonical = path.join(await realpath(path.dirname(resolved)), path.basename(resolved));
+  const followed = new Set();
+  while (true) {
+    const parent = path.dirname(resolved);
+    await mkdir(parent, { recursive: true });
+    try {
+      canonical = await realpath(resolved);
+      break;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    canonical = path.join(await realpath(parent), path.basename(resolved));
+    const entry = await lstat(canonical).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!entry?.isSymbolicLink()) break;
+    if (followed.has(canonical)) throw Object.assign(new Error(`Circular store link: ${canonical}`), { code: 'ELOOP' });
+    followed.add(canonical);
+    // The link can have a real identity before its target file exists.
+    resolved = path.resolve(path.dirname(canonical), await readlink(canonical));
   }
   if (process.platform === 'win32') canonical = canonical.toLowerCase();
   return canonical;
