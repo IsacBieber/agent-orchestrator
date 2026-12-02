@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
+import { stopAutoService } from '../../hosts/auto-host.mjs';
 import { createHost, createTools } from '../../hosts/mcp-server.mjs';
 import { createRemoteHost, startLocalService } from '../../hosts/local-service.mjs';
 import { serviceSettings } from '../../hosts/service-discovery.mjs';
@@ -136,6 +137,42 @@ test('the service does not report ready before the initial scheduler pass finish
     t.mock.restoreAll();
     syncBuiltinESMExports();
     await (await starting).close();
+  }
+});
+
+test('stop can shut down a service that has published discovery but is still starting', async t => {
+  const config = await setup(t);
+  const options = { ...config, token, serviceDirectory: path.join(config.root, 'services') };
+  const { file, launch } = await serviceSettings(options);
+  const initialRead = Promise.withResolvers();
+  const read = fs.readFile;
+  t.mock.method(fs, 'readFile', async (target, ...args) => {
+    if (target === launch.store) await initialRead.promise;
+    return read(target, ...args);
+  });
+  syncBuiltinESMExports();
+  const starting = startLocalService(options);
+  void starting.catch(() => {});
+  try {
+    await until(async () => read(file).then(() => true, error => {
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    }));
+    assert.deepEqual(await stopAutoService(options), { running: true, stopping: true });
+    await assert.rejects(async () => {
+      const contender = await acquireStoreLease(config.store);
+      await contender.release();
+    }, { code: 'STORE_BUSY' });
+    initialRead.resolve();
+    await assert.rejects(starting, /stopped during startup/);
+    assert.deepEqual(await stopAutoService(options), { running: false });
+    const lease = await acquireStoreLease(config.store);
+    await lease.release();
+  } finally {
+    initialRead.resolve();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await (await starting.catch(() => undefined))?.close();
   }
 });
 

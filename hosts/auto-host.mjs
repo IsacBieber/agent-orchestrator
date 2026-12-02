@@ -5,7 +5,7 @@ import { createRemoteHost } from './local-service.mjs';
 import { readDescriptor, serviceSettings } from './service-discovery.mjs';
 import { acquireStoreLease } from '../src/core/store-lease.mjs';
 
-async function discover(settings) {
+async function discover(settings, { includeStarting = false } = {}) {
   const descriptor = await readDescriptor(settings.file);
   if (typeof descriptor?.instanceId !== 'string' || !descriptor.instanceId) return;
   if (descriptor.status === 'stopping') {
@@ -28,7 +28,7 @@ async function discover(settings) {
     health = await response.json();
   } catch { return; }
   if (health?.instanceId !== descriptor.instanceId) return;
-  if (health.status === 'starting') return;
+  if (health.status === 'starting') return includeStarting ? { descriptor } : undefined;
   if (health.status !== 'ready') return { stopping: true, descriptor };
   for (const key of settings.explicit) {
     if (descriptor.hashes?.[key] !== settings.hashes[key]) throw new Error(`Shared scheduler already running with different ${key}; stop it before changing execution settings`);
@@ -101,7 +101,7 @@ export async function createAutoHost(options = {}) {
 /** Stop only an already discovered scheduler. Never start one just to stop it. */
 export async function stopAutoService(options = {}) {
   const settings = await serviceSettings(options, { identityOnly: true });
-  const found = await discover(settings);
+  const found = await discover(settings, { includeStarting: true });
   if (!found) return { running: false };
   if (found.stopping) return { running: true, stopping: true };
   const response = await fetch(new URL('/shutdown', found.descriptor.url), {

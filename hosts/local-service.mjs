@@ -38,7 +38,6 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       send(200, { status, instanceId });
       return;
     }
-    if (!ready) { req.resume(); send(503, { error: 'Service is starting' }); return; }
     if (req.method === 'POST' && req.url === '/shutdown') {
       req.resume();
       res.setHeader('Connection', 'close');
@@ -47,6 +46,7 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       return;
     }
     if (closing) { req.resume(); send(503, { error: 'Service is stopping' }); return; }
+    if (!ready) { req.resume(); send(503, { error: 'Service is starting' }); return; }
     if (req.method !== 'POST' || req.url !== '/tools/call') {
       req.resume();
       send(404, { error: 'Not found' });
@@ -87,13 +87,20 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       token, instanceId, pid: process.pid, hashes: settings.hashes };
     await writeDescriptor(settings.file, descriptor);
     // Also resume work persisted by a previous process, even when no new input arrives.
-    await host.engine.pump();
-    ready = true;
+    if (!closing) await host.engine.pump();
+    ready = !closing;
   } catch (error) {
-    server.close();
-    try { await removeDescriptor(settings.file, instanceId); }
-    finally { await host.close({ drain: false }); }
+    if (closing) await closing;
+    else {
+      server.close();
+      try { await removeDescriptor(settings.file, instanceId); }
+      finally { await host.close({ drain: false }); }
+    }
     throw error;
+  }
+  if (closing) {
+    await closing;
+    throw new Error('Scheduler stopped during startup');
   }
   function close() {
     return closing ??= (async () => {
@@ -108,7 +115,7 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       }
     })();
   }
-  return { url: `http://127.0.0.1:${server.address().port}`, token, instanceId, closed, close };
+  return { url: descriptor.url, token, instanceId, closed, close };
 
 }
 
