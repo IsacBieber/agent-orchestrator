@@ -12,6 +12,17 @@ function strictlySeparate(role, policy, other, otherPolicy) {
   return (policy.strict && policy.avoid.includes(other)) || (otherPolicy.strict && otherPolicy.avoid.includes(role));
 }
 
+function canAssign(domains, separate) {
+  if (!domains.length) return true;
+  const next = domains.reduce((fewest, entry) => entry[1].length < fewest[1].length ? entry : fewest);
+  const [role, candidates] = next;
+  const remaining = domains.filter(entry => entry !== next);
+  // A role with more choices than remaining peers can always be assigned last.
+  if (candidates.length > remaining.length) return canAssign(remaining, separate);
+  return candidates.some(model => canAssign(remaining.map(([other, options]) =>
+    [other, separate(role, other) ? options.filter(option => option !== model) : options]), separate));
+}
+
 /** Choose a model from an ordered allowlist with per-role preferences and exclusions. */
 export class RoleRouter {
   #models;
@@ -64,9 +75,7 @@ export class RoleRouter {
       }
     }
     const allowed = candidates.filter(candidate => !exclusions.some(entry => entry.strict && entry.model === candidate));
-    const reserved = allowed.length > 1 ? this.#reservedModels(role, assignedModels) : new Set();
-    const unreserved = allowed.filter(candidate => !reserved.has(candidate));
-    const available = unreserved.length ? unreserved : allowed;
+    const available = allowed.length > 1 ? this.#preserveFutureChoices(role, allowed, assignedModels) : allowed;
     const model = available.find(candidate => !exclusions.some(entry => entry.model === candidate));
     if (model !== undefined) return { model };
 
@@ -79,16 +88,31 @@ export class RoleRouter {
     return fallback === undefined ? { model: null, violation: issue } : { model: fallback, warning: issue };
   }
 
-  #reservedModels(role, assignedModels) {
-    const reserved = new Set();
-    const policy = this.#policies.get(role);
-    const assignments = Object.entries(assignedModels).filter(([assigned]) => assigned !== role && this.#policies.has(assigned));
-    for (const [other, otherPolicy] of this.#policies) {
-      if (other === role || Object.hasOwn(assignedModels, other) || !strictlySeparate(role, policy, other, otherPolicy)) continue;
-      const available = otherPolicy.candidates.filter(candidate => !assignments.some(([assigned, model]) =>
-        model === candidate && strictlySeparate(other, otherPolicy, assigned, this.#policies.get(assigned))));
-      if (available.length === 1) reserved.add(available[0]);
+  #preserveFutureChoices(role, allowed, assignedModels) {
+    const separate = (left, right) =>
+      strictlySeparate(left, this.#policies.get(left), right, this.#policies.get(right));
+    const unassigned = ROLES.filter(other => other !== role && !Object.hasOwn(assignedModels, other));
+    const related = new Set([role]);
+    for (const current of related) {
+      for (const other of unassigned) {
+        if (separate(current, other)) related.add(other);
+      }
     }
-    return reserved;
+    related.delete(role);
+    if (!related.size) return allowed;
+
+    const assignments = Object.entries(assignedModels).filter(([assigned]) => assigned !== role && this.#policies.has(assigned));
+    const domains = [...related].map(other => [
+      other,
+      this.#policies.get(other).candidates.filter(candidate => !assignments.some(([assigned, model]) =>
+        model === candidate && separate(other, assigned))),
+    ]);
+    const viable = allowed.filter(model => canAssign(domains.map(([other, options]) =>
+      [other, separate(role, other) ? options.filter(option => option !== model) : options]), separate));
+    if (viable.length) return viable;
+
+    const unreserved = allowed.filter(model => !domains.some(([other, options]) =>
+      options.length === 1 && options[0] === model && separate(role, other)));
+    return unreserved.length ? unreserved : allowed;
   }
 }

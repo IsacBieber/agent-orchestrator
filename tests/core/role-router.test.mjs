@@ -48,6 +48,21 @@ test('reports strict conflicts and emits explicit warnings for relaxed fallback'
   assert.equal(result.warning.code, 'MODEL_SEPARATION');
 });
 
+test('preserves a joint assignment for strictly separated later roles', () => {
+  const router = new RoleRouter({
+    models: ['alpha', 'beta', 'gamma'],
+    policies: {
+      check: { allowedModels: ['alpha', 'beta'], avoidSameModelAs: ['work'] },
+      reviewer: { allowedModels: ['alpha', 'beta'], avoidSameModelAs: ['work', 'check'] },
+    },
+  });
+  const work = router.route('work');
+  assert.deepEqual(work, { model: 'gamma' });
+  const check = router.route('check', { work: work.model });
+  assert.deepEqual(check, { model: 'alpha' });
+  assert.deepEqual(router.route('reviewer', { work: work.model, check: check.model }), { model: 'beta' });
+});
+
 test('relaxed fallback still honors applicable strict exclusions and the global allowlist', () => {
   const router = new RoleRouter({
     models: ['alpha', 'beta'],
