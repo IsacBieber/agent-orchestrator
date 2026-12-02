@@ -470,8 +470,13 @@ class Adapter:
                 require(self.processed_digest() == state["processedBeforeSha"],
                         "Processed input changed after accepting the message")
             # Upstream's parser treats commented template examples as actual
-            # requirements. Remove those examples before passing it the file.
-            content = re.sub(r"<!--.*?-->", "", content, flags=re.S)
+            # requirements. Remove comment blocks while preserving literal text in requirement rows.
+            content = re.sub(
+                r"(?m)^(?P<row>[ \t]*(?:[-*+][ \t]+)?\[R\d+\]\[(?:ACTIVE|SUPERSEDED[^\]\r\n]*)\][^\r\n]*)"
+                r"|<!--[\s\S]*?-->",
+                lambda match: match["row"] or "",
+                content,
+            )
             ids = [int(item) for item in re.findall(r"\[R(\d+)\]\[(?:ACTIVE|SUPERSEDED[^\]]*)\]", content)]
             first_id = max(ids, default=0) + 1
             new_sections = [(num, body) for num, body in zip(sections[::2], sections[1::2]) if int(num) > cursor]

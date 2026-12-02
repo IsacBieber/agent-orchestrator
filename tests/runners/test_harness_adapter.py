@@ -447,13 +447,22 @@ adapter(json.load(sys.stdin)).invoke(sys.argv[2])
         self.write("1_input/raw.md", "# 原始输入\n\n（尚无输入。）\n")
         self.write("1_input/processed.md",
                    "# 项目：模板\n\n已处理至：Input 000\n\n## 明确要求\n"
-                   "<!-- 示例：- [R1][ACTIVE] 占位示例 -->\n")
+                   "<!-- 示例：- [R1][ACTIVE] 占位示例 -->\n"
+                   "<!--\n- [R20][ACTIVE] 多行占位示例\n-->\n")
         self.write("4_review/decision.md", "review_id：NONE\n决策：PENDING\n")
-        self.start()
+        literal = "<!-- 保留字面的注释语法 -->"
+        self.dispatch("start", prompt=f"实现中文交付。\n仍属于当前输入：{literal}")
         gate = self.dispatch("step")
         self.assertEqual(list(gate["input"]["requirements"]), ["R1"])
         self.assertNotIn("占位示例", gate["input"]["requirements"]["R1"])
         self.assertIn("仍属于当前输入", gate["input"]["requirements"]["R1"])
+        self.role("gate", "builder", verdict="BLOCKED")
+        self.dispatch("step")
+        self.dispatch("followup", prompt="继续追加说明")
+        following = self.dispatch("step")["input"]["requirements"]
+        self.assertEqual(list(following), ["R1", "R2"])
+        self.assertEqual(following["R1"], gate["input"]["requirements"]["R1"])
+        self.assertIn(literal, following["R1"])
 
     def test_gate_can_read_the_exact_multiline_request(self):
         prompt = "按原样交付以下 YAML。\nsettings:\n  enabled: true\n  label: 中文"
