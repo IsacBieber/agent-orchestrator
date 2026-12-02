@@ -381,19 +381,33 @@ test('role operations retain their chosen model on restart and refuse a changed 
     await store.update(state => Object.assign(state, structuredClone(original)));
     const changed = new OrchestratorEngine({ ...config, roleBackendIdentity: model => `executor-v2:${model}` });
     await changed.waitForIdle();
-    assert.match((await changed.getTicket(ticket.id)).error, /Executor binding for alpha changed/);
+    const waiting = await changed.getTicket(ticket.id);
+    assert.equal(waiting.status, 'operation_unknown');
+    assert.equal(waiting.outcome, null);
+    assert.equal(waiting.operation.id, requests[0].id);
+    assert.match(waiting.uncertainRole.message, /Executor binding for alpha changed/);
+    const retry = { ticketId: ticket.id, recoveryId: waiting.uncertainRole.recoveryId, reason: 'verified original executor stopped' };
+    await assert.rejects(changed.retryUncertainRole(retry), /Executor binding for alpha changed/);
     assert.equal(requests.length, 1);
+
+    const restored = new OrchestratorEngine(config);
+    await restored.waitForIdle();
+    assert.equal((await restored.getTicket(ticket.id)).status, 'operation_unknown');
+    await restored.retryUncertainRole(retry);
+    await restored.waitForIdle();
+    assert.equal((await restored.getTicket(ticket.id)).status, 'completed');
+    assert.deepEqual(requests, [requests[0], requests[0]]);
 
     await store.update(state => Object.assign(state, structuredClone(original)));
     const revoked = new OrchestratorEngine({ ...config, roleReplaySafe: () => false });
     await revoked.waitForIdle();
     assert.equal((await revoked.getTicket(ticket.id)).status, 'operation_unknown');
-    assert.equal(requests.length, 1);
+    assert.equal(requests.length, 2);
 
     await store.update(state => Object.assign(state, structuredClone(original)));
     const recovered = new OrchestratorEngine({ ...config, roleRouter: new RoleRouter({ models: ['beta', 'alpha'] }) });
     await recovered.waitForIdle();
-    assert.deepEqual(requests, [requests[0], requests[0]]);
+    assert.deepEqual(requests, [requests[0], requests[0], requests[0]]);
     assert.equal((await recovered.getTicket(ticket.id)).status, 'completed');
   } finally {
     release();

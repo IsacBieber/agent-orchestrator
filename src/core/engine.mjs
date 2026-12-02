@@ -694,6 +694,8 @@ export class OrchestratorEngine {
       if (ticket.pause || ticket.cancelRequest) throw new Error('Ticket must be active to authorize this retry');
       const now = new Date().toISOString();
       ticket.operation.roleRoute ??= this.#planRole(ticket);
+      const bindingChange = this.#roleBindingChange(ticket.operation.roleRoute);
+      if (bindingChange) throw new Error(bindingChange);
       ticket.operation.retryAuthorized = true;
       ticket.lastRoleRecovery = { recoveryId, operationId: ticket.operation.id, reason, authorizedAt: now };
       delete ticket.uncertainRole;
@@ -863,6 +865,12 @@ export class OrchestratorEngine {
         delete ticket.runnerBindingIssue;
         if (kind === 'role' && ticket.operation) {
           const { operation } = ticket;
+          const bindingChange = this.#roleBindingChange(operation.roleRoute);
+          if (bindingChange) {
+            this.#holdUncertainRole(state, ticket, bindingChange);
+            transitions++;
+            continue;
+          }
           if (operation.retryAuthorized) delete operation.retryAuthorized;
           else if (!operation.replaySafe || this.#roleReplaySafe(operation.roleRoute?.model) !== true) {
             this.#holdUncertainRole(state, ticket, 'Scheduler restarted before recording the role result');
@@ -950,6 +958,12 @@ export class OrchestratorEngine {
     const route = this.#router.route(ticket.roleRequest.role, ticket.ticketModels);
     if (!this.#roleBackendIdentity || !route.model) return route;
     return { ...route, backend: this.#roleBackendIdentity(route.model) ?? null };
+  }
+
+  #roleBindingChange(route) {
+    if (route?.backend && this.#roleBackendIdentity?.(route.model) !== route.backend) {
+      return `Executor binding for ${route.model} changed. Restore the original binding before retrying`;
+    }
   }
 
   #holdUncertainRole(state, ticket, message) {
@@ -1056,9 +1070,11 @@ export class OrchestratorEngine {
       const route = operation.roleRoute ?? this.#planRole(ticket);
       const { model, warning, violation, backend } = route;
       if (violation) throw Object.assign(new Error(violation.message), { code: violation.code });
-      if (Object.hasOwn(route, 'backend') && (!backend || this.#roleBackendIdentity?.(model) !== backend)) {
-        throw Object.assign(new Error(`Executor binding for ${model} changed before operation ${operation.id} could be recovered`), { code: 'ROLE_BACKEND_CHANGED' });
+      if (Object.hasOwn(route, 'backend') && !backend) {
+        throw Object.assign(new Error(`No executor configured for model ${model}`), { code: 'ROLE_NOT_STARTED' });
       }
+      const bindingChange = this.#roleBindingChange(route);
+      if (bindingChange) return { status: 'operation_unknown', error: bindingChange };
       try {
         const value = await this.#roleExecutor({ ...request, role, model, input });
         const output = JSON.parse(stringifyJson(value ?? null));

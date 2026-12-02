@@ -58,6 +58,8 @@ paused 且有待处理工作在 inbox 的 attention 中；尚有 operation 的 p
 
 确认原执行已经停止、重试安全后，可以用 `orch_retry_role({ticketId, recoveryId, reason})` 授权一次重试，沿用原操作 ID 和预算。一次新的不确定结果会生成新 `recoveryId`。可以取消票据并保留不确定记录。普通 resume 仅解除暂停。
 
+恢复时如果发现原角色执行端已改动，调度器保留原操作并通知主会话。恢复原执行端配置后，再按当前恢复 ID 授权重试。等待期间依赖任务仍等原操作结果。
+
 ## CLI
 
 ```sh
