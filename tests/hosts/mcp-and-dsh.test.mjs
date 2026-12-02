@@ -232,6 +232,7 @@ test('OpenCode role bridge sends the engine-selected agent, model, and UTF-8 req
   const original = process.env.OPENCODE_CONFIG_CONTENT;
   process.env.OPENCODE_CONFIG_CONTENT = `{
     // Preserve the host's provider, permission, and other server settings.
+    "default_agent": "orch-lead",
     "provider": { "example": { "options": { "baseURL": "http://provider.invalid/v1", "apiKey": "{env:MOCK_KEY}" } } },
     "permission": { "bash": "deny" },
     "mcp": {
@@ -262,6 +263,7 @@ process.stdin.on('end', () => {
   assert.equal(request.workspace, process.cwd());
   assert.ok(Object.values(request.input.requirements).some(text => text.includes('范围检查')));
   const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);
+  assert.equal(config.default_agent, 'orch-gate');
   assert.deepEqual(config.provider.example.options, { baseURL: 'http://provider.invalid/v1', apiKey: '{env:MOCK_KEY}' });
   assert.deepEqual(config.permission, { bash: 'deny' });
   assert.deepEqual(config.mcp.orch, { type: 'local', command: ['mock-orch'], enabled: false });

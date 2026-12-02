@@ -59,12 +59,13 @@ function openCodeRoleConfig(inline) {
   }
   const mcp = config.mcp ?? {};
   if (Object.hasOwn(mcp, 'orch') && !object(mcp.orch)) throw new TypeError('OPENCODE_CONFIG_CONTENT mcp.orch must be an object');
-  return JSON.stringify({ ...config, mcp: { ...mcp, orch: { ...mcp.orch, enabled: false } } });
+  return { ...config, mcp: { ...mcp, orch: { ...mcp.orch, enabled: false } } };
 }
 
 function openCodeExecutor(command, inlineConfig) {
   return async request => {
     const { model, workspace, role, operationId } = request;
+    const agent = `orch-${role}`;
     const cache = new AtomicFileStore(path.join(workspace, '.agent-orchestrator', 'opencode-roles.json'));
     const existing = (await cache.read()).roleResults?.[operationId];
     if (existing !== undefined) return existing;
@@ -75,10 +76,11 @@ function openCodeExecutor(command, inlineConfig) {
       JSON.stringify(request),
     ].join('\n');
     const stdout = await execute(command, [
-      'run', '--format', 'json', '--agent', `orch-${role}`, '--model', model, '--dir', workspace,
+      'run', '--format', 'json', '--agent', agent, '--model', model, '--dir', workspace,
     ], prompt + '\n', {
       cwd: workspace,
-      env: { OPENCODE_CONFIG_CONTENT: inlineConfig },
+      // OpenCode V1 may fall back to its default agent when --agent is missing or unsuitable.
+      env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...inlineConfig, default_agent: agent }) },
     });
     const parts = [];
     for (const line of stdout.split(/\r?\n/).filter(Boolean)) {
@@ -131,7 +133,8 @@ export async function createHost(options = {}) {
   const useOpenCode = !roleExecutor && !roleCommand && opencode;
   const inheritedOpenCodeConfig = useOpenCode ? process.env.OPENCODE_CONFIG_CONTENT : undefined;
   const inlineOpenCodeConfig = useOpenCode ? openCodeRoleConfig(inheritedOpenCodeConfig) : undefined;
-  const openCodeBinding = inheritedOpenCodeConfig ? ['opencode', opencode, inlineOpenCodeConfig] : ['opencode', opencode];
+  const openCodeBinding = inheritedOpenCodeConfig
+    ? ['opencode', opencode, JSON.stringify(inlineOpenCodeConfig)] : ['opencode', opencode];
   const commandBinding = !roleExecutor && (roleCommand || opencode)
     ? createHash('sha256').update(JSON.stringify(roleCommand ? ['stdio', roleCommand] : openCodeBinding)).digest('hex')
     : undefined;

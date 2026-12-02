@@ -18,14 +18,14 @@ Omit `--project-config` when the project uses environment-based execution settin
 
 ## V1 chat host and role executor
 
-On Windows, `ORCH_OPENCODE` can point directly to `opencode.exe`.
+For role execution, use an OpenCode V1 release with `default_agent` support, such as V1.4.0. On Windows, `ORCH_OPENCODE` can point directly to `opencode.exe`.
 
 1. Merge [opencode.snippet.jsonc](opencode.snippet.jsonc) into the source checkout's `opencode.jsonc`. Set the two absolute paths and replace the model IDs with two distinct entries from `opencode models`. If using a custom runner directory, add `--runners` to the server command.
 2. Copy the files in [`.opencode/agents`](.opencode/agents) to the source checkout's `.opencode/agents/`. Copy the [portable skill directory](../../skills/multi-task-orchestrator) to `.opencode/skills/multi-task-orchestrator/`. Commit the role files before submitting tickets from a Git checkout so they appear in linked worktrees.
 3. Start OpenCode in the source checkout, select `orch-lead`, and ask it to list runners. Submit a `simple-v3-mock` ticket to verify the connection. To run an implementation ticket, install the [Harness adapter](../../runners/agent-task-harness-2.2.2/README.md) in the source checkout.
 4. Ask the lead to dispatch work from a single chat turn. It uses `orch_dispatch` and follows the request by ID. When a review is ready, inspect `orch_checkpoint` and choose whether to approve or reject that checkpoint.
 
-The server runs each requested Harness role in its ticket directory via `opencode run`, using the exact model selected by the engine. The role process inherits `OPENCODE_CONFIG_CONTENT` with `mcp.orch.enabled` set to `false` so it cannot call the same dispatcher through that entry. The supplied role definitions return the adapter's JSON contract. The lead session uses MCP for task control.
+The server runs each requested Harness role in its ticket directory via `opencode run`, using the exact model selected by the engine. The role process inherits `OPENCODE_CONFIG_CONTENT` with `mcp.orch.enabled` set to `false` to avoid recursive dispatch. Its `default_agent` is set to the selected role so an unavailable role fails instead of falling back to the lead or build agent. The supplied role definitions return the adapter's JSON contract. The lead session uses MCP for task control.
 
 See the OpenCode references for the [V1 MCP configuration](https://opencode.ai/v1/docs/mcp-servers/), [agent files](https://opencode.ai/v1/docs/agents/) and [headless CLI](https://opencode.ai/v1/docs/cli/#run).
 
