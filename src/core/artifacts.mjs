@@ -180,6 +180,26 @@ async function installImport(temp, target) {
   }
 }
 
+async function checkExistingCase(target, directoryNames) {
+  const directory = path.dirname(target);
+  let names = directoryNames.get(directory);
+  if (!names) {
+    const entries = await readdir(directory).catch(error => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    names = new Map();
+    for (const name of entries) {
+      const key = name.toLowerCase();
+      names.set(key, names.has(key) ? null : name);
+    }
+    directoryNames.set(directory, names);
+  }
+  const requested = path.basename(target);
+  const existing = names.get(requested.toLowerCase());
+  if (existing !== undefined && existing !== requested) throw fail(`Import path case conflicts with an existing entry: ${target}`);
+}
+
 /** Verified copy-on-input. Never overwrite differing files or modify the producer workspace. */
 export async function materializeImports(workspace, sources) {
   const plan = new Map();
@@ -207,6 +227,7 @@ export async function materializeImports(workspace, sources) {
   }
   // Complete preflight before writing any imported file.
   const parentPaths = new Map();
+  const directoryNames = new Map();
   for (const entry of plan.values()) {
     const parts = entry.relative.split('/');
     for (let count = 1; count < parts.length; count++) {
@@ -218,10 +239,13 @@ export async function materializeImports(workspace, sources) {
       if (previous !== undefined && previous !== ancestor) throw fail(`Conflicting import directories: ${previous} and ${ancestor}`);
       if (parentPaths.has(key)) continue;
       parentPaths.set(key, ancestor);
-      const stat = await info(await safeTarget(workspace, ancestor));
+      const parent = await safeTarget(workspace, ancestor);
+      await checkExistingCase(parent, directoryNames);
+      const stat = await info(parent);
       if (stat && !stat.isDirectory()) throw fail(`Import parent is not a directory: ${ancestor}`);
     }
-    await importTarget(workspace, entry);
+    const { target } = await importTarget(workspace, entry);
+    await checkExistingCase(target, directoryNames);
     if (entry.kind === 'file' && hash(entry.bytes) !== entry.sha256) throw fail('Artifact changed while reading');
   }
   for (const entry of plan.values()) {

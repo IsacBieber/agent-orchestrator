@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import fs, { mkdir, mkdtemp, open, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import fs, { mkdir, mkdtemp, open, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -88,6 +88,24 @@ test('imports reject different case spellings of the same parent directory befor
   ]), /Conflicting import directories/);
   await assert.rejects(readFile(path.join(consumer, 'inputs/Results/first.txt')), { code: 'ENOENT' });
   await assert.rejects(readFile(path.join(consumer, 'inputs/results/second.txt')), { code: 'ENOENT' });
+});
+
+test('imports reject casing aliases of existing consumer directories and files', async t => {
+  const { producer, consumer, spec } = await setup(t);
+  const publication = await publishArtifacts(producer, { ...spec, exports: [{ name: 'single', path: 'out/report.txt' }] });
+  const directory = path.join(consumer, 'Inputs', 'Reports');
+  await mkdir(directory, { recursive: true });
+  await writeFile(path.join(directory, 'Existing.txt'), 'original 结果');
+  const makeImport = to => ({ from: 'producer', artifact: 'single', to, publication });
+  const independent = makeImport('create-only-after-preflight.txt');
+  for (const target of ['Inputs/reports/new.txt', 'Inputs/Reports/existing.txt']) {
+    await assert.rejects(materializeImports(consumer, [independent, makeImport(target)]), /case.*existing/i);
+    assert.deepEqual(await readdir(path.join(consumer, 'Inputs')), ['Reports']);
+    assert.deepEqual(await readdir(directory), ['Existing.txt']);
+    await assert.rejects(readFile(path.join(consumer, independent.to)), { code: 'ENOENT' });
+  }
+  await materializeImports(consumer, [independent, makeImport('Inputs/Reports/Existing.txt')]);
+  assert.equal(await readFile(path.join(directory, 'Existing.txt'), 'utf8'), 'original 结果');
 });
 
 test('a file created during input staging is checked and never overwritten', async t => {
