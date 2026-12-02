@@ -93,7 +93,10 @@ function openCodeExecutor(command, inlineConfig) {
     ], prompt + '\n', {
       cwd: workspace,
       // OpenCode V1 may fall back to its default agent when --agent is missing or unsuitable.
-      env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...inlineConfig, default_agent: agent }) },
+      env: {
+        OPENCODE_AUTO_SHARE: 'false',
+        OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...inlineConfig, default_agent: agent, share: 'disabled' }),
+      },
     });
     let text;
     let finished;

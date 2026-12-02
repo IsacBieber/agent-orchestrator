@@ -317,9 +317,12 @@ test('Cordis forwards cancellation of a registered dispatch wait', async t => {
 test('OpenCode role bridge sends the engine-selected agent, model, and UTF-8 request', { timeout: 30_000 }, async t => {
   const { root, store } = await environment(t);
   const original = process.env.OPENCODE_CONFIG_CONTENT;
+  const originalAutoShare = process.env.OPENCODE_AUTO_SHARE;
+  process.env.OPENCODE_AUTO_SHARE = '1';
   process.env.OPENCODE_CONFIG_CONTENT = `{
     // Preserve the host's provider, permission, and other server settings.
     "default_agent": "orch-lead",
+    "share": "auto",
     "provider": { "example": { "options": { "baseURL": "http://provider.invalid/v1", "apiKey": "{env:MOCK_KEY}" } } },
     "permission": { "bash": "deny" },
     "mcp": {
@@ -330,6 +333,8 @@ test('OpenCode role bridge sends the engine-selected agent, model, and UTF-8 req
   t.after(() => {
     if (original === undefined) delete process.env.OPENCODE_CONFIG_CONTENT;
     else process.env.OPENCODE_CONFIG_CONTENT = original;
+    if (originalAutoShare === undefined) delete process.env.OPENCODE_AUTO_SHARE;
+    else process.env.OPENCODE_AUTO_SHARE = originalAutoShare;
   });
   const harnessId = 'agent-task-harness-2.2.2';
   const tools = path.join(root, '2_tools');
@@ -354,6 +359,8 @@ process.stdin.on('end', () => {
   assert.ok(Object.values(request.input.requirements).some(text => text.includes('范围检查')));
   const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);
   assert.equal(config.default_agent, 'orch-gate');
+  assert.equal(config.share, 'disabled');
+  assert.equal(process.env.OPENCODE_AUTO_SHARE, 'false');
   assert.deepEqual(config.provider.example.options, { baseURL: 'http://provider.invalid/v1', apiKey: '{env:MOCK_KEY}' });
   assert.deepEqual(config.permission, { bash: 'deny' });
   assert.deepEqual(config.mcp.orch, { type: 'local', command: ['mock-orch'], enabled: false });
