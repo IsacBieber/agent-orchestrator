@@ -105,6 +105,40 @@ test('service shutdown still owns the store when removing its discovery descript
   }
 });
 
+test('the service does not report ready before the initial scheduler pass finishes', async t => {
+  const config = await setup(t);
+  const options = { ...config, token, serviceDirectory: path.join(config.root, 'services') };
+  const { file, launch } = await serviceSettings(options);
+  const initialRead = Promise.withResolvers();
+  const read = fs.readFile;
+  t.mock.method(fs, 'readFile', async (target, ...args) => {
+    if (target === launch.store) await initialRead.promise;
+    return read(target, ...args);
+  });
+  syncBuiltinESMExports();
+  const starting = startLocalService(options);
+  try {
+    let descriptor;
+    await until(async () => {
+      try { descriptor = JSON.parse(await read(file, 'utf8')); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      return descriptor;
+    });
+    const headers = { Authorization: `Bearer ${token}` };
+    const response = await fetch(descriptor.url + '/health', { headers });
+    assert.equal((await response.json()).status, 'starting');
+    await assert.rejects(createRemoteHost(descriptor).call('orch_list_runners'), /Service is starting/);
+    initialRead.resolve();
+    const service = await starting;
+    assert.equal((await (await fetch(service.url + '/health', { headers })).json()).status, 'ready');
+  } finally {
+    initialRead.resolve();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await (await starting).close();
+  }
+});
+
 test('loopback API authenticates all calls, rejects browser origins and invalid requests', async t => {
   const config = await setup(t);
   const service = await startLocalService({ ...config, token });

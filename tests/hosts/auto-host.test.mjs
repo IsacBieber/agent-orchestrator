@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -8,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createAutoHost, stopAutoService } from '../../hosts/auto-host.mjs';
-import { readDescriptor, serviceSettings } from '../../hosts/service-discovery.mjs';
+import { readDescriptor, removeDescriptor, serviceSettings, writeDescriptor } from '../../hosts/service-discovery.mjs';
 import { createHost } from '../../hosts/mcp-server.mjs';
 import { startLocalService } from '../../hosts/local-service.mjs';
 
@@ -66,6 +67,25 @@ test('discovery overwrites a dead instance only after reacquiring the store and 
   assert.deepEqual(await host.call('orch_route_message', message), first);
   assert.notEqual((await readDescriptor(settings.file)).instanceId, original.instanceId);
   assert.equal((await host.call('orch_status', {})).tickets.length, 1);
+});
+
+test('a recycled port with an unrelated health response does not strand stale discovery', { timeout: 15_000 }, async t => {
+  const { options, settings } = await setup(t);
+  const unrelated = http.createServer((_request, response) => response.end('<html>another service</html>'));
+  await new Promise(resolve => unrelated.listen(0, '127.0.0.1', resolve));
+  const stale = { version: 1, status: 'ready', instanceId: 'expired-scheduler',
+    url: `http://127.0.0.1:${unrelated.address().port}`, token: 'stale-test-token-with-32-characters' };
+  const host = await createAutoHost(options);
+  try {
+    await writeDescriptor(settings.file, stale);
+    const { runners } = await host.call('orch_list_runners', {});
+    assert.ok(runners.some(runner => runner.id === runnerId));
+    assert.notEqual((await readDescriptor(settings.file)).instanceId, stale.instanceId);
+  } finally {
+    await host.close();
+    await removeDescriptor(settings.file, stale.instanceId);
+    await new Promise(resolve => unrelated.close(resolve));
+  }
 });
 
 test('an existing manually started service is discovered, not duplicated or reconfigured', async t => {

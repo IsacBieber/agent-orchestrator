@@ -7,7 +7,7 @@ import { acquireStoreLease } from '../src/core/store-lease.mjs';
 
 async function discover(settings) {
   const descriptor = await readDescriptor(settings.file);
-  if (!descriptor) return;
+  if (typeof descriptor?.instanceId !== 'string' || !descriptor.instanceId) return;
   if (descriptor.status === 'stopping') {
     try {
       const lease = await acquireStoreLease(settings.launch.store);
@@ -20,14 +20,15 @@ async function discover(settings) {
   }
   let remote;
   try { remote = createRemoteHost(descriptor); } catch { return; }
-  let response;
+  let health;
   try {
-    response = await fetch(new URL('/health', descriptor.url), { redirect: 'error', signal: AbortSignal.timeout(1500),
+    const response = await fetch(new URL('/health', descriptor.url), { redirect: 'error', signal: AbortSignal.timeout(1500),
       headers: { Authorization: `Bearer ${descriptor.token}` } });
+    if (!response.ok) return;
+    health = await response.json();
   } catch { return; }
-  if (!response.ok) return;
-  const health = await response.json();
-  if (health.instanceId !== descriptor.instanceId) return;
+  if (health?.instanceId !== descriptor.instanceId) return;
+  if (health.status === 'starting') return;
   if (health.status !== 'ready') return { stopping: true, descriptor };
   for (const key of settings.explicit) {
     if (descriptor.hashes?.[key] !== settings.hashes[key]) throw new Error(`Shared scheduler already running with different ${key}; stop it before changing execution settings`);

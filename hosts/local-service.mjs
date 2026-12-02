@@ -15,6 +15,7 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
   const host = await createHost({ ...options, ...settings.launch, autoPump: true });
   const instanceId = randomUUID();
   let descriptor;
+  let ready = false;
   let closing;
   let finish;
   const closed = new Promise(resolve => { finish = resolve; });
@@ -33,9 +34,11 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       return;
     }
     if (req.method === 'GET' && req.url === '/health') {
-      send(200, { status: closing ? 'stopping' : 'ready', instanceId });
+      const status = closing ? 'stopping' : ready ? 'ready' : 'starting';
+      send(200, { status, instanceId });
       return;
     }
+    if (!ready) { req.resume(); send(503, { error: 'Service is starting' }); return; }
     if (req.method === 'POST' && req.url === '/shutdown') {
       req.resume();
       res.setHeader('Connection', 'close');
@@ -85,6 +88,7 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
     await writeDescriptor(settings.file, descriptor);
     // Also resume work persisted by a previous process, even when no new input arrives.
     await host.engine.pump();
+    ready = true;
   } catch (error) {
     server.close();
     try { await removeDescriptor(settings.file, instanceId); }
