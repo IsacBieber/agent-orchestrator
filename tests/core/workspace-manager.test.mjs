@@ -190,6 +190,23 @@ test('a registered worktree without its Git link cannot fall back to the source 
   await assert.rejects(manager.create('broken'), /does not point back/);
 });
 
+test('Git worktrees under a directory alias are reopened and verified at their physical path', async t => {
+  const root = await repository(t);
+  await writeFile(path.join(root, '.git', 'info', 'exclude'), '/.agent-orchestrator/\n');
+  const physical = await temporaryRoot(t);
+  const alias = path.join(root, 'workspace-alias');
+  try { await symlink(physical, alias, 'junction'); }
+  catch (error) { if (['EPERM', 'EACCES'].includes(error.code)) return t.skip('Host does not permit symlinks'); throw error; }
+  const manager = new GitWorktreeManager(root, { workspaceBase: path.join(alias, 'worktrees') });
+  const workspace = await manager.create('alias');
+  assert.equal(path.relative(path.join(physical, 'worktrees', 'ticket-alias'), workspace.path), '');
+  assert.deepEqual(await manager.create('alias'), workspace);
+  await manager.verifyWorkspace({ ...workspace, path: path.join(alias, 'worktrees', 'ticket-alias') });
+  const publication = await manager.captureCommit('alias', { operationId: 'publish' });
+  assert.equal(publication.commit, git(workspace.path, 'rev-parse', 'HEAD'));
+  assert.equal(await manager.remove('alias'), true);
+});
+
 test('Git workspace selection ignores another repository inherited from a hook environment', async t => {
   const root = await repository(t);
   const other = await repository(t);

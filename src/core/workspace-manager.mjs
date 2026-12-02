@@ -97,10 +97,9 @@ export class GitWorktreeManager {
   /** Create or reopen a linked worktree for the ticket. */
   create(id) {
     return this.#run(async () => {
-      const workspace = this.#workspace(id);
+      const workspace = await this.#workspace(id, { createBase: true });
       if (await this.#isRegistered(workspace)) return workspace;
       if (await fileInfo(workspace.path)) throw new Error(`Workspace path is occupied: ${workspace.path}`);
-      await mkdir(this.#base, { recursive: true });
       const ref = `refs/heads/${workspace.branch}`;
       const exists = await git(this.#root, 'show-ref', '--verify', '--quiet', ref).then(() => true, error => {
         if (error.code === 1) return false;
@@ -115,7 +114,7 @@ export class GitWorktreeManager {
   /** Merge the ticket branch into the source checkout and return its resulting HEAD. */
   merge(id) {
     return this.#run(async () => {
-      const workspace = this.#workspace(id);
+      const workspace = await this.#workspace(id);
       if (!(await this.#isRegistered(workspace))) throw new Error(`No worktree for ticket ${id}`);
       if ((await git(workspace.path, 'status', '--porcelain')).stdout) {
         throw new Error('Commit ticket worktree changes before merging');
@@ -145,7 +144,7 @@ export class GitWorktreeManager {
   /** Freeze a clean, committed producer HEAD for DAG integration. */
   captureCommit(id, { operationId }) {
     return this.#run(async () => {
-      const workspace = this.#workspace(id);
+      const workspace = await this.#workspace(id);
       if (!(await this.#isRegistered(workspace))) throw new Error(`No worktree for ticket ${id}`);
       const file = await this.#journal(workspace, 'commits', operationId);
       const existing = await this.#readJournal(file);
@@ -165,7 +164,7 @@ export class GitWorktreeManager {
   /** Serial, replayable integration into the consumer worktree only. Never touch source HEAD. */
   integrate(id, { operationId, sources }) {
     return this.#run(async () => {
-      const workspace = this.#workspace(id);
+      const workspace = await this.#workspace(id);
       if (!(await this.#isRegistered(workspace))) throw new Error(`No worktree for ticket ${id}`);
       if (!sources.length || sources.some(source => !source || source.kind !== 'git-commit')) throw new Error('Dependency has no published Git commit');
       for (const source of sources) await this.#verifyCommit(source.commit);
@@ -211,7 +210,7 @@ export class GitWorktreeManager {
   /** Verify a recovered start still runs on the pinned integration or a descendant. */
   verifyIntegration(id, { commit }) {
     return this.#run(async () => {
-      const workspace = this.#workspace(id);
+      const workspace = await this.#workspace(id);
       if (!(await this.#isRegistered(workspace))) throw new Error(`No worktree for ticket ${id}`);
       if (!(await this.#includesCommit(workspace.path, commit))) {
         throw Object.assign(new Error('Consumer worktree HEAD no longer includes the pinned integration'), { code: 'INTEGRATION_CHANGED' });
@@ -222,14 +221,18 @@ export class GitWorktreeManager {
   async verifyWorkspace(workspace) {
     const marker = path.join(workspace.path, '.git');
     if (!(await fileInfo(marker))?.isFile()) throw new Error(`Linked worktree Git link is missing: ${marker}`);
+    const physicalMarker = await realpath(marker);
     const pointer = (await readFile(marker, 'utf8')).replace(/\r?\n$/, '');
     const prefix = 'gitdir: ';
     if (!pointer.startsWith(prefix) || pointer.length === prefix.length) throw new Error(`Invalid worktree Git link: ${marker}`);
-    const directory = path.resolve(workspace.path, pointer.slice(prefix.length));
+    const directory = path.resolve(path.dirname(physicalMarker), pointer.slice(prefix.length));
     const backlink = await readFile(path.join(directory, 'gitdir'), 'utf8').catch(error => {
       if (error.code !== 'ENOENT') throw error;
     });
-    if (!backlink || path.relative(marker, path.resolve(directory, backlink.replace(/\r?\n$/, ''))) !== '') {
+    const linkedMarker = backlink && await realpath(path.resolve(directory, backlink.replace(/\r?\n$/, ''))).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!linkedMarker || path.relative(physicalMarker, linkedMarker) !== '') {
       throw new Error(`Worktree Git link does not point back to ${marker}`);
     }
   }
@@ -332,15 +335,22 @@ export class GitWorktreeManager {
   /** Remove a clean worktree. The ticket branch remains available. */
   remove(id) {
     return this.#run(async () => {
-      const workspace = this.#workspace(id);
+      const workspace = await this.#workspace(id);
       if (!(await this.#isRegistered(workspace))) return false;
       await git(this.#root, 'worktree', 'remove', workspace.path);
       return true;
     });
   }
 
-  #workspace(id) {
-    return { kind: 'git', path: workspacePath(this.#base, id), branch: `agent-orchestrator/${id}` };
+  async #workspace(id, { createBase = false } = {}) {
+    const requested = workspacePath(this.#base, id);
+    if (createBase) await mkdir(this.#base, { recursive: true });
+    const base = await realpath(this.#base).catch(error => {
+      if (error.code === 'ENOENT' && !createBase) return this.#base;
+      throw error;
+    });
+    const physicalBase = location(await realpath(this.#root), base);
+    return { kind: 'git', path: path.join(physicalBase, path.basename(requested)), branch: `agent-orchestrator/${id}` };
   }
 
   async #isRegistered(workspace) {
