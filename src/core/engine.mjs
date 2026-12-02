@@ -739,6 +739,7 @@ export class OrchestratorEngine {
     if (ticket.runnerBinding && ticket.runnerBinding !== this.#registry.binding?.(ticket.runnerId)) {
       throw new Error(runnerBindingMessage(ticket.runnerId));
     }
+    await this.#workspaces.verifyWorkspace?.(ticket.workspace);
     const response = await this.#client(ticket).checkpoint(this.#request(ticket, { id: randomUUID() }));
     return {
       checkpointId: checkpointIdentity(ticket),
@@ -955,6 +956,10 @@ export class OrchestratorEngine {
       if (ticket.workspace) {
         await this.#store.update(state => { state.tickets[ticket.id].workspace = ticket.workspace; });
       }
+    }
+    if (!result) {
+      try { await this.#workspaces.verifyWorkspace?.(ticket.workspace); }
+      catch (error) { result = { ...this.#failure(error), status: 'blocked' }; }
     }
     if (!result && operation.kind === 'start' && ticket.integrate?.length) {
       try {

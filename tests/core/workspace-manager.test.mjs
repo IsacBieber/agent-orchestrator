@@ -133,6 +133,19 @@ test('a clean-looking worktree with an unfinished cherry-pick cannot publish a c
   assert.equal(result.commit, git(workspace.path, 'rev-parse', 'HEAD'));
 });
 
+test('a registered worktree without its Git link cannot fall back to the source checkout', async t => {
+  const root = await repository(t);
+  const manager = new GitWorktreeManager(root);
+  const workspace = await manager.create('broken');
+  await rm(path.join(workspace.path, '.git'));
+  assert.equal(path.relative(root, git(workspace.path, 'rev-parse', '--show-toplevel')), '');
+  await assert.rejects(manager.create('broken'), /worktree Git link is missing/);
+  await assert.rejects(manager.captureCommit('broken', { operationId: 'publish' }), /worktree Git link is missing/);
+  const other = await manager.create('other');
+  await writeFile(path.join(workspace.path, '.git'), await readFile(path.join(other.path, '.git')));
+  await assert.rejects(manager.create('broken'), /does not point back/);
+});
+
 test('Git workspace selection ignores another repository inherited from a hook environment', async t => {
   const root = await repository(t);
   const other = await repository(t);

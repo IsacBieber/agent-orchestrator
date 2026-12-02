@@ -73,6 +73,23 @@ for (const git of [false, true]) test(`three-stage artifact DAG works in ${git ?
   await assert.rejects(readFile(path.join(root, 'report.txt')), { code: 'ENOENT' });
 });
 
+test('losing a linked worktree Git marker blocks a ticket before its next role or checkpoint call', async t => {
+  const { host, seen } = await environment(t, { git: true });
+  const goal = await host.engine.submitGoalDag({ runnerId: 'handoff', tasks });
+  assert.equal(await host.engine.pump(), 1);
+  await host.engine.stop();
+  const runnerStarted = await host.engine.getTicket(goal.ticketIds.a);
+  assert.equal(runnerStarted.status, 'needs_role');
+  await rm(path.join(runnerStarted.workspace.path, '.git'));
+  await assert.rejects(host.engine.getCheckpointRecord(runnerStarted.id), /worktree Git link is missing/);
+  await host.engine.waitForIdle();
+  const blocked = await host.engine.getTicket(runnerStarted.id);
+  assert.equal(blocked.status, 'blocked');
+  assert.match(blocked.error, /worktree Git link is missing/);
+  assert.equal((await host.engine.getTicket(goal.ticketIds.b)).status, 'blocked');
+  assert.deepEqual(seen, []);
+});
+
 test('a missing declared export fails the producer and blocks descendants', async t => {
   const { host, seen } = await environment(t, { missing: true });
   const goal = await host.engine.submitGoalDag({ runnerId: 'handoff', tasks });

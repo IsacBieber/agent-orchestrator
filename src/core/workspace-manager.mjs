@@ -187,6 +187,21 @@ export class GitWorktreeManager {
     });
   }
 
+  async verifyWorkspace(workspace) {
+    const marker = path.join(workspace.path, '.git');
+    if (!(await fileInfo(marker))?.isFile()) throw new Error(`Linked worktree Git link is missing: ${marker}`);
+    const pointer = (await readFile(marker, 'utf8')).replace(/\r?\n$/, '');
+    const prefix = 'gitdir: ';
+    if (!pointer.startsWith(prefix) || pointer.length === prefix.length) throw new Error(`Invalid worktree Git link: ${marker}`);
+    const directory = path.resolve(workspace.path, pointer.slice(prefix.length));
+    const backlink = await readFile(path.join(directory, 'gitdir'), 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!backlink || path.relative(marker, path.resolve(directory, backlink.replace(/\r?\n$/, ''))) !== '') {
+      throw new Error(`Worktree Git link does not point back to ${marker}`);
+    }
+  }
+
   #includesCommit(workspace, commit) {
     return git(workspace, 'merge-base', '--is-ancestor', commit, 'HEAD').then(() => true, error => {
       if (error.code === 1) return false;
@@ -296,6 +311,7 @@ export class GitWorktreeManager {
     if (!(await fileInfo(workspace.path))?.isDirectory()) {
       throw new Error(`Registered worktree directory is missing: ${workspace.path}`);
     }
+    await this.verifyWorkspace(workspace);
     return true;
   }
 
