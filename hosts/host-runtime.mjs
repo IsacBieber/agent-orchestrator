@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { workspaceEnvironment } from '../src/core/git-environment.mjs';
 import { acquireStoreLease } from '../src/core/store-lease.mjs';
-import { indexRoleBackends, readRoleBackends } from './role-backends.mjs';
+import { assertRoleExecutorChoice, indexRoleBackends, readRoleBackends } from './role-backends.mjs';
 import { expandProjectConfig } from './project-config.mjs';
 import {
   AtomicFileStore, createWorkspaceManager, OrchestratorEngine, RoleRouter, RunnerRegistry,
@@ -143,9 +143,7 @@ export async function createHost(options = {}) {
   const [registry, workspaceManager, backends] = await Promise.all([
     RunnerRegistry.discover(runners), createWorkspaceManager(root), readRoleBackends(roleBackends, root),
   ]);
-  if (backends && (roleExecutor || roleCommand || opencode)) {
-    throw new Error('Choose roleBackends, roleCommand, opencode, or roleExecutor as the role execution configuration');
-  }
+  assertRoleExecutorChoice({ roleBackends: backends, roleCommand, opencode, roleExecutor });
   const backendByModel = backends && indexRoleBackends(backends);
   if (backendByModel && models && (!Array.isArray(models) || models.some(model => !backendByModel.has(model)))) {
     throw new Error('Every configured role model must belong to a role backend');

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canonicalStorePath } from '../src/core/store-lease.mjs';
 import { replaceFile } from '../src/core/atomic-file.mjs';
-import { readRoleBackends } from './role-backends.mjs';
+import { assertRoleExecutorChoice, readRoleBackends } from './role-backends.mjs';
 import { expandProjectConfig } from './project-config.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -31,6 +31,7 @@ export async function serviceSettings(options = {}, { identityOnly = false } = {
     maxConcurrency: options.maxConcurrency !== undefined ? options.maxConcurrency : Number(process.env.ORCH_MAX_CONCURRENCY ?? 2),
     maxOperations: options.maxOperations !== undefined ? options.maxOperations : Number(process.env.ORCH_MAX_OPERATIONS ?? 200),
   };
+  assertRoleExecutorChoice({ ...launch, roleExecutor: options.roleExecutor });
   for (const key of ['maxConcurrency', 'maxOperations']) {
     if (!Number.isSafeInteger(launch[key]) || launch[key] < 1) throw new RangeError(`${key} must be a positive integer`);
   }

@@ -4,6 +4,12 @@ import { readUtf8Json } from '../src/read-json.mjs';
 
 const nonempty = value => typeof value === 'string' && value.length > 0 && value === value.trim();
 
+export function assertRoleExecutorChoice({ roleBackends, roleCommand, opencode, roleExecutor }) {
+  if ((roleBackends && (roleCommand || opencode || roleExecutor)) || (!roleExecutor && roleCommand && opencode)) {
+    throw new Error('Choose roleBackends, roleCommand, opencode, or roleExecutor as the role execution configuration');
+  }
+}
+
 /** Read the trusted local model-to-process table once at host startup. */
 export async function readRoleBackends(config, root) {
   if (config === undefined) return undefined;

@@ -22,7 +22,7 @@ node bin/orch.mjs --root "D:/project" inbox
 
 默认会自动执行，不需要另外 `pump`。命令返回表示任务已接受，不表示任务已经完成；查看 inbox / status。`pump` 仍可用于等待当前可运行工作收尾。示例 mock 只回显，不会替你实现真实代码。
 
-`--root` 是源项目，`--store` 可指定状态文件。角色模型、命令和并发配置仍要真实配置，后台启动不会凭空提供模型账号或绕过 Harness 验收。已有 `ORCH_ROOT`、`ORCH_RUNNERS`、`ORCH_MODELS`、`ORCH_ROLE_COMMAND` / `ORCH_OPENCODE` 继续生效。
+`--root` 是源项目，`--store` 可指定状态文件。角色模型、命令和并发配置仍要真实配置，后台启动不会凭空提供模型账号或绕过 Harness 验收。已有 `ORCH_ROOT`、`ORCH_RUNNERS`、`ORCH_MODELS` 继续生效。角色执行选择 `ORCH_ROLE_COMMAND`、`ORCH_OPENCODE` 或模型到执行端的 `roleBackends` 配置。
 
 内置宿主首次写入调度状态时，会把状态文件绑定到源项目的真实路径。之后即使服务已退出，换一个项目也不能继续使用这个状态文件。旧状态文件在升级后第一次改写时记录绑定，新项目需要自己的 `--store`。
 

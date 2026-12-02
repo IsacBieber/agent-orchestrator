@@ -166,6 +166,18 @@ test('automatic clients reject a different inline OpenCode role config', async t
   } finally { await original.close(); }
 });
 
+test('ambiguous role process settings fail before a scheduler is connected or started', async t => {
+  const { options } = await setup(t);
+  const configured = { ...options, models: ['mock/model'],
+    roleCommand: [process.execPath, '--version'], opencode: process.execPath };
+  for (const open of [createHost, createAutoHost]) {
+    await assert.rejects(async () => {
+      const host = await open(configured);
+      await host.close();
+    }, /Choose roleBackends, roleCommand, opencode, or roleExecutor/);
+  }
+});
+
 test('stale discovery never permits stealing a live embedded host lease', { timeout: 15_000 }, async t => {
   const { options, settings } = await setup(t);
   const host = await createHost({ ...options, autoPump: false });
