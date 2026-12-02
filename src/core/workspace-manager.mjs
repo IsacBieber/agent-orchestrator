@@ -12,7 +12,6 @@ const runtimeDir = '.agent-orchestrator';
 const defaultBase = path.join(runtimeDir, 'workspaces');
 const gitOperationMarkers = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'];
 const gitObjectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
-const temporarySuffix = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.tmp$/;
 
 function git(root, ...args) {
   return exec('git', ['-C', root, ...args], {
@@ -458,9 +457,9 @@ export class DirWorkspaceManager {
     const existing = await fileInfo(destination);
     if (existing?.isDirectory()) return workspace;
     if (existing) throw new Error(`Workspace path is occupied: ${destination}`);
-    const exclusions = this.#snapshotExclusions.map(({ file, temporaryPrefix }) => {
+    const exclusions = this.#snapshotExclusions.map(({ file, nameIsReserved }) => {
       const physicalFile = resolveStoreFile(file);
-      return { file: physicalFile, directory: path.dirname(physicalFile), temporaryPrefix };
+      return { file: physicalFile, directory: path.dirname(physicalFile), nameIsReserved };
     });
     const stage = await mkdtemp(path.toNamespacedPath(path.join(base, '.stage-')));
     try {
@@ -518,9 +517,8 @@ export class DirWorkspaceManager {
       const to = path.join(destination, entry.name);
       const name = entry.name.toLowerCase();
       if (name === '.git' || (atRoot && name === runtimeDir) || path.relative(base, from) === '') continue;
-      if (exclusions.some(({ file, directory, temporaryPrefix }) => from === file ||
-          (source === directory && entry.isFile() && entry.name.startsWith(temporaryPrefix) &&
-            temporarySuffix.test(entry.name.slice(temporaryPrefix.length))))) continue;
+      if (exclusions.some(({ file, directory, nameIsReserved }) => from === file ||
+          (source === directory && entry.isFile() && nameIsReserved(entry.name)))) continue;
       if (entry.isDirectory()) {
         await mkdir(to);
         await this.#copy(from, to, base, exclusions, false);

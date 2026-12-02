@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import http from 'node:http';
 import { parseJson, stringifyJson } from '../src/read-json.mjs';
 import { createHost } from './host-runtime.mjs';
-import { serviceSettings, writeDescriptor, removeDescriptor } from './service-discovery.mjs';
+import { isServiceDescriptorName, serviceSettings, writeDescriptor, removeDescriptor } from './service-discovery.mjs';
 import { createServiceRequest, headerToken } from './service-transport.mjs';
 import { createTools } from './tool-contract.mjs';
 
@@ -17,7 +17,8 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
     throw new TypeError('Service token must have at least 32 characters valid in an HTTP authorization header');
   }
   const settings = await serviceSettings({ ...options, projectConfig });
-  const host = await createHost({ ...options, ...settings.launch, discoveryFile: settings.file, autoPump: true });
+  const discoveryExclusion = { file: settings.file, nameIsReserved: isServiceDescriptorName };
+  const host = await createHost({ ...options, ...settings.launch, discoveryExclusion, autoPump: true });
   const instanceId = randomUUID();
   const stopping = new AbortController();
   const uploads = new Set();

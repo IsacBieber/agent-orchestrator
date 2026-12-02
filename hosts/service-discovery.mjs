@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canonicalStorePath } from '../src/core/store-lease.mjs';
-import { replaceFile } from '../src/core/atomic-file.mjs';
+import { isTemporaryReplacement, replaceFile } from '../src/core/atomic-file.mjs';
 import { assertRoleExecutorChoice, readRoleBackends } from './role-backends.mjs';
 import { expandProjectConfig } from './project-config.mjs';
 
@@ -12,6 +12,11 @@ const hash = value => createHash('sha256').update(JSON.stringify(value)).digest(
 const defaults = fileURLToPath(new URL('../runners/', import.meta.url));
 const envKeys = { runners: 'ORCH_RUNNERS', models: 'ORCH_MODELS', roleCommand: 'ORCH_ROLE_COMMAND', roleBackends: 'ORCH_ROLE_BACKENDS',
   opencode: 'ORCH_OPENCODE', maxConcurrency: 'ORCH_MAX_CONCURRENCY', maxOperations: 'ORCH_MAX_OPERATIONS' };
+
+export function isServiceDescriptorName(name) {
+  const descriptor = /^[a-f0-9]{64}\.json/.exec(name)?.[0];
+  return descriptor !== undefined && (name === descriptor || isTemporaryReplacement(name, `${descriptor}.`));
+}
 
 export async function serviceSettings(options = {}, { identityOnly = false } = {}) {
   const root = await realpath(path.resolve(options.root ?? process.env.ORCH_ROOT ?? process.cwd()));

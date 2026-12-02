@@ -147,12 +147,17 @@ test('directory ticket snapshots omit scheduler state and discovery files from c
   const store = path.join(data, 'ticket-state.json');
   const options = { root, store, token, serviceDirectory: data };
   const descriptor = (await serviceSettings(options)).file;
+  const other = await setup(t);
+  const otherDescriptor = (await serviceSettings({ ...other, serviceDirectory: data })).file;
   const oldStoreTemp = path.join(data, '.state-be94e1d2-c0f9-46a3-9daf-f999a7cb0cd6.tmp');
   const oldDescriptorTemp = `${descriptor}.be94e1d2-c0f9-46a3-9daf-f999a7cb0cd6.tmp`;
+  const otherDescriptorTemp = `${otherDescriptor}.be94e1d2-c0f9-46a3-9daf-f999a7cb0cd6.tmp`;
   await Promise.all([
     writeFile(path.join(data, 'input.txt'), 'project data'),
     writeFile(oldStoreTemp, 'interrupted state write'),
     writeFile(oldDescriptorTemp, 'interrupted discovery write'),
+    writeFile(otherDescriptor, JSON.stringify({ version: 1, token: 'other-fixture-token' })),
+    writeFile(otherDescriptorTemp, 'interrupted discovery write for the other project'),
   ]);
   const service = await startLocalService(options);
   try {
@@ -162,7 +167,7 @@ test('directory ticket snapshots omit scheduler state and discovery files from c
     const completed = await remote.call('orch_status', { ticketId: ticket.id });
     assert.equal(completed.status, 'completed');
     assert.equal(await readFile(path.join(completed.workspace.path, 'data', 'input.txt'), 'utf8'), 'project data');
-    for (const file of [store, descriptor, oldStoreTemp, oldDescriptorTemp]) {
+    for (const file of [store, descriptor, oldStoreTemp, oldDescriptorTemp, otherDescriptor, otherDescriptorTemp]) {
       await assert.rejects(readFile(path.join(completed.workspace.path, path.relative(root, file))), { code: 'ENOENT' }, path.basename(file));
     }
   } finally { await service.close(); }

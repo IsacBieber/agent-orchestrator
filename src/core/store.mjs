@@ -3,12 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { mkdir, open, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { replaceFile } from './atomic-file.mjs';
+import { isTemporaryReplacement, replaceFile } from './atomic-file.mjs';
 import { resolveStoreFile } from './store-path.mjs';
 
 const writes = new Map();
 const commitListeners = new Map();
-export const storeTemporaryPrefix = '.state-';
+const storeTemporaryPrefix = '.state-';
+export const isStoreTemporaryName = name => isTemporaryReplacement(name, storeTemporaryPrefix);
 
 function emptyState() {
   return { version: 1, turn: 0, tickets: {}, goals: {}, subscriptions: {}, notices: [] };
