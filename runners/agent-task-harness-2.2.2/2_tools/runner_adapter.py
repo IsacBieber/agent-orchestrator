@@ -209,13 +209,15 @@ class Adapter:
         require(record and record["response"]["opaqueToken"] == token, "Unknown checkpoint token")
         return record
 
-    def emit(self, stage, status, state, *, output=None, role=None, role_input=None):
+    def emit(self, stage, status, state, *, output=None, role=None, role_input=None, error=None):
         state = {**state, "stage": stage}
         token = {"operationId": self.op, "stage": stage, "round": state.get("round")}
         checkpoint = {"stage": stage, "round": state.get("round"), "revision": state["revision"]}
         if output is not None:
             checkpoint.update(output)
         response = {"status": status, "opaqueToken": token, "output": checkpoint}
+        if error is not None:
+            response["error"] = error
         if role:
             response.update(role=role, input=role_input)
         self.ledger["head"] = token
@@ -572,14 +574,19 @@ class Adapter:
     def decide(self):
         state = self.previous
         require(state["stage"] == "WAIT_HUMAN", "A decision requires a pending review")
-        decision = self.request["decision"]
-        require(isinstance(decision, dict), "Decision must be an object")
-        action = decision.get("action")
-        require(action in ("approve", "reject"), "Decision action must be approve or reject")
-        feedback = line(decision.get("feedback", ""))
-        approve = action == "approve"
-        require(approve or feedback, "Rejection requires feedback")
-        require(not approve or state["kind"] == "PASS", "Only a PASS review can be approved")
+        try:
+            decision = self.request.get("decision")
+            require(isinstance(decision, dict), "Decision must be an object")
+            action = decision.get("action")
+            require(action in ("approve", "reject"), "Decision action must be approve or reject")
+            feedback = line(decision.get("feedback", ""))
+            approve = action == "approve"
+            require(approve or feedback, "Rejection requires feedback")
+            require(not approve or state["kind"] == "PASS", "Only a PASS review can be approved")
+        except ValueError as error:
+            checkpoint = self.lookup(self.ledger["head"])["response"]["output"]
+            self.emit("WAIT_HUMAN", "awaiting_human", state, output=checkpoint, error=str(error))
+            return
         if approve:
             folder = self.root / RUNS / state["round"]
             self.check_candidate(folder, state)

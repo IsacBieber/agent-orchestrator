@@ -1042,6 +1042,7 @@ export class OrchestratorEngine {
     }
     if (result.status === 'needs_role') ticket.roleRequest = { role: result.role, input: result.input ?? null };
     if (result.error !== undefined) ticket.error = result.error;
+    else delete ticket.error;
     if (result.status === 'completed' && !ticket.cancelRequest) {
       if (publication) ticket.publication = publication;
       if (commitPublication) ticket.commitPublication = commitPublication;

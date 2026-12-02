@@ -72,7 +72,7 @@ Every transition contains `status` and an explicit `opaqueToken`. The engine sav
 | `failed` | Required `error` string explains the failure. |
 | `handback` | Required `handback` object with a nonempty `reason` and optional nonempty `prompt`. Ends execution on the current ticket. Automatic subscription routing creates a separate ticket using `handback.prompt` or the original followup prompt. Explicitly targeted messages stay attached to the original ticket. |
 
-Any transition may include JSON `output` and an array of `notices`. Each notice includes a `message` string and can include a `code` string and `quiet` boolean. Notices are persisted and quiet by default. Supply `"quiet": false` for a visible notice.
+Any transition may include JSON `output`, an `error` string, and an array of `notices`. A `decide` that rejects malformed input before applying it can return `awaiting_human` with an explanation in `error` and the review evidence in `output`. Fetch the current checkpoint before submitting the corrected decision. Each notice includes a `message` string and can include a `code` string and `quiet` boolean. Notices are persisted and quiet by default. Supply `"quiet": false` for a visible notice.
 
 A response requesting review can carry a structured token and role input.
 
