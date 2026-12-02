@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { buffer } from 'node:stream/consumers';
-import { decodeUtf8, readUtf8Json } from '../src/read-json.mjs';
+import { decodeUtf8, parseJson, readUtf8Json } from '../src/read-json.mjs';
 import { createHost, createTools, serveMcp } from '../hosts/mcp-server.mjs';
 import { createRemoteHost, startLocalService } from '../hosts/local-service.mjs';
 import { createAutoHost, stopAutoService } from '../hosts/auto-host.mjs';
@@ -150,7 +150,7 @@ async function main() {
         const tool = tools.get(args[0]);
         if (!tool) throw new Error(`Unknown orchestrator tool: ${args[0]}`);
         const input = decodeUtf8(await buffer(process.stdin), 'stdin');
-        result = await tool.execute(input.trim() ? JSON.parse(input) : {});
+        result = await tool.execute(input.trim() ? parseJson(input) : {});
         break;
       }
       case 'runners':
@@ -162,7 +162,7 @@ async function main() {
         arity(1, Infinity);
         result = await run('submit_task', {
           runnerId, prompt: args.join(' '),
-          ...(values.mandate === undefined ? {} : { mandate: JSON.parse(values.mandate) }),
+          ...(values.mandate === undefined ? {} : { mandate: parseJson(values.mandate) }),
           ...(values.subscription === undefined ? {} : { subscriptionKey: values.subscription }),
         });
         break;
@@ -172,7 +172,7 @@ async function main() {
         result = await run('route_message', {
           prompt: args.join(' '),
           ...(values.runner === undefined ? {} : { runnerId: values.runner }),
-          ...(values.mandate === undefined ? {} : { mandate: JSON.parse(values.mandate) }),
+          ...(values.mandate === undefined ? {} : { mandate: parseJson(values.mandate) }),
           ...(values.subscription === undefined ? {} : { subscriptionKey: values.subscription }),
           ...(values.ticket === undefined ? {} : { ticketId: values.ticket }),
           ...(values.mode === undefined ? {} : { mode: values.mode }),
@@ -220,7 +220,7 @@ async function main() {
         const [ticketId, action, ...feedback] = args;
         const decision = feedback.length || !action.trimStart().startsWith('{')
           ? { action, ...(feedback.length ? { feedback: feedback.join(' ') } : {}) }
-          : JSON.parse(action);
+          : parseJson(action);
         result = await run('decide', { ticketId, decision,
           ...(values['checkpoint-id'] === undefined ? {} : { checkpointId: values['checkpoint-id'] }) });
         break;

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { workspaceEnvironment } from '../src/core/git-environment.mjs';
 import { acquireStoreLease } from '../src/core/store-lease.mjs';
+import { parseJson } from '../src/read-json.mjs';
 import { assertRoleExecutorChoice, indexRoleBackends, readRoleBackends } from './role-backends.mjs';
 import { expandProjectConfig } from './project-config.mjs';
 import {
@@ -36,7 +37,7 @@ function execute(command, args, input, { cwd, env } = {}) {
 }
 
 async function executeRole(command, args, request) {
-  return JSON.parse(await execute(command, args, JSON.stringify(request) + '\n', { cwd: request.workspace }));
+  return parseJson(await execute(command, args, JSON.stringify(request) + '\n', { cwd: request.workspace }));
 }
 
 function openCodeRoleConfig(inline) {
@@ -118,7 +119,7 @@ function openCodeExecutor(command, inlineConfig) {
       throw new Error(`OpenCode role did not finish normally (${finished?.reason ?? 'missing step_finish'})`);
     }
     if (typeof finished.text !== 'string' || !finished.text.trim()) throw new Error('OpenCode returned no text for the role result');
-    const result = JSON.parse(finished.text);
+    const result = parseJson(finished.text);
     if (!object(result)) throw new Error('OpenCode role result must be a JSON object');
     await verifyOpenCodeCache(workspace, file);
     await cache.update(state => {

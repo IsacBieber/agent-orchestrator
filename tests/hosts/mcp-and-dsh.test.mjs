@@ -151,6 +151,7 @@ test('an oversized MCP line is discarded and the following request is still pars
     'x'.repeat(600 * 1024),
     'y'.repeat(600 * 1024),
     '"}}\n',
+    '{"jsonrpc":"2.0","method":"ping","id":1e400}\n',
     ...Array.from(fragmented, byte => Buffer.from([byte])),
   ]);
   const output = new PassThrough();
@@ -161,6 +162,8 @@ test('an oversized MCP line is discarded and the following request is still pars
     const oversized = JSON.parse((await replies.next()).value);
     assert.equal(oversized.id, null);
     assert.match(oversized.error.message, /1 MiB/);
+    const overflow = JSON.parse((await replies.next()).value);
+    assert.equal(overflow.error.code, -32700);
     const next = JSON.parse((await replies.next()).value);
     assert.deepEqual(next, { jsonrpc: '2.0', id: '下一条', result: {} });
   } finally {

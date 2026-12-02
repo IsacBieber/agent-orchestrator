@@ -1,6 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { parseJson } from '../src/read-json.mjs';
 import { createTools, orchestrationInstructions } from './tool-contract.mjs';
 
 export { createHost } from './host-runtime.mjs';
@@ -89,7 +90,7 @@ export async function serveMcp(host, { input = process.stdin, output = process.s
       if (!line.trim()) continue;
       let request;
       try {
-        request = JSON.parse(line);
+        request = parseJson(line);
       } catch {
         await fail(null, -32700, 'Parse error');
         continue;

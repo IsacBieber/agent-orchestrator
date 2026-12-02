@@ -372,6 +372,10 @@ test('loopback API authenticates all calls, rejects browser origins and invalid 
     Buffer.from([0xff]), Buffer.from('"}}'),
   ]);
   assert.equal((await fetch(service.url + '/tools/call', { method: 'POST', headers, body: badEncoding })).status, 400);
+  const unrepresentable = `{"name":"orch_submit_task","arguments":{"runnerId":"${runnerId}","prompt":"must not enqueue","mandate":{"n":-1e400}}}`;
+  const rejected = await fetch(service.url + '/tools/call', { method: 'POST', headers, body: unrepresentable });
+  assert.equal(rejected.status, 400);
+  assert.match((await rejected.json()).error, /outside the supported range/);
   const json = JSON.stringify({ name: 'orch_status' });
   for (const [contentType, status] of [['Application/JSON; charset=UTF-8', 200], ['application/jsonp', 415]]) {
     assert.equal((await fetch(service.url + '/tools/call', {

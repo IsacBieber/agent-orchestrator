@@ -1,6 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { execFile } from 'node:child_process';
 import { workspaceEnvironment } from '../core/git-environment.mjs';
+import { parseJson } from '../read-json.mjs';
 import { ROLES } from '../routing/role-router.mjs';
 
 /** Supported SingleTaskRunner wire version. */
@@ -92,7 +93,7 @@ export class SpiRunnerClient {
     if (!isUtf8(output)) throw invalidResponse('invalid UTF-8');
     let response;
     try {
-      response = JSON.parse(output.toString('utf8'));
+      response = parseJson(output.toString('utf8'));
     } catch (cause) {
       throw invalidResponse('invalid JSON', cause);
     }

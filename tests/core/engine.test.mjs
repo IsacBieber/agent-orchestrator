@@ -55,13 +55,14 @@ switch (subcommand) {
       if (request.prompt === 'slow-fail') send({ status: 'failed', opaqueToken: null, error: 'late failure' });
       else if (request.prompt === 'slow-handback') send({ status: 'handback', opaqueToken: null, handback: { reason: 'cannot continue', prompt: 'replacement' } });
       else complete('released');
-    } else if (['timeout-after-write', 'oversize-after-write', 'truncated-after-write', 'signal-after-write'].includes(request.prompt)) {
+    } else if (['timeout-after-write', 'oversize-after-write', 'truncated-after-write', 'overflow-after-write', 'signal-after-write'].includes(request.prompt)) {
       const receipt = path.join(request.workspace, 'receipt.json');
       try {
         await writeFile(receipt, JSON.stringify(request), { flag: 'wx' });
         if (request.prompt === 'timeout-after-write') await delay(10_000);
         else if (request.prompt === 'oversize-after-write') process.stderr.write('x'.repeat(4096));
         else if (request.prompt === 'signal-after-write') process.kill(process.pid, 'SIGTERM');
+        else if (request.prompt === 'overflow-after-write') process.stdout.write('{"status":"completed","opaqueToken":{"version":1e400}}');
         else process.stdout.write('{"status":"completed","opaqueToken":');
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
@@ -763,10 +764,11 @@ test('a lost Runner response after a write preserves the request for explicit re
     { id: 'source', prompt: 'oversize-after-write', maxOperations: 1 },
     { id: 'dependent', prompt: 'needs source', dependsOn: ['source'] },
     { id: 'truncated', prompt: 'truncated-after-write' },
+    { id: 'overflow', prompt: 'overflow-after-write' },
   ] });
   await engine.waitForIdle();
   const firstCalls = new Map();
-  for (const [id, message] of [[ticketIds.source, /MAXBUFFER/], [ticketIds.truncated, /invalid JSON/]]) {
+  for (const [id, message] of [[ticketIds.source, /MAXBUFFER/], [ticketIds.truncated, /invalid JSON/], [ticketIds.overflow, /invalid JSON/]]) {
     const [first] = await calls(id);
     firstCalls.set(id, first);
     const held = await engine.getTicket(id);

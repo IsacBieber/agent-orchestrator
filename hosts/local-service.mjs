@@ -1,6 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
+import { parseJson } from '../src/read-json.mjs';
 import { createHost } from './host-runtime.mjs';
 import { serviceSettings, writeDescriptor, removeDescriptor } from './service-discovery.mjs';
 import { createTools } from './tool-contract.mjs';
@@ -88,7 +89,7 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       }
       const body = Buffer.concat(chunks);
       if (!isUtf8(body)) throw new TypeError('Request body must be UTF-8');
-      const request = JSON.parse(body.toString('utf8'));
+      const request = parseJson(body.toString('utf8'));
       const tool = tools.get(request?.name);
       if (!tool) throw new Error('Unknown tool');
       const waiting = tool.name === 'orch_wait_dispatch' ? new AbortController() : undefined;

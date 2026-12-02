@@ -6,6 +6,15 @@ export function decodeUtf8(content, source) {
   return content.toString('utf8');
 }
 
+export function parseJson(content) {
+  return JSON.parse(content, (_key, value) => {
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      throw new SyntaxError('JSON contains a number outside the supported range');
+    }
+    return value;
+  });
+}
+
 export async function readUtf8Json(file) {
-  return JSON.parse(decodeUtf8(await readFile(file), file));
+  return parseJson(decodeUtf8(await readFile(file), file));
 }
