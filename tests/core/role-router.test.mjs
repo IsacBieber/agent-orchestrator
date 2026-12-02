@@ -24,6 +24,20 @@ test('enforces reviewer separation in either execution order', () => {
   assert.deepEqual(router.route('reviewer', { work: 'beta' }), { model: 'alpha' });
 });
 
+test('an earlier role leaves the only viable model for a later strictly separated role', () => {
+  const router = new RoleRouter({
+    models: ['alpha', 'beta', 'gamma'],
+    policies: {
+      work: { preferredModels: ['alpha'] },
+      reviewer: { allowedModels: ['alpha', 'gamma'], avoidSameModelAs: ['work', 'check'] },
+    },
+  });
+  const work = router.route('work', { check: 'gamma' });
+  assert.deepEqual(work, { model: 'beta' });
+  assert.deepEqual(router.route('reviewer', { check: 'gamma', work: work.model }), { model: 'alpha' });
+  assert.deepEqual(router.route('work'), { model: 'alpha' });
+});
+
 test('reports strict conflicts and emits explicit warnings for relaxed fallback', () => {
   const strict = new RoleRouter({ models: ['alpha'] });
   const relaxed = new RoleRouter({ models: ['alpha'], policies: { reviewer: { strict: false } } });
