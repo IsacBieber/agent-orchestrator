@@ -175,7 +175,18 @@ class Adapter:
         except OSError as error:
             raise LedgerWriteError(f"Cannot persist the Harness ledger: {error}") from error
 
+    def check_runtime_paths(self):
+        junction = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
+        for target in (self.lock.parent.parent, self.lock.parent, self.lock, self.file):
+            try:
+                info = target.lstat()
+            except FileNotFoundError:
+                continue
+            require(not stat.S_ISLNK(info.st_mode) and getattr(info, "st_reparse_tag", 0) != junction,
+                    f"Harness runtime path contains a link: {target.relative_to(self.root)}")
+
     def invoke(self, command):
+        self.check_runtime_paths()
         if command == "checkpoint":
             self.ledger = json.loads(read(self.file))
             require(self.ledger["ticket"] == self.ticket, "Workspace belongs to another ticket")

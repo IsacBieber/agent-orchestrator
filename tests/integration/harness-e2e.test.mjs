@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -15,6 +15,26 @@ const repo = fileURLToPath(new URL('../../', import.meta.url));
 const harnessId = 'agent-task-harness-2.2.2';
 const mockId = 'simple-v3-mock';
 const git = (root, ...args) => exec('git', ['-C', root, ...args], { windowsHide: true });
+
+test('the Harness adapter never writes its ledger through a workspace runtime link', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'orch-harness-link-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'ticket');
+  const other = path.join(root, 'outside-ticket');
+  const tools = path.join(workspace, '2_tools');
+  await Promise.all([mkdir(tools, { recursive: true }), mkdir(other)]);
+  await copyFile(path.join(repo, 'tests', 'fixtures', harnessId, '2_tools', 'harness.py'), path.join(tools, 'harness.py'));
+  try { await symlink(other, path.join(workspace, '.agent-orchestrator'), 'junction'); }
+  catch (error) {
+    if (['EPERM', 'EACCES'].includes(error.code)) return t.skip('Host does not permit directory links');
+    throw error;
+  }
+  const registry = await RunnerRegistry.discover(path.join(repo, 'runners', harnessId));
+  await assert.rejects(registry.client(harnessId).start({ ticketId: 'linked', operationId: 'start-linked',
+    workspace, prompt: 'Preserve the other directory', mandate: null }), /Harness runtime path contains a link/);
+  assert.deepEqual(await readdir(other), []);
+  await assert.rejects(readFile(path.join(workspace, '1_input', 'raw.md')), { code: 'ENOENT' });
+});
 
 test('a Harness ledger write failure after appending input keeps the original operation recoverable', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'orch-harness-ledger-'));
