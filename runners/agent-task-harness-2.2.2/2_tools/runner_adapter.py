@@ -480,34 +480,36 @@ class Adapter:
         source = read(self.root / PROCESSED)
         prepared = state["frozen"]["input.md"] if reason == "business_rework" else state.get("processedSha")
         if prepared is not None:
-            require(hashlib.sha256(source.encode("utf-8")).hexdigest() == prepared,
+            require(text_sha(source) == prepared,
                     "Processed input changed before creating the round")
         ids = requirements(source)
+        input_sha = text_sha(source)
+        assignment = (f"# 本轮任务\n\ninput_revision：{state['revision']}\ninput_sha：{input_sha}\n\n"
+                      "## 本轮目标\n按输入快照交付。\n\n## 必须完成\n覆盖所有 ACTIVE Requirements。\n\n"
+                      "## 相关 ACTIVE Requirements\n" + "\n".join(f"- {key}" for key in ids) + "\n")
+        state = {"round": round_name, "parent": parent, "revision": state["revision"],
+                 "failures": state["failures"], "reason": reason, "rawPrefixSha": raw_prefix,
+                 "frozen": {"input.md": input_sha, "assignment.md": text_sha(assignment)}}
+        require(not os.path.lexists(folder / "gate.md"), "Gate already exists for the new round",
+                exception=UnconfirmedOperation)
+        relative = (RUNS / round_name).as_posix()
+        output = {f"{relative}/input.md": source, f"{relative}/assignment.md": assignment,
+                  f"{relative}/meta.md": self.meta_text(state)}
+        plan = {"files": output, "before": dict.fromkeys(output),
+                "after": {file: text_sha(content) for file, content in output.items()}}
+        self.write_prepared_files(plan, "Harness round")
         for directory in ("artifact", "evidence"):
             (folder / directory).mkdir(parents=True, exist_ok=True)
-        write(folder / "input.md", source)
-        input_sha = digest(folder / "input.md")
-        write(folder / "assignment.md",
-              f"# 本轮任务\n\ninput_revision：{state['revision']}\ninput_sha：{input_sha}\n\n"
-              "## 本轮目标\n按输入快照交付。\n\n## 必须完成\n覆盖所有 ACTIVE Requirements。\n\n"
-              "## 相关 ACTIVE Requirements\n" + "\n".join(f"- {key}" for key in ids) + "\n")
-        state = {"round": round_name, "parent": parent, "revision": state["revision"],
-                 "failures": state["failures"], "reason": reason, "rawPrefixSha": raw_prefix, "frozen": {
-                     name: digest(folder / name) for name in ("input.md", "assignment.md")
-                 }}
-        self.write_meta(folder, state)
         self.harness.call("admit", "--round", round_name)
         self.ask("GATE", state)
 
-    def write_meta(self, folder, state):
-        gate = folder / "gate.md"
-        write(folder / "meta.md",
-              f"# Round\n\nprotocol_version：{PROTOCOL}\nround_id：{state['round']}\n"
-              f"parent_round：{state['parent']}\ncreated_reason：{state['reason']}\n"
-              f"input_revision：{state['revision']}\ninput_sha：{digest(folder / 'input.md')}\n"
-              f"assignment_sha：{digest(folder / 'assignment.md')}\n"
-              f"gate_ref：{state['round'] if gate.exists() else 'NONE'}\n"
-              f"gate_sha：{digest(gate) if gate.exists() else 'NONE'}\n")
+    def meta_text(self, state, gate_sha=None):
+        return (f"# Round\n\nprotocol_version：{PROTOCOL}\nround_id：{state['round']}\n"
+                f"parent_round：{state['parent']}\ncreated_reason：{state['reason']}\n"
+                f"input_revision：{state['revision']}\ninput_sha：{state['frozen']['input.md']}\n"
+                f"assignment_sha：{state['frozen']['assignment.md']}\n"
+                f"gate_ref：{state['round'] if gate_sha else 'NONE'}\n"
+                f"gate_sha：{gate_sha or 'NONE'}\n")
 
     def ask(self, stage, state):
         role = stage.lower()
@@ -585,7 +587,7 @@ class Adapter:
               f"# Gate\n\nround_id：{state['round']}\ninput_sha：{digest(folder / 'input.md')}\n"
               f"raw_prefix_sha：{raw_prefix}\nmodel：{line(model)}\n结论：{verdict}\n\n"
               + quoted(output["summary"]) + "\n")
-        self.write_meta(folder, state)
+        write(folder / "meta.md", self.meta_text(state, digest(folder / "gate.md")))
         state["frozen"] = {**state["frozen"], **{
             name: digest(folder / name) for name in ("gate.md", "meta.md")
         }}
@@ -730,19 +732,7 @@ class Adapter:
                     exception=UnconfirmedOperation)
             plan = self.pending["reviewPlan"] = {"before": before, "after": after, "files": output, "review": review}
             self.save()
-        try:
-            for file in plan["files"]:
-                require(digest_if_present(self.root / file) in (plan["before"][file], plan["after"][file]),
-                        f"Native review file changed during creation: {file}", exception=UnconfirmedOperation)
-            for file, content in plan["files"].items():
-                current = digest_if_present(self.root / file)
-                if current == plan["after"][file]:
-                    continue
-                require(current == plan["before"][file], f"Native review file changed during creation: {file}",
-                        exception=UnconfirmedOperation)
-                write(self.root / file, content)
-        except OSError as error:
-            raise UnconfirmedOperation(f"Cannot write the pending Harness review: {error}") from error
+        self.write_prepared_files(plan, "Native review")
         review = plan["review"]
         base = folder.relative_to(self.root).as_posix()
         acceptance = {"round": state["round"], "revision": state["revision"], "kind": state["kind"],
@@ -759,6 +749,21 @@ class Adapter:
             "acceptance": acceptance,
             "allowedDecisions": ["approve", "reject"] if state["kind"] == "PASS" else ["reject"],
         })
+
+    def write_prepared_files(self, plan, label):
+        try:
+            for file in plan["files"]:
+                require(digest_if_present(self.root / file) in (plan["before"][file], plan["after"][file]),
+                        f"{label} file changed during preparation: {file}", exception=UnconfirmedOperation)
+            for file, content in plan["files"].items():
+                current = digest_if_present(self.root / file)
+                if current == plan["after"][file]:
+                    continue
+                require(current == plan["before"][file], f"{label} file changed during preparation: {file}",
+                        exception=UnconfirmedOperation)
+                write(self.root / file, content)
+        except OSError as error:
+            raise UnconfirmedOperation(f"Cannot write {label} files: {error}") from error
 
     def prepare_consume(self, review, *, release):
         if "consume" in self.pending:

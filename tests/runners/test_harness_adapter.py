@@ -463,6 +463,38 @@ adapter(json.load(sys.stdin)).invoke(sys.argv[2])
         raw = (self.workspace / gate["input"]["rawInputPath"]).read_text(encoding="utf-8")
         self.assertIn("## Input 001\n\n" + "\n".join("> " + line for line in prompt.splitlines()), raw)
 
+    def test_interrupted_round_does_not_overwrite_the_frozen_assignment(self):
+        self.start()
+        request = {"ticketId": "ticket", "operationId": "pending-round", "workspace": str(self.workspace),
+                   "opaqueToken": self.token, "mandate": None}
+        interrupt = """
+import json
+import runpy
+import sys
+
+sys.stdin.reconfigure(encoding='utf-8')
+adapter = runpy.run_path(sys.argv[1])['Adapter']
+adapter.ask = lambda *args, **kwargs: sys.exit(17)
+adapter(json.load(sys.stdin)).invoke('step')
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", interrupt, str(self.script)], cwd=self.workspace,
+            input=json.dumps(request, ensure_ascii=False), encoding="utf-8",
+            capture_output=True, timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 17, proc.stderr)
+        assignment = self.workspace / "3_runs/round_001/assignment.md"
+        original = assignment.read_bytes()
+        updated = original + b"manually updated after interruption\n"
+        assignment.write_bytes(updated)
+        self.assertIn("ORCH_RUNNER_RESULT_UNKNOWN:", self.run_request("step", request, succeeds=False))
+        self.assertEqual(assignment.read_bytes(), updated)
+        assignment.write_bytes(original)
+        resumed = self.run_request("step", request)
+        self.assertEqual(resumed["role"], "gate")
+        self.assertEqual(resumed["input"]["round"], "round_001")
+        self.assertEqual(self.run_request("step", request), resumed)
+
     def test_interrupted_review_preserves_edits_and_replays_its_own_output(self):
         self.start()
         self.until_reviewer()
