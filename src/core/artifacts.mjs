@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { copyFile, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -136,6 +137,25 @@ async function verifyPublication(publication) {
   return manifest;
 }
 
+async function importTarget(workspace, entry) {
+  const target = await safeTarget(workspace, entry.relative);
+  const existing = await info(target);
+  if (existing && (entry.kind === 'directory' ? !existing.isDirectory() :
+    !existing.isFile() || existing.size !== entry.size || hash(await readFile(target)) !== entry.sha256)) {
+    throw fail(`Import would overwrite existing content: ${entry.relative}`);
+  }
+  return { target, existing };
+}
+
+async function installImport(temp, target) {
+  try { await link(temp, target); }
+  catch (error) {
+    if (!['ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM'].includes(error.code)) throw error;
+    // Keep the exclusive create on filesystems that cannot link a staged file.
+    await copyFile(temp, target, constants.COPYFILE_EXCL);
+  }
+}
+
 /** Verified copy-on-input. Never overwrite differing files or modify the producer workspace. */
 export async function materializeImports(workspace, sources) {
   const plan = new Map();
@@ -169,21 +189,21 @@ export async function materializeImports(workspace, sources) {
       const stat = await info(await safeTarget(workspace, ancestor));
       if (stat && !stat.isDirectory()) throw fail(`Import parent is not a directory: ${ancestor}`);
     }
-    const target = await safeTarget(workspace, entry.relative);
-    const existing = await info(target);
-    if (existing && (entry.kind === 'directory' ? !existing.isDirectory() :
-      !existing.isFile() || hash(await readFile(target)) !== entry.sha256)) throw fail(`Import would overwrite existing content: ${entry.relative}`);
+    await importTarget(workspace, entry);
     if (entry.kind === 'file' && hash(entry.bytes) !== entry.sha256) throw fail('Artifact changed while reading');
   }
   for (const entry of plan.values()) {
-    const target = await safeTarget(workspace, entry.relative);
+    const { target, existing } = await importTarget(workspace, entry);
     if (entry.kind === 'directory') await mkdir(target, { recursive: true });
-    else if (!(await info(target))) {
+    else if (!existing) {
       await mkdir(path.dirname(target), { recursive: true });
       const temp = path.join(path.dirname(target), `.input-${randomUUID()}.tmp`);
       try {
         await writeFile(temp, entry.bytes, { flag: 'wx' });
-        await rename(temp, target);
+        try { await installImport(temp, target); }
+        catch (error) {
+          if (error.code !== 'EEXIST' || !(await importTarget(workspace, entry)).existing) throw error;
+        }
       } finally { await rm(temp, { force: true }); }
     }
   }

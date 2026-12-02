@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, open, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import fs, { mkdir, mkdtemp, open, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -73,6 +74,25 @@ test('destination conflicts and overlapping file-directory imports never clobber
     { from: 'producer', artifact: 'single', to: 'new-file/child', publication: filePub },
   ]), /parent is a file/);
   await assert.rejects(readFile(path.join(consumer, 'new-file')), { code: 'ENOENT' });
+});
+
+test('a file created during input staging is checked and never overwritten', async t => {
+  const { producer, consumer, spec } = await setup(t);
+  const publication = await publishArtifacts(producer, spec);
+  const target = path.join(consumer, 'inputs/report/report.txt');
+  const write = fs.writeFile;
+  t.mock.method(fs, 'writeFile', async (file, ...args) => {
+    await write(file, ...args);
+    if (path.basename(file).startsWith('.input-')) await write(target, 'concurrent local edit', { flag: 'wx' });
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(materializeImports(consumer, source(publication)), /overwrite/);
+    assert.equal(await readFile(target, 'utf8'), 'concurrent local edit');
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });
 
 test('manifest tampering and mismatched replay identity are rejected', async t => {
