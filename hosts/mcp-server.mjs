@@ -29,6 +29,7 @@ async function* messageLines(input) {
 export async function serveMcp(host, { input = process.stdin, output = process.stdout } = {}) {
   const tools = createTools(host);
   const pendingCalls = new Set();
+  const dispatchWaits = new Map();
   let writeError;
   let phase = 'new';
   let protocolVersion;
@@ -60,6 +61,7 @@ export async function serveMcp(host, { input = process.stdin, output = process.s
     const { method, params } = request;
     if (id === undefined) {
       if (method === 'notifications/initialized' && phase === 'initializing') phase = 'ready';
+      else if (method === 'notifications/cancelled') dispatchWaits.get(params?.requestId)?.abort();
       continue;
     }
     if (method === 'initialize') {
@@ -86,22 +88,27 @@ export async function serveMcp(host, { input = process.stdin, output = process.s
         await fail(id, -32602, 'Unknown tool or invalid arguments');
         continue;
       }
+      const wait = tool.name === 'orch_wait_dispatch' ? new AbortController() : undefined;
+      if (wait) dispatchWaits.set(id, wait);
       const respond = async () => {
         let result;
         try {
-          const value = await tool.execute(params.arguments);
+          const value = await tool.execute(params.arguments, { signal: wait?.signal });
           result = { content: [{ type: 'text', text: JSON.stringify(value) }] };
           if (protocolVersion >= '2025-06-18') result.structuredContent = value;
         } catch (error) {
           result = { content: [{ type: 'text', text: error.message }], isError: true };
         }
-        await send(id, { result });
+        if (!wait?.signal.aborted) await send(id, { result });
       };
-      const canWaitInBackground = tool.name === 'orch_wait_dispatch' || tool.name === 'orch_checkpoint' ||
+      const canWaitInBackground = wait !== undefined || tool.name === 'orch_checkpoint' ||
         (tool.name === 'orch_pump' && params.arguments?.wait === true);
       if (canWaitInBackground) {
         // Keep the connection responsive to controls while long operations settle.
-        const pending = respond().catch(error => { writeError ??= error; }).finally(() => pendingCalls.delete(pending));
+        const pending = respond().catch(error => { writeError ??= error; }).finally(() => {
+          pendingCalls.delete(pending);
+          if (wait && dispatchWaits.get(id) === wait) dispatchWaits.delete(id);
+        });
         pendingCalls.add(pending);
       } else await respond();
     } else {

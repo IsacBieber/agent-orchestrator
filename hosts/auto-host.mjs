@@ -98,11 +98,12 @@ export async function createAutoHost(options = {}) {
     return started;
   })().finally(() => { pending = undefined; });
   return {
-    async call(name, args) {
+    async call(name, args, context) {
       if (closed) throw new Error('Host is closing');
+      context?.signal?.throwIfAborted();
       const remote = await connect();
       // Never retry a submitted call: delivery may have succeeded even if the connection failed.
-      return remote.call(name, args);
+      return remote.call(name, args, context);
     },
     async close() { closed = true; if (pending) await pending.catch(() => {}); },
   };

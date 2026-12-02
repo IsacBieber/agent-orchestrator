@@ -61,9 +61,9 @@ export function createTools({ engine, registry, store, call }) {
   function register(name, description, inputSchema, handler) {
     tools.set(name, {
       name, description, inputSchema,
-      execute(args = {}) {
+      execute(args = {}, context) {
         validate(args, inputSchema, 'arguments');
-        return call ? call(name, args) : handler(args);
+        return call ? call(name, args, context) : handler(args, context);
       },
     });
   }
@@ -80,7 +80,7 @@ export function createTools({ engine, registry, store, call }) {
     }, ['requestId']), args => engine.dispatchMessage(args));
   register('orch_wait_dispatch', 'Wait at most 15 seconds for a dispatch milestone or final disposition. Use the last cursor as after to skip milestones already shown. Returns a scoped snapshot; the scheduler continues after a timeout.',
     schema({ requestId: text, after: text, timeoutMs: { type: 'integer', minimum: 0, maximum: 15000 } }, ['requestId']),
-    ({ requestId, after, timeoutMs }) => engine.waitForDispatch(requestId, { after, timeoutMs }));
+    ({ requestId, after, timeoutMs }, { signal } = {}) => engine.waitForDispatch(requestId, { after, timeoutMs, signal }));
   register('orch_inbox', 'Summarize attention, active, queued and finished tickets with pause/cancel controls, without runner payloads.',
     schema(), () => engine.getInbox());
   register('orch_status', 'Inspect a dispatch by requestId, one ticket, one goal, or the current ticket and goal lists.',
@@ -104,7 +104,7 @@ export function createTools({ engine, registry, store, call }) {
   register('orch_decide', 'Queue an explicit human decision. Supply the checkpointId the human reviewed. It is required for tickets created or continued with orch_dispatch. Resend the same decision and checkpoint ID after uncertain delivery to read the current ticket without repeating the decision.',
     schema({ ticketId: text, checkpointId: text, decision: { type: 'object' } }, ['ticketId', 'decision']),
     ({ ticketId, checkpointId, decision }) => engine.submitDecision(ticketId, decision, { checkpointId }));
-  register('orch_control_task', 'Pause, resume or cancel one ticket. Resume also replays a held Runner timeout with its original operation ID. Dispatched operations settle before the control takes effect; no process killing or rollback. Use a stable requestId for delivery retries.',
+  register('orch_control_task', 'Pause, resume or cancel one ticket. Resume also replays a Runner operation with an unconfirmed result using its original operation ID. Dispatched operations settle before the control takes effect; no process killing or rollback. Use a stable requestId for delivery retries.',
     schema({ ticketId: text, action: { type: 'string', enum: ['pause', 'resume', 'cancel'] }, reason: text, requestId: text }, ['ticketId', 'action']),
     args => engine.controlTask(args));
   register('orch_retry_role', 'Authorize one retry of an uncertain role operation after the user has reconciled it and confirmed a retry is safe. Use the recoveryId from the current ticket state and record the reconciliation reason. The original operationId is retained.',

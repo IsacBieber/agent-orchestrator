@@ -18,16 +18,16 @@ export function createHostAdapter(options = {}) {
       throw error;
     });
   };
-  const tools = createTools({ call: async (name, args) => (await open()).tools.get(name).execute(args) });
+  const tools = createTools({ call: async (name, args, context) => (await open()).tools.get(name).execute(args, context) });
   return {
     protocolVersion: 1,
     instructions: orchestrationInstructions,
     listTools: () => Array.from(tools.values(), ({ name, description, inputSchema }) =>
       ({ name, description, inputSchema: structuredClone(inputSchema) })),
-    async call(name, args) {
+    async call(name, args, context) {
       const tool = tools.get(name);
       if (!tool) throw new Error(`Unknown orchestrator tool: ${name}`);
-      return tool.execute(args);
+      return tool.execute(args, context);
     },
     close() {
       return closing ??= (async () => {

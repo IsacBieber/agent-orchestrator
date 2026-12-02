@@ -75,7 +75,12 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       const request = JSON.parse(body.toString('utf8'));
       const tool = tools.get(request?.name);
       if (!tool) throw new Error('Unknown tool');
-      const result = await tool.execute(request.arguments);
+      const waiting = tool.name === 'orch_wait_dispatch' ? new AbortController() : undefined;
+      if (waiting) {
+        if (res.destroyed) return;
+        res.once('close', () => waiting.abort());
+      }
+      const result = await tool.execute(request.arguments, { signal: waiting?.signal });
       send(200, { result });
     } catch (error) { send(400, { error: error.message }); }
   });
@@ -131,9 +136,10 @@ export function createRemoteHost({ url, token }) {
   }
   if (typeof token !== 'string' || !token) throw new Error('Set ORCH_SERVICE_TOKEN or --token to connect');
   return {
-    async call(name, args) {
+    async call(name, args, { signal } = {}) {
+      const timeout = AbortSignal.timeout(660_000);
       const response = await fetch(new URL('/tools/call', endpoint), {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(660_000),
+        method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ name, arguments: args }),
       });

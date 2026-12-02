@@ -72,6 +72,44 @@ test('slow checkpoint and drain calls leave MCP controls responsive on the same 
   }
 });
 
+test('cancelling an MCP dispatch wait releases it without cancelling a ticket or replying', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const reader = createInterface({ input: output });
+  const replies = reader[Symbol.asyncIterator]();
+  const stopped = Promise.withResolvers();
+  const waiting = Promise.withResolvers();
+  const calls = [];
+  const serving = serveMcp({ call(name, _args, { signal } = {}) {
+    calls.push(name);
+    signal?.addEventListener('abort', () => {
+      stopped.resolve(true);
+      waiting.resolve({ timedOut: false });
+    }, { once: true });
+    return waiting.promise;
+  } }, { input, output });
+  const send = (method, id, params) => input.write(JSON.stringify({ jsonrpc: '2.0', method, id, params }) + '\n');
+  const receive = async () => JSON.parse((await replies.next()).value);
+  try {
+    send('initialize', 1, { protocolVersion: '2025-11-25' });
+    assert.equal((await receive()).id, 1);
+    send('notifications/initialized');
+    send('tools/call', 2, { name: 'orch_wait_dispatch', arguments: { requestId: 'existing-dispatch' } });
+    send('notifications/cancelled', undefined, { requestId: 2 });
+    send('ping', 3);
+    assert.equal((await receive()).id, 3);
+    assert.equal(await Promise.race([stopped.promise, delay(100, false)]), true);
+    send('ping', 4);
+    assert.equal((await receive()).id, 4);
+    assert.deepEqual(calls, ['orch_wait_dispatch']);
+  } finally {
+    waiting.resolve({ timedOut: true });
+    input.end();
+    await serving;
+    reader.close();
+  }
+});
+
 test('stdio MCP negotiates a session and exposes the complete orchestration surface', { timeout: 45_000 }, async t => {
   const { root, store, runners } = await environment(t);
   const child = spawn(process.execPath, [mcp], {

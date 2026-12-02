@@ -524,7 +524,7 @@ export class OrchestratorEngine {
   }
 
   /** Wait briefly for a milestone from this dispatch. Ordinary runner progress stays quiet. */
-  async waitForDispatch(requestId, { after, timeoutMs = 10_000 } = {}) {
+  async waitForDispatch(requestId, { after, timeoutMs = 10_000, signal } = {}) {
     requireText(requestId, 'Dispatch request ID');
     if (after !== undefined && (typeof after !== 'string' || !/^v1(?:\.[A-Za-z0-9_-]{22})*$/.test(after))) {
       throw new TypeError('Invalid dispatch cursor');
@@ -532,6 +532,7 @@ export class OrchestratorEngine {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 15_000) {
       throw new RangeError('Dispatch wait timeout must be an integer from 0 to 15000 ms');
     }
+    signal?.throwIfAborted();
     const deadline = performance.now() + timeoutMs;
     const observed = new Set(after?.split('.').slice(1));
     let latest;
@@ -548,10 +549,13 @@ export class OrchestratorEngine {
       expired = true;
       wake?.();
     }, Math.max(1, Math.ceil(deadline - performance.now()))) : undefined;
+    const abort = () => wake?.();
+    signal?.addEventListener('abort', abort, { once: true });
     try {
       let state;
       while (true) {
         if (!unsubscribe || !state) state = await this.#store.read();
+        signal?.throwIfAborted();
         state = latest ?? state;
         latest = undefined;
         const dispatch = this.#dispatchSnapshot(state, requestId);
@@ -564,11 +568,12 @@ export class OrchestratorEngine {
           return unsubscribe ? structuredClone(result) : result;
         }
         if (unsubscribe) await new Promise(resolve => { wake = resolve; });
-        else await delay(Math.min(remaining, 250));
+        else await delay(Math.min(remaining, 250), undefined, { signal });
       }
     } finally {
       clearTimeout(timer);
       unsubscribe?.();
+      signal?.removeEventListener('abort', abort);
     }
   }
 

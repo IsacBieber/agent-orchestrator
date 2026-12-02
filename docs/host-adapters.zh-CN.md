@@ -50,9 +50,10 @@ onUnload(() => port.close());
 - `tasks` 可包含 `dependsOn`、`imports`、`exports`、`integrate` 等原有 DAG 字段。纯补充的请求可以只传 `followups`。每条补充绑定一个明确的票据，同一请求对同一票据的多条要求写在同一个 `prompt` 内。
 - 用 `orch_status({requestId})` 读取这一批任务及补充的处置结果。补充可从 `queued` 进入 `in_progress`，随后记录完成、失败、取消、退回或保留。目标票据因其他原因关闭时，待处理的显式补充保留在该票据上。
 - 活跃回合可调用 `orch_wait_dispatch({requestId, after, timeoutMs})`。用最新的 `cursor` 作为 `after` 避免重复播报。每次最多等待 15 秒，调度器在相关状态落盘后报告可行动的验收、暂停、任务结束或整批结束。`settled` 表示这一批已有处置结果，查看各任务的 `outcome` 和各补充的 `status` 确认成功。状态快照与游标可在新宿主窗口用同一个 `requestId` 恢复。
+- MCP 客户端可发送 `notifications/cancelled` 来结束正在等待的 `orch_wait_dispatch` 请求。已派发的任务仍按原计划执行。
 - 调度器因落盘等故障停止派工时，尚未结束的请求会在 `orch_wait_dispatch` 和 `orch_status` 中返回 `schedulerError`。等待立即结束，回执保留最后一次成功保存的进度。调度器恢复后用相同的 `requestId` 查询。
 - `runner_binding_changed` 表示票据的 Runner 配置与原始执行绑定不符。原操作和验收状态会保留。恢复原 Runner 配置并重启调度器后，沿用原票据和 `operationId` 继续。也可以取消票据，保留中断操作的记录。
-- `runner_result_unknown` 表示 Runner 调用超时、输出超限或回执无效，操作可能已经执行。票据在收件箱的 attention 中等待处理。通过 `orch_control_task` 的 `resume` 用原 `operationId` 恢复，或用 `cancel` 放弃后续执行。
+- `runner_result_unknown` 表示 Runner 调用超时、输出超限、回执无效或主动报告结果无法确认，操作可能已经执行。票据在收件箱的 attention 中等待处理。通过 `orch_control_task` 的 `resume` 用原 `operationId` 恢复，或用 `cancel` 放弃后续执行。
 - 如果 `orch_decide` 返回前连接中断，使用同一个 `checkpointId` 和相同决策重投，调度器会返回票据当前状态。更改决策内容前，先获取当前检查点。
 - 有人工验收时，用 `orch_checkpoint` 获取证据、票据的 `workspace` 和 `checkpointId`。Harness 返回的证据路径相对于该工作区。用户明确决定后，将该 ID 一起交给 `orch_decide`。新版派工创建或补充过的票据要求绑定检查点，过期的决定会被拒绝。`waiting_for_prior_review` 表示这条补充排在另一轮复核之后，所显示的检查点属于前序工作。
 

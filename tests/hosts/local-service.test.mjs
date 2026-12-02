@@ -15,6 +15,7 @@ import { createHost, createTools } from '../../hosts/mcp-server.mjs';
 import { createRemoteHost, startLocalService } from '../../hosts/local-service.mjs';
 import { serviceSettings } from '../../hosts/service-discovery.mjs';
 import { acquireStoreLease } from '../../src/core/store-lease.mjs';
+import { AtomicFileStore } from '../../src/index.mjs';
 
 const cli = fileURLToPath(new URL('../../bin/orch.mjs', import.meta.url));
 const exec = promisify(execFile);
@@ -101,6 +102,37 @@ test('a stopped scheduler cannot resume a persisted store in a different source 
   } finally {
     await original.close();
   }
+});
+
+test('disconnecting a dispatch wait releases the service observer and keeps the ticket', { timeout: 10_000 }, async t => {
+  const config = await setup(t);
+  const service = await startLocalService({ ...config, serviceDirectory: path.join(config.root, 'services') });
+  try {
+    const remote = createRemoteHost(service);
+    const requestId = 'disconnect-wait';
+    const { ticketIds } = await remote.call('orch_dispatch', { requestId, runnerId,
+      tasks: [{ id: 'review', prompt: 'keep waiting for approval', mandate: { awaitApproval: true } }] });
+    await remote.call('orch_pump', { wait: true });
+    const { cursor } = await remote.call('orch_status', { requestId });
+    const observing = Promise.withResolvers();
+    const released = Promise.withResolvers();
+    const subscribe = AtomicFileStore.prototype.subscribeToCommits;
+    t.mock.method(AtomicFileStore.prototype, 'subscribeToCommits', function (listener) {
+      const unsubscribe = subscribe.call(this, listener);
+      observing.resolve();
+      return () => { unsubscribe(); released.resolve(true); };
+    });
+
+    const controller = new AbortController();
+    const wait = assert.rejects(remote.call('orch_wait_dispatch', { requestId, after: cursor, timeoutMs: 15_000 },
+      { signal: controller.signal }), { name: 'AbortError' });
+    await observing.promise;
+    controller.abort();
+    await wait;
+    assert.equal(await Promise.race([released.promise, delay(1_000, false, { ref: false })]), true);
+    const ticket = await remote.call('orch_status', { ticketId: ticketIds.review });
+    assert.equal(ticket.status, 'awaiting_human');
+  } finally { await service.close(); }
 });
 
 test('service shutdown still owns the store when removing its discovery descriptor', async t => {
