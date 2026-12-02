@@ -288,6 +288,13 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.assertFalse((self.workspace / "1_input/processed.md").exists())
         self.assertEqual(self.snapshot(accepted["opaqueToken"]), accepted["output"])
 
+    def test_start_preserves_the_previous_raw_section_exactly(self):
+        previous = "# 原始输入\n\n## Input 001\n\n> 已记录的需求\n"
+        raw = self.write("1_input/raw.md", previous)
+        started = self.dispatch("start", prompt="下一条需求")
+        self.assertEqual(started["output"]["revision"], "Input 002")
+        self.assertEqual(raw.read_bytes().split(b"## Input 002\n", 1)[0], previous.encode("utf-8"))
+
     def test_reference_template_examples_are_not_requirements(self):
         self.write("1_input/raw.md", "# 原始输入\n\n（尚无输入。）\n")
         self.write("1_input/processed.md",

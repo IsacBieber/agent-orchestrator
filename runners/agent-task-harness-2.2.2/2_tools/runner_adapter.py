@@ -273,7 +273,8 @@ class Adapter:
         if original.endswith(section):
             return
         require(f"## {state['revision']}\n" not in original, "Input revision already exists")
-        separator = "" if original.endswith("\n\n") else ("\n" if original.endswith("\n") else "\n\n")
+        # The native hash covers all bytes up to the next heading, including trailing blank lines.
+        separator = "" if original.endswith("\n") else "\n\n"
         write(file, original + separator + section)
 
     def new_input(self, *, close_review=False):
