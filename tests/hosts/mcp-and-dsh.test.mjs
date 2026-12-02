@@ -95,6 +95,12 @@ test('cancelling an MCP dispatch wait releases it without cancelling a ticket or
     assert.equal((await receive()).id, 1);
     send('notifications/initialized');
     send('tools/call', 2, { name: 'orch_wait_dispatch', arguments: { requestId: 'existing-dispatch' } });
+    for (const id of [2, null, 3.5, 2 ** 53]) {
+      send('ping', id);
+      const invalid = await receive();
+      assert.equal(invalid.error?.code, -32600);
+      assert.equal(invalid.id, null);
+    }
     send('notifications/cancelled', undefined, { requestId: 2 });
     send('ping', 3);
     assert.equal((await receive()).id, 3);

@@ -13,6 +13,7 @@
 三种方式使用相同的工具目录和项目配置。注册工具或列目录时保持空闲，首次有效调用才会连接项目的调度器。可以把[通用 Skill](../skills/multi-task-orchestrator/SKILL.md)放到宿主自己的技能目录，或者将目录里的 `instructions` 加到主会话提示中。
 
 stdio MCP 的每条 UTF-8 JSON-RPC 消息上限为 1 MiB。超限的一整行会被丢弃，连接会继续处理下一条消息。
+请求 ID 使用字符串或 JavaScript 安全整数。复用仍在等待的 ID 会返回请求错误，原请求的取消通知继续按原 ID 生效。[MCP 消息规范](https://modelcontextprotocol.io/specification/2025-11-25/basic#messages)
 
 原生插件接口的最小示例。`registerTool` 由目标宿主提供，字段名和 JSON 结果封装按它的 SDK 转换。
 

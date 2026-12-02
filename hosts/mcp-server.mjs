@@ -50,13 +50,12 @@ async function* messageLines(input) {
 /** Serve one MCP connection over UTF-8 newline-delimited JSON-RPC. */
 export async function serveMcp(host, { input = process.stdin, output = process.stdout } = {}) {
   const tools = createTools(host);
-  const pendingCalls = new Set();
-  const dispatchWaits = new Map();
+  const pendingCalls = new Map();
   let writeError;
   let phase = 'new';
   let protocolVersion;
   const stopWaiting = () => {
-    for (const wait of dispatchWaits.values()) wait.abort();
+    for (const { wait } of pendingCalls.values()) wait?.abort();
   };
   const onOutputError = error => {
     if (writeError) return;
@@ -97,14 +96,18 @@ export async function serveMcp(host, { input = process.stdin, output = process.s
       }
       const id = request?.id;
       if (!object(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string' ||
-          (id !== undefined && id !== null && !['string', 'number'].includes(typeof id))) {
+          (id !== undefined && typeof id !== 'string' && !Number.isSafeInteger(id))) {
         await fail(null, -32600, 'Invalid Request');
         continue;
       }
       const { method, params } = request;
       if (id === undefined) {
         if (method === 'notifications/initialized' && phase === 'initializing') phase = 'ready';
-        else if (method === 'notifications/cancelled') dispatchWaits.get(params?.requestId)?.abort();
+        else if (method === 'notifications/cancelled') pendingCalls.get(params?.requestId)?.wait?.abort();
+        continue;
+      }
+      if (pendingCalls.has(id)) {
+        await fail(null, -32600, 'Request ID is already in use');
         continue;
       }
       if (method === 'initialize') {
@@ -132,7 +135,6 @@ export async function serveMcp(host, { input = process.stdin, output = process.s
           continue;
         }
         const wait = tool.name === 'orch_wait_dispatch' ? new AbortController() : undefined;
-        if (wait) dispatchWaits.set(id, wait);
         const respond = async () => {
           let result;
           try {
@@ -148,11 +150,8 @@ export async function serveMcp(host, { input = process.stdin, output = process.s
           (tool.name === 'orch_pump' && params.arguments?.wait === true);
         if (canWaitInBackground) {
           // Keep the connection responsive to controls while long operations settle.
-          const pending = respond().catch(onOutputError).finally(() => {
-            pendingCalls.delete(pending);
-            if (wait && dispatchWaits.get(id) === wait) dispatchWaits.delete(id);
-          });
-          pendingCalls.add(pending);
+          const pending = respond().catch(onOutputError).finally(() => pendingCalls.delete(id));
+          pendingCalls.set(id, { pending, wait });
         } else await respond();
       } else {
         await fail(id, -32601, 'Method not found');
@@ -162,7 +161,7 @@ export async function serveMcp(host, { input = process.stdin, output = process.s
     stopWaiting();
     throw writeError ?? error;
   } finally {
-    await Promise.all(pendingCalls);
+    await Promise.all(Array.from(pendingCalls.values(), ({ pending }) => pending));
     output.off('error', onOutputError);
   }
   if (writeError) throw writeError;
