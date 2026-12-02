@@ -321,7 +321,7 @@ export class DirWorkspaceManager {
     for (const entry of await readdir(source, { withFileTypes: true })) {
       const from = path.join(source, entry.name);
       const to = path.join(destination, entry.name);
-      if (path.relative(this.#base, from) === '' || (source === this.#root && entry.name === runtimeDir)) continue;
+      if (path.relative(this.#base, from) === '' || (source === this.#root && entry.name.toLowerCase() === runtimeDir)) continue;
       if (entry.isDirectory()) {
         await mkdir(to);
         await this.#copy(from, to);

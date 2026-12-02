@@ -115,7 +115,10 @@ test('Git workspace selection ignores another repository inherited from a hook e
 test('directory fallback copies nested files, isolates changes, and keeps the source intact', async t => {
   const root = await temporaryRoot(t);
   const nested = path.join(root, 'nested');
+  const runtime = '.Agent-Orchestrator';
   await mkdir(nested);
+  await mkdir(path.join(root, runtime));
+  await writeFile(path.join(root, runtime, 'state.json'), '{"internal":true}');
   await writeFile(path.join(nested, 'base.txt'), 'original');
   const manager = await createWorkspaceManager(root, { workspaceBase: 'nested/snapshots' });
   assert.ok(manager instanceof DirWorkspaceManager);
@@ -127,6 +130,7 @@ test('directory fallback copies nested files, isolates changes, and keeps the so
   assert.equal(await readFile(path.join(two.path, 'nested', 'base.txt'), 'utf8'), 'original');
   assert.equal(await readFile(path.join(nested, 'base.txt'), 'utf8'), 'original');
   await assert.rejects(readFile(path.join(one.path, 'nested', 'snapshots')), { code: 'ENOENT' });
+  await assert.rejects(readFile(path.join(one.path, runtime, 'state.json')), { code: 'ENOENT' });
   await assert.rejects(manager.merge('one'), /unsupported/);
   await assert.rejects(manager.remove('../nested'), /Invalid ticket ID/);
   assert.equal(await manager.remove('one'), true);
