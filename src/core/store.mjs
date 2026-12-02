@@ -49,7 +49,7 @@ export class AtomicFileStore {
     }
     if (!isUtf8(content)) throw new Error('Scheduler state contains invalid UTF-8');
     const state = JSON.parse(content.toString('utf8'));
-    if (![1, 2, 3, 4, 5, 6, 7, 8, 9, 10].includes(state?.version)) throw new Error('Unsupported store version');
+    if (![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].includes(state?.version)) throw new Error('Unsupported store version');
     const differentProject = this.#projectRoot && state.projectRoot !== undefined && this.#projectRoot !== state.projectRoot;
     const differentSource = this.#sourceRoot && state.sourceRoot !== undefined && this.#sourceRoot !== state.sourceRoot;
     if (differentProject || differentSource) {

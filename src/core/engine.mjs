@@ -1047,9 +1047,22 @@ export class OrchestratorEngine {
       try {
         publication = await publishArtifacts(ticket.workspace.path, {
           ticketId: ticket.id, operationId: operation.id, exports: ticket.exports,
+        }, {
+          expectedSha: operation.artifactPublicationSha,
+          prepare: async sha256 => {
+            if (operation.artifactPublicationSha !== undefined) return;
+            operation.artifactPublicationSha = sha256;
+            await this.#store.update(state => {
+              state.tickets[ticket.id].operation.artifactPublicationSha = sha256;
+              // Older schedulers cannot safely resume this operation without checking the fingerprint.
+              state.version = Math.max(state.version, 11);
+            });
+          },
         });
       } catch (error) {
-        result = { ...this.#failure(error), ...(Object.hasOwn(result, 'opaqueToken') ? { opaqueToken: result.opaqueToken } : {}) };
+        result = operation.artifactPublicationSha === undefined
+          ? { ...this.#failure(error), ...(Object.hasOwn(result, 'opaqueToken') ? { opaqueToken: result.opaqueToken } : {}) }
+          : { status: 'runner_result_unknown', error: `Cannot finish the prepared artifact publication: ${error.message}` };
       }
     }
     if (!cancelling && result.status === 'completed' && ticket.publishCommit && !ticket.commitPublication) {

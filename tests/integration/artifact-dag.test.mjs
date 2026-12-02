@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -163,6 +164,51 @@ test('restart reuses the original publication and resumes partially materialized
   assert.deepEqual(a.publication, producer.publication);
   const c = await reopened.engine.getTicket(goal.ticketIds.c);
   assert.equal(await readFile(path.join(c.workspace.path, 'derived.txt'), 'utf8'), 'upstream v1\ntransform\nconsume');
+});
+
+test('restart rejects a replaced publication even when its new manifest matches the files', async t => {
+  const { host, options } = await environment(t);
+  const goal = await host.engine.submitGoalDag({ runnerId: 'handoff', tasks });
+  const producerId = goal.ticketIds.a;
+  const update = host.store.update.bind(host.store);
+  host.store.update = mutate => update(state => {
+    const result = mutate(state);
+    if (state.tickets[producerId].publication) throw new Error('injected completion write failure');
+    return result;
+  });
+  await assert.rejects(host.engine.waitForIdle(), /injected completion write failure/);
+  const producer = await host.engine.getTicket(producerId);
+  const operationId = producer.operation.id;
+  const snapshot = path.join(producer.workspace.path, '.agent-orchestrator/exports', operationId);
+  const manifestPath = path.join(snapshot, 'manifest.json');
+  const artifactPath = path.join(snapshot, 'files/report');
+  const originalManifest = await readFile(manifestPath);
+  const originalArtifact = await readFile(artifactPath);
+  const replacement = Buffer.from('different contents');
+  const manifest = JSON.parse(originalManifest);
+  Object.assign(manifest.artifacts[0].files[0], {
+    size: replacement.length, sha256: createHash('sha256').update(replacement).digest('hex'),
+  });
+  await host.close({ drain: false });
+  await writeFile(artifactPath, replacement);
+  await writeFile(manifestPath, JSON.stringify(manifest));
+
+  const reopened = await createHost(options);
+  t.after(() => reopened.close({ drain: false }));
+  await reopened.engine.waitForIdle();
+  const pending = await reopened.engine.getTicket(producerId);
+  assert.equal(pending.runnerResultUnknown?.operationId, operationId);
+  assert.equal((await reopened.engine.getTicket(goal.ticketIds.b)).status, 'queued');
+  assert.deepEqual(await readFile(artifactPath), replacement);
+  assert.deepEqual(JSON.parse(await readFile(manifestPath)), manifest);
+
+  await writeFile(artifactPath, originalArtifact);
+  await writeFile(manifestPath, originalManifest);
+  await reopened.engine.controlTask({ ticketId: producerId, action: 'resume' });
+  await reopened.engine.waitForIdle();
+  assert.equal((await reopened.engine.getGoal(goal.id)).status, 'completed');
+  const consumer = await reopened.engine.getTicket(goal.ticketIds.c);
+  assert.equal(await readFile(path.join(consumer.workspace.path, 'derived.txt'), 'utf8'), 'upstream v1\ntransform\nconsume');
 });
 
 

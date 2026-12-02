@@ -116,7 +116,7 @@ function requireDistinctPaths(files) {
 }
 
 /** Publish an operation-bound snapshot before exposing a completed dependency. */
-export async function publishArtifacts(workspace, { ticketId, operationId, exports }) {
+export async function publishArtifacts(workspace, { ticketId, operationId, exports }, { expectedSha, prepare } = {}) {
   exports = validateExports(exports);
   if (!/^[a-zA-Z0-9_-]{1,80}$/.test(operationId)) throw fail('Invalid publication operation ID');
   const base = await safeTarget(workspace, '.agent-orchestrator');
@@ -124,12 +124,17 @@ export async function publishArtifacts(workspace, { ticketId, operationId, expor
   const exportBase = await safeTarget(base, 'exports');
   await mkdir(exportBase, { recursive: true });
   const destination = await safeTarget(exportBase, operationId);
+  const fingerprint = bytes => {
+    const sha256 = hash(bytes);
+    if (expectedSha !== undefined && sha256 !== expectedSha) throw fail('Prepared artifact publication hash mismatch');
+    return sha256;
+  };
   if (await info(destination)) {
     const bytes = await readManifestBytes(destination);
+    const sha256 = fingerprint(bytes);
     const manifest = JSON.parse(bytes);
     if (manifest?.version !== 1 || manifest.ticketId !== ticketId || manifest.operationId !== operationId ||
       JSON.stringify(manifest.exports) !== JSON.stringify(exports)) throw fail('Publication replay identity mismatch');
-    // A replay has no saved manifest hash yet. Compare against the complete published tree.
     const budget = { entries: 0, bytes: 0 };
     const artifacts = [];
     for (const { name } of exports) {
@@ -139,7 +144,8 @@ export async function publishArtifacts(workspace, { ticketId, operationId, expor
       artifacts.push({ name, files });
     }
     if (JSON.stringify(artifacts) !== JSON.stringify(manifest.artifacts)) throw fail('Artifact manifest does not match the published files');
-    return { path: destination, sha256: hash(bytes), ticketId, operationId };
+    await prepare?.(sha256);
+    return { path: destination, sha256, ticketId, operationId };
   }
   const stage = await mkdtemp(path.toNamespacedPath(path.join(exportBase, '.stage-')));
   try {
@@ -161,9 +167,11 @@ export async function publishArtifacts(workspace, { ticketId, operationId, expor
     }
     const bytes = Buffer.from(JSON.stringify({ version: 1, ticketId, operationId, exports, artifacts }));
     if (bytes.length > maxManifestBytes) throw fail('Manifest size limit exceeded');
+    const sha256 = fingerprint(bytes);
     await writeFile(path.join(stage, 'manifest.json'), bytes, { flag: 'wx' });
+    await prepare?.(sha256);
     await rename(stage, destination);
-    return { path: destination, sha256: hash(bytes), ticketId, operationId };
+    return { path: destination, sha256, ticketId, operationId };
   } finally { await rm(stage, { force: true, recursive: true }); }
 }
 

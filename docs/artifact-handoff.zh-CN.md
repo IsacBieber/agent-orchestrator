@@ -44,11 +44,11 @@ node bin/orch.mjs --root "D:/project" goal examples/harness-artifact-goal.json
 ## 生命周期与恢复语义
 
 1. Runner 首次返回 `completed` 时，引擎先读取声明的输出，按 operationId 创建独立快照，再提交任务完成状态。
-2. 快照包含 manifest、生产者 ticketId / operationId、条目类型、大小和逐文件 SHA-256；store 中还保存 manifest SHA-256。
+2. 快照包含 manifest、生产者 ticketId / operationId、条目类型、大小和逐文件 SHA-256。引擎在正式放置快照前把 manifest SHA-256 持久化到当前操作，完成后将其保存在发布记录里。
 3. 上游交付绑定**首次成功完成**。后续 followup 可以继续工作，但不会偷偷改变已经供 DAG 使用的版本。需要更新下游输入时提交新目标/票据，而不是让正在执行的依赖图漂移。
 4. 下游 start 在调用 Runner 前固定来源、验证快照、检查目标冲突并复制输入。全部预检通过后才写入文件，且只创建新文件或复用内容相同的现有文件。不同内容、文件/目录冲突、目标路径或父目录的大小写和 Unicode 规范化冲突、符号链接和 junction 都会阻塞。
 5. 输入完成后持久化 `ticket.inputs`；每次 SPI 请求和角色执行请求都会附带相同的顶层 `inputs` 数组，包括生产者 ID、产物名、本地绝对路径和 publication 身份。角色可以直接读本地副本，无须去修改上游工作区。
-6. 发布后但完成状态未提交的崩溃，重放同一 operationId 时复用已有快照，不重新采集后来变化的工作文件。重放尚未提交结果的 start 时，即使 `ticket.inputs` 已落盘，也会重新校验固定的快照及目标文件。内容相同的文件可复用，缺失部分从快照补齐，内容冲突则阻塞。
+6. 发布后但完成状态未提交时，重放同一 operationId 会校验并复用已有快照。快照与持久化哈希冲突时，引擎保留现场并等待恢复，依赖继续排队。恢复原内容后使用 `resume` 重放该操作。重放尚未提交结果的 start 时，即使 `ticket.inputs` 已落盘，也会重新校验固定的快照及目标文件。内容相同的文件可复用，缺失部分从快照补齐，内容冲突则阻塞。
 
 现有 Runner 可忽略新增 `inputs` 字段，协议仍为 SPI 1.0。自定义 Runner 应接受可选扩展字段，并在工作角色请求中保留所需输入。内置宿主会直接把 `inputs` 送到角色执行器，OpenCode bridge 的 JSON 请求也包含它。
 
