@@ -1,5 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { readFile } from 'node:fs/promises';
+import { isNumberObject } from 'node:util/types';
 
 export function decodeUtf8(content, source) {
   if (!isUtf8(content)) throw new SyntaxError(`Invalid UTF-8 in ${source}`);
@@ -18,7 +19,8 @@ export function parseJson(content) {
 }
 
 export function stringifyJson(value) {
-  return JSON.stringify(value, finiteJsonNumber);
+  // JSON.stringify unboxes Number objects after running its replacer.
+  return JSON.stringify(value, (key, entry) => finiteJsonNumber(key, isNumberObject(entry) ? +entry : entry));
 }
 
 export async function readUtf8Json(file) {

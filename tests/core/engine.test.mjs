@@ -491,13 +491,15 @@ test('embedded task and decision input rejects values that lose meaning in JSON'
   const invalid = { amount: [Infinity] };
   const rejected = /number outside the supported range/;
   await assert.rejects(engine.submitTask({ ...task('standalone'), mandate: invalid }), rejected);
+  await assert.rejects(engine.submitTask({ ...task('boxed number'), mandate: { amount: new Number(Infinity) } }), rejected);
   await assert.rejects(engine.routeMessage({ ...task('routed'), mandate: invalid }), rejected);
   const goal = { runnerId: 'test-runner', mandate: invalid, tasks: [{ id: 'bad', prompt: 'invalid' }] };
   await assert.rejects(engine.submitGoalDag(goal), rejected);
   await assert.rejects(engine.dispatchMessage({ requestId: 'invalid-number', ...goal }), rejected);
   assert.deepEqual((await store.read()).tickets, {});
 
-  const { id } = await engine.submitTask(task('pause'));
+  const { id, mandate } = await engine.submitTask({ ...task('pause'), mandate: { amount: new Number(12) } });
+  assert.deepEqual(mandate, { amount: 12 });
   await engine.waitForIdle();
   await assert.rejects(engine.submitDecision(id, invalid), rejected);
   await engine.waitForIdle();
