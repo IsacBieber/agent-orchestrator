@@ -897,11 +897,14 @@ export class OrchestratorEngine {
         await this.#store.update(state => { state.tickets[ticket.id].workspace = ticket.workspace; });
       }
     }
-    if (!result && operation.kind === 'start' && ticket.integrate?.length && !ticket.integration) {
+    if (!result && operation.kind === 'start' && ticket.integrate?.length) {
       try {
-        if (typeof this.#workspaces.integrate !== 'function') throw new Error('Git commit integration requires Git workspaces');
-        ticket.integration = await this.#workspaces.integrate(ticket.id, { operationId: operation.id, sources: ticket.integrationSources });
-        await this.#store.update(state => { state.tickets[ticket.id].integration = ticket.integration; });
+        if (ticket.integration) await this.#workspaces.verifyIntegration?.(ticket.id, ticket.integration);
+        else {
+          if (typeof this.#workspaces.integrate !== 'function') throw new Error('Git commit integration requires Git workspaces');
+          ticket.integration = await this.#workspaces.integrate(ticket.id, { operationId: operation.id, sources: ticket.integrationSources });
+          await this.#store.update(state => { state.tickets[ticket.id].integration = ticket.integration; });
+        }
       } catch (error) { result = { ...this.#failure(error), status: 'blocked' }; }
     }
     if (!result && operation.kind === 'start' && ticket.imports?.length) {

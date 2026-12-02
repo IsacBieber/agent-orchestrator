@@ -201,6 +201,46 @@ test('parallel clean commits integrate in an isolated worktree before its verifi
   }), producer.commitPublication);
 });
 
+test('replaying a prepared Git handoff requires the pinned merge to remain in the consumer history', { timeout: 30_000 }, async t => {
+  const { host, seen, options } = await environment(t, { git: true, perform: async request => {
+    if (request.input === 'produce') await commitFile(request, 'producer.txt', 'producer');
+    return { verified: true };
+  } });
+  const { ticketIds } = await host.engine.submitGoalDag({ runnerId: 'handoff', tasks: [
+    { id: 'producer', prompt: 'produce', publishCommit: true },
+    ...['diverged', 'advanced'].map(id => ({ id, prompt: id, dependsOn: ['producer'], integrate: ['producer'] })),
+  ] });
+  for (const id of ['diverged', 'advanced']) await host.engine.controlTask({ ticketId: ticketIds[id], action: 'pause' });
+  await host.engine.waitForIdle();
+  const { commitPublication } = await host.engine.getTicket(ticketIds.producer);
+  const integrationSources = [commitPublication];
+  for (const name of ['diverged', 'advanced']) {
+    const id = ticketIds[name];
+    const operation = { kind: 'start', id: name + '-start' };
+    const workspace = await host.workspaceManager.create(id);
+    const integration = await host.workspaceManager.integrate(id, { operationId: operation.id, sources: integrationSources });
+    await host.store.update(state => {
+      const row = state.tickets[id];
+      Object.assign(row, { workspace, operation, operationCount: 1, integrationSources, integration });
+      delete row.pause;
+    });
+    if (name === 'diverged') await gitAt(workspace.path, 'reset', '--keep', integration.baseCommit);
+    else await commitFile({ workspace: workspace.path, input: 'start progress' }, 'progress.txt', 'keep this');
+  }
+  await host.close({ drain: false });
+  const reopened = await createHost(options);
+  try {
+    await reopened.engine.waitForIdle();
+    const diverged = await reopened.engine.getTicket(ticketIds.diverged);
+    assert.equal(diverged.status, 'blocked');
+    assert.match(diverged.error, /no longer includes the pinned integration/);
+    const advanced = await reopened.engine.getTicket(ticketIds.advanced);
+    assert.equal(advanced.status, 'completed');
+    assert.equal(await readFile(path.join(advanced.workspace.path, 'progress.txt'), 'utf8'), 'keep this');
+    assert.deepEqual(seen.map(request => request.input), ['produce', 'advanced']);
+  } finally { await reopened.close({ drain: false }); }
+});
+
 test('conflicting commits abort only the active integration merge and never change source HEAD', { timeout: 30_000 }, async t => {
   const { host, root, seen } = await environment(t, { git: true, perform: async request => {
     assert.notEqual(request.input, 'integrate', 'Do not run verification after a failed merge');

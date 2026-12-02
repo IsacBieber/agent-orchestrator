@@ -138,11 +138,7 @@ export class GitWorktreeManager {
         await this.#writeJournal(file, journal);
       }
       for (const source of sources) {
-        const included = await git(workspace.path, 'merge-base', '--is-ancestor', source.commit, 'HEAD').then(() => true, error => {
-          if (error.code === 1) return false;
-          throw error;
-        });
-        if (included) continue;
+        if (await this.#includesCommit(workspace.path, source.commit)) continue;
         try {
           await git(workspace.path, '-c', 'user.name=Agent Orchestrator', '-c', 'user.email=orchestrator@localhost',
             '-c', 'commit.gpgsign=false', 'merge', '--no-ff', '--no-edit', source.commit);
@@ -161,6 +157,24 @@ export class GitWorktreeManager {
       journal.result = { operationId, baseCommit: journal.baseCommit, commit: (await git(workspace.path, 'rev-parse', 'HEAD')).stdout.trim(), sources };
       await this.#writeJournal(file, journal);
       return journal.result;
+    });
+  }
+
+  /** Verify a recovered start still runs on the pinned integration or a descendant. */
+  verifyIntegration(id, { commit }) {
+    return this.#run(async () => {
+      const workspace = this.#workspace(id);
+      if (!(await this.#isRegistered(workspace))) throw new Error(`No worktree for ticket ${id}`);
+      if (!(await this.#includesCommit(workspace.path, commit))) {
+        throw Object.assign(new Error('Consumer worktree HEAD no longer includes the pinned integration'), { code: 'INTEGRATION_CHANGED' });
+      }
+    });
+  }
+
+  #includesCommit(workspace, commit) {
+    return git(workspace, 'merge-base', '--is-ancestor', commit, 'HEAD').then(() => true, error => {
+      if (error.code === 1) return false;
+      throw error;
     });
   }
 
