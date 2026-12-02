@@ -289,6 +289,31 @@ test('Cordis bundle provides a service and registers executable tools with no ex
   assert.equal((await service.call('orch_status', { ticketId: ticket.id })).status, 'completed');
 });
 
+test('Cordis forwards cancellation of a registered dispatch wait', async t => {
+  const registered = new Map();
+  apply({ provide() {}, tools: { register(tool) { registered.set(tool.name, tool); } } },
+    { url: 'http://127.0.0.1:1', token: 'fixture-only' });
+  const invoked = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', (_url, { signal }) => {
+    invoked.resolve(signal);
+    signal.addEventListener('abort', () => response.reject(signal.reason), { once: true });
+    return response.promise;
+  });
+  const execution = new AbortController();
+  const wait = registered.get('orch_wait_dispatch').execute({ requestId: 'dispatch' }, { signal: execution.signal });
+  void wait.catch(() => {});
+  try {
+    const signal = await invoked.promise;
+    execution.abort();
+    assert.equal(signal.aborted, true);
+    await assert.rejects(wait, { name: 'AbortError' });
+  } finally {
+    response.resolve(new Response('{"result":{}}'));
+    await wait.catch(() => {});
+  }
+});
+
 test('OpenCode role bridge sends the engine-selected agent, model, and UTF-8 request', { timeout: 30_000 }, async t => {
   const { root, store } = await environment(t);
   const original = process.env.OPENCODE_CONFIG_CONTENT;

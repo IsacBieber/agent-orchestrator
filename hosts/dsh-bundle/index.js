@@ -16,8 +16,9 @@ export function apply(ctx, config = {}) {
         render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }],
       },
       async execute(args, execution) {
-        execution?.signal?.throwIfAborted();
-        return service.call(name, args);
+        const signal = execution?.signal;
+        signal?.throwIfAborted();
+        return service.call(name, args, name === 'orch_wait_dispatch' ? { signal } : undefined);
       },
     });
   }
