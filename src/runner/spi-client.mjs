@@ -71,6 +71,7 @@ export class SpiRunnerClient {
           const code = error.code ?? (error.killed ? 'timeout' : error.signal);
           const failure = new Error(`${label} exited unsuccessfully (${code})${detail ? `: ${detail}` : ''}`, { cause: error });
           if (code === 'timeout') failure.code = 'RUNNER_TIMEOUT';
+          else if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') failure.code = 'RUNNER_RESULT_UNKNOWN';
           reject(failure);
         } else {
           resolve(stdout);
@@ -82,14 +83,16 @@ export class SpiRunnerClient {
       child.stdin.end(input, 'utf8');
     });
 
-    if (!isUtf8(output)) throw new Error(`${label} returned invalid UTF-8`);
+    const invalidResponse = (detail, cause) => Object.assign(new Error(`${label} returned ${detail}`, { cause }),
+      { code: 'RUNNER_RESULT_UNKNOWN' });
+    if (!isUtf8(output)) throw invalidResponse('invalid UTF-8');
     let response;
     try {
       response = JSON.parse(output.toString('utf8'));
     } catch (cause) {
-      throw new Error(`${label} returned invalid JSON`, { cause });
+      throw invalidResponse('invalid JSON', cause);
     }
-    if (!validate(command, response)) throw new Error(`${label} returned an invalid SPI response`);
+    if (!validate(command, response)) throw invalidResponse('an invalid SPI response');
     return response;
   }
 }

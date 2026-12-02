@@ -119,11 +119,21 @@ function cancelUncertainRole(state, ticket) {
   if (uncertainRole) ticket.cancellation.uncertainRole = uncertainRole;
 }
 
-function cancelTimedOutRunner(state, ticket) {
-  const { operation, runnerTimeout } = ticket;
+function pendingRunnerResult(ticket) {
+  return ticket.runnerResultUnknown ?? ticket.runnerTimeout;
+}
+
+function clearPendingRunnerResult(ticket) {
+  delete ticket.runnerResultUnknown;
   delete ticket.runnerTimeout;
+}
+
+function cancelUnconfirmedRunner(state, ticket) {
+  const { operation, runnerTimeout, runnerResultUnknown } = ticket;
+  clearPendingRunnerResult(ticket);
   cancelAtBoundary(state, ticket, operation, 'runner_result_unknown');
-  ticket.cancellation.runnerTimeout = runnerTimeout;
+  if (runnerTimeout) ticket.cancellation.runnerTimeout = runnerTimeout;
+  if (runnerResultUnknown) ticket.cancellation.runnerResultUnknown = runnerResultUnknown;
 }
 
 function orderDag(tasks) {
@@ -157,7 +167,7 @@ function orderDag(tasks) {
 }
 
 function nextOperation(ticket, state) {
-  if (ticket.runnerTimeout || ticket.uncertainRole || (ticket.operation?.retryAuthorized && ticket.pause)) return undefined;
+  if (pendingRunnerResult(ticket) || ticket.uncertainRole || (ticket.operation?.retryAuthorized && ticket.pause)) return undefined;
   if (ticket.operation) return ticket.operation.kind;
   if (ticket.pause || ticket.cancelRequest) return undefined;
   switch (ticket.status) {
@@ -181,8 +191,8 @@ const milestoneIdentity = milestone => createHash('sha256').update(JSON.stringif
 
 function attentionMilestone(state, ticket) {
   if (ticket.runnerBindingIssue) return { status: 'runner_binding_changed', detectedAt: ticket.runnerBindingIssue.detectedAt };
-  if (ticket.runnerTimeout) return { status: 'runner_result_unknown', operationId: ticket.runnerTimeout.operationId,
-    detectedAt: ticket.runnerTimeout.detectedAt };
+  const unconfirmed = pendingRunnerResult(ticket);
+  if (unconfirmed) return { status: 'runner_result_unknown', operationId: unconfirmed.operationId, detectedAt: unconfirmed.detectedAt };
   if (ticket.uncertainRole) return { status: 'operation_unknown', recoveryId: ticket.uncertainRole.recoveryId,
     operationId: ticket.uncertainRole.operationId };
   if (ticket.pause?.effectiveAt && !ticket.operation) return { status: 'paused', effectiveAt: ticket.pause.effectiveAt };
@@ -247,6 +257,7 @@ function summarizeTicket(state, ticket, defaultMaxOperations) {
     ...(ticket.operation ? { operation: ticket.operation.kind } : {}),
     ...(ticket.uncertainRole ? { uncertainRole: ticket.uncertainRole } : {}),
     ...(ticket.runnerTimeout ? { runnerTimeout: ticket.runnerTimeout } : {}),
+    ...(ticket.runnerResultUnknown ? { runnerResultUnknown: ticket.runnerResultUnknown } : {}),
     ...(ticket.runnerBindingIssue ? { runnerBindingIssue: ticket.runnerBindingIssue } : {}),
     ...(ticket.error ? { error: ticket.error } : {}),
     ...(ticket.workspace ? { workspace: ticket.workspace.path } : {}),
@@ -587,7 +598,7 @@ export class OrchestratorEngine {
       if (ticket.status === 'cancelled' || (ticket.status === 'completed' && !ticket.operation && !ticket.followups.length && !ticket.activeFollowup && !ticket.cancelRequest)) group = 'done';
       else if (ticket.runnerBindingIssue) group = 'attention';
       else if (ticket.cancelRequest) group = 'active';
-      else if (ticket.runnerTimeout || ticket.uncertainRole || ticket.pause?.effectiveAt) group = 'attention';
+      else if (pendingRunnerResult(ticket) || ticket.uncertainRole || ticket.pause?.effectiveAt) group = 'attention';
       else if ((ticket.status === 'awaiting_human' && !pending) || closedToFollowups.has(ticket.status)) group = 'attention';
       else if (ticket.status === 'queued' && !ticket.operation) group = 'queued';
       groups[group].push(summarizeTicket(state, ticket, this.#maxOperations));
@@ -625,25 +636,25 @@ export class OrchestratorEngine {
       if (action === 'cancel' && (ticket.cancelRequest || ticket.status === 'cancelled')) return remember();
       if (closedToFollowups.has(ticket.status) || ticket.cancelRequest) throw new Error('Ticket is closed or cancellation is already pending');
       const now = new Date().toISOString();
+      const unconfirmed = pendingRunnerResult(ticket);
       if (action === 'pause') {
         if (ticket.pause) return remember();
-        const settling = ticket.operation && !ticket.runnerTimeout && !hasPendingRoleRecovery(ticket);
+        const settling = ticket.operation && !unconfirmed && !hasPendingRoleRecovery(ticket);
         ticket.pause = { requestedAt: now, ...(reason === undefined ? {} : { reason }),
           ...(!settling ? { effectiveAt: now } : {}) };
         addNotice(state, ticket.id, { code: settling ? 'PAUSE_REQUESTED' : 'TASK_PAUSED', quiet: false,
           message: settling ? 'Pause requested; the dispatched operation must settle first' : 'Task paused; no new operation will start' });
       } else if (action === 'resume') {
-        if (!ticket.pause && !ticket.runnerTimeout) return remember();
-        const recoveringRunner = Boolean(ticket.runnerTimeout);
+        if (!ticket.pause && !unconfirmed) return remember();
         delete ticket.pause;
-        delete ticket.runnerTimeout;
-        addNotice(state, ticket.id, recoveringRunner
+        clearPendingRunnerResult(ticket);
+        addNotice(state, ticket.id, unconfirmed
           ? { code: 'RUNNER_REPLAY_REQUESTED', quiet: false, message: `Recovery requested for Runner operation ${ticket.operation.id}` }
           : { code: 'TASK_RESUMED', quiet: false, message: 'Scheduler pause removed; runner approval and budget rules still apply' });
       } else {
         if (ticket.status === 'completed' && !ticket.operation && !ticket.followups.length && !ticket.activeFollowup) throw new Error('Task is already completed with no pending work to cancel');
         ticket.cancelRequest = { requestedAt: now, ...(reason === undefined ? {} : { reason }) };
-        if (ticket.runnerTimeout) cancelTimedOutRunner(state, ticket);
+        if (unconfirmed) cancelUnconfirmedRunner(state, ticket);
         else if (hasPendingRoleRecovery(ticket)) cancelUncertainRole(state, ticket);
         else if (ticket.operation && ticket.runnerBinding && ticket.runnerBinding !== this.#registry.binding?.(ticket.runnerId)) {
           cancelAtBoundary(state, ticket, ticket.operation, 'runner_binding_changed');
@@ -992,8 +1003,8 @@ export class OrchestratorEngine {
         result = { ...this.#failure(error), status: 'blocked' };
       }
     }
-    result ??= await this.#execute(ticket, operation).catch(error => error?.code === 'RUNNER_TIMEOUT'
-      ? { status: 'runner_result_unknown', error: error.message }
+    result ??= await this.#execute(ticket, operation).catch(error => ['RUNNER_TIMEOUT', 'RUNNER_RESULT_UNKNOWN'].includes(error?.code)
+      ? { status: 'runner_result_unknown', error: error.message, timedOut: error.code === 'RUNNER_TIMEOUT' }
       : this.#failure(error));
     const cancelling = result.status === 'completed' && (ticket.exports?.length || ticket.publishCommit)
       ? (await this.#store.read()).tickets[ticket.id].cancelRequest : false;
@@ -1067,13 +1078,14 @@ export class OrchestratorEngine {
     }
     if (result.status === 'runner_result_unknown') {
       const now = new Date().toISOString();
-      state.version = Math.max(state.version, 7);
-      ticket.runnerTimeout = { operationId: ticket.operation.id, detectedAt: now, message: result.error };
+      state.version = Math.max(state.version, result.timedOut ? 7 : 8);
+      const field = result.timedOut ? 'runnerTimeout' : 'runnerResultUnknown';
+      ticket[field] = { operationId: ticket.operation.id, detectedAt: now, message: result.error };
       ticket.updatedAt = now;
       ticket.turn = ++state.turn;
       if (ticket.pause) ticket.pause.effectiveAt ??= now;
       addNotice(state, ticket.id, { code: 'RUNNER_RESULT_UNKNOWN', quiet: false, message: result.error });
-      if (ticket.cancelRequest) cancelTimedOutRunner(state, ticket);
+      if (ticket.cancelRequest) cancelUnconfirmedRunner(state, ticket);
       return;
     }
     const dispatched = ticket.operation;

@@ -50,11 +50,13 @@ switch (subcommand) {
       if (request.prompt === 'slow-fail') send({ status: 'failed', opaqueToken: null, error: 'late failure' });
       else if (request.prompt === 'slow-handback') send({ status: 'handback', opaqueToken: null, handback: { reason: 'cannot continue', prompt: 'replacement' } });
       else complete('released');
-    } else if (request.prompt === 'timeout-after-write') {
+    } else if (['timeout-after-write', 'oversize-after-write', 'truncated-after-write'].includes(request.prompt)) {
       const receipt = path.join(request.workspace, 'receipt.json');
       try {
         await writeFile(receipt, JSON.stringify(request), { flag: 'wx' });
-        await delay(10_000);
+        if (request.prompt === 'timeout-after-write') await delay(10_000);
+        else if (request.prompt === 'oversize-after-write') process.stderr.write('x'.repeat(4096));
+        else process.stdout.write('{"status":"completed","opaqueToken":');
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
         assert.deepEqual(JSON.parse(await readFile(receipt, 'utf8')), request);
@@ -730,6 +732,48 @@ test('a runner timeout after a write preserves the operation and keeps dependent
   assert.equal(completed.operationCount, 1);
   assert.equal(completed.runnerTimeout, undefined);
   assert.deepEqual(await calls(held.id), [first, first]);
+  assert.equal((await reopened.getTicket(ticketIds.dependent)).outcome, 'completed');
+});
+
+test('a lost Runner response after a write preserves the request for explicit recovery', async t => {
+  const { engine, config, store, stateFile, calls } = await setup(t, { clientOptions: { maxBuffer: 1024 } });
+  const requestId = 'runner-response-lost';
+  const { ticketIds } = await engine.dispatchMessage({ requestId, runnerId: 'test-runner', tasks: [
+    { id: 'source', prompt: 'oversize-after-write', maxOperations: 1 },
+    { id: 'dependent', prompt: 'needs source', dependsOn: ['source'] },
+    { id: 'truncated', prompt: 'truncated-after-write' },
+  ] });
+  await engine.waitForIdle();
+  const firstCalls = new Map();
+  for (const [id, message] of [[ticketIds.source, /MAXBUFFER/], [ticketIds.truncated, /invalid JSON/]]) {
+    const [first] = await calls(id);
+    firstCalls.set(id, first);
+    const held = await engine.getTicket(id);
+    assert.deepEqual(JSON.parse(await readFile(path.join(held.workspace.path, 'receipt.json'), 'utf8')), first.request);
+    assert.equal(held.outcome, null);
+    assert.equal(held.runnerResultUnknown.operationId, first.request.operationId);
+    assert.match(held.runnerResultUnknown.message, message);
+  }
+  assert.equal((await store.read()).version, 8);
+  const reopened = new OrchestratorEngine({ ...config, store: new AtomicFileStore(stateFile) });
+  await reopened.waitForIdle();
+  assert.equal((await reopened.getTicket(ticketIds.dependent)).status, 'queued');
+  const pending = await reopened.waitForDispatch(requestId, { timeoutMs: 0 });
+  assert.ok(pending.milestones.some(item => item.ticketId === ticketIds.source && item.status === 'runner_result_unknown'));
+  assert.ok((await reopened.getInbox()).attention.some(ticket => ticket.id === ticketIds.truncated && ticket.runnerResultUnknown));
+  assert.deepEqual(await calls(ticketIds.source), [firstCalls.get(ticketIds.source)]);
+  await reopened.controlTask({ ticketId: ticketIds.truncated, action: 'cancel' });
+  const { cancellation } = await reopened.getTicket(ticketIds.truncated);
+  assert.equal(cancellation.settledAs, 'runner_result_unknown');
+  assert.equal(cancellation.runnerResultUnknown.operationId, firstCalls.get(ticketIds.truncated).request.operationId);
+  assert.deepEqual(await calls(ticketIds.truncated), [firstCalls.get(ticketIds.truncated)]);
+  await reopened.controlTask({ ticketId: ticketIds.source, action: 'resume' });
+  await reopened.waitForIdle();
+  const completed = await reopened.getTicket(ticketIds.source);
+  assert.equal(completed.output, 'recovered receipt');
+  assert.equal(completed.operationCount, 1);
+  assert.equal(completed.runnerResultUnknown, undefined);
+  assert.deepEqual(await calls(ticketIds.source), Array(2).fill(firstCalls.get(ticketIds.source)));
   assert.equal((await reopened.getTicket(ticketIds.dependent)).outcome, 'completed');
 });
 
