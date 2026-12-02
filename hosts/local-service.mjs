@@ -19,6 +19,7 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
   const host = await createHost({ ...options, ...settings.launch, autoPump: true });
   const instanceId = randomUUID();
   const stopping = new AbortController();
+  const uploads = new Set();
   let descriptor;
   let publishing;
   let ready = false;
@@ -73,6 +74,7 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       rejectOversized();
       return;
     }
+    uploads.add(req);
     try {
       let size = 0;
       const chunks = [];
@@ -98,6 +100,7 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       const result = await tool.execute(request.arguments, { signal });
       send(200, { result });
     } catch (error) { send(error === stopping.signal.reason ? 503 : 400, { error: error.message }); }
+    finally { uploads.delete(req); }
   });
   server.requestTimeout = 30_000;
   server.headersTimeout = 10_000;
@@ -129,6 +132,7 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
   function close() {
     return closing ??= (async () => {
       stopping.abort(new Error('Service is stopping'));
+      for (const req of uploads) if (!req.complete) req.destroy();
       try {
         try {
           await publishing;
