@@ -181,11 +181,18 @@ export async function materializeImports(workspace, sources) {
     inputs.push({ from: source.from, artifact: source.artifact, path: path.join(workspace, source.to), publication: source.publication });
   }
   // Complete preflight before writing any imported file.
+  const parentPaths = new Map();
   for (const entry of plan.values()) {
     const parts = entry.relative.split('/');
     for (let count = 1; count < parts.length; count++) {
       const ancestor = parts.slice(0, count).join('/');
-      if (plan.get(ancestor.toLowerCase())?.kind === 'file') throw fail(`Import parent is a file: ${ancestor}`);
+      const key = ancestor.toLowerCase();
+      const planned = plan.get(key);
+      if (planned?.kind === 'file') throw fail(`Import parent is a file: ${ancestor}`);
+      const previous = parentPaths.get(key) ?? planned?.relative;
+      if (previous !== undefined && previous !== ancestor) throw fail(`Conflicting import directories: ${previous} and ${ancestor}`);
+      if (parentPaths.has(key)) continue;
+      parentPaths.set(key, ancestor);
       const stat = await info(await safeTarget(workspace, ancestor));
       if (stat && !stat.isDirectory()) throw fail(`Import parent is not a directory: ${ancestor}`);
     }

@@ -76,6 +76,17 @@ test('destination conflicts and overlapping file-directory imports never clobber
   await assert.rejects(readFile(path.join(consumer, 'new-file')), { code: 'ENOENT' });
 });
 
+test('imports reject different case spellings of the same parent directory before writing', async t => {
+  const { producer, consumer, spec } = await setup(t);
+  const publication = await publishArtifacts(producer, { ...spec, exports: [{ name: 'single', path: 'out/report.txt' }] });
+  await assert.rejects(materializeImports(consumer, [
+    { from: 'producer', artifact: 'single', to: 'inputs/Results/first.txt', publication },
+    { from: 'producer', artifact: 'single', to: 'inputs/results/second.txt', publication },
+  ]), /Conflicting import directories/);
+  await assert.rejects(readFile(path.join(consumer, 'inputs/Results/first.txt')), { code: 'ENOENT' });
+  await assert.rejects(readFile(path.join(consumer, 'inputs/results/second.txt')), { code: 'ENOENT' });
+});
+
 test('a file created during input staging is checked and never overwritten', async t => {
   const { producer, consumer, spec } = await setup(t);
   const publication = await publishArtifacts(producer, spec);
