@@ -15,6 +15,7 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
   const settings = await serviceSettings({ ...options, projectConfig });
   const host = await createHost({ ...options, ...settings.launch, autoPump: true });
   const instanceId = randomUUID();
+  const stopping = new AbortController();
   let descriptor;
   let ready = false;
   let closing;
@@ -80,9 +81,10 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
         if (res.destroyed) return;
         res.once('close', () => waiting.abort());
       }
-      const result = await tool.execute(request.arguments, { signal: waiting?.signal });
+      const signal = waiting && AbortSignal.any([waiting.signal, stopping.signal]);
+      const result = await tool.execute(request.arguments, { signal });
       send(200, { result });
-    } catch (error) { send(400, { error: error.message }); }
+    } catch (error) { send(error === stopping.signal.reason ? 503 : 400, { error: error.message }); }
   });
   server.requestTimeout = 30_000;
   server.headersTimeout = 10_000;
@@ -112,6 +114,7 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
   }
   function close() {
     return closing ??= (async () => {
+      stopping.abort(new Error('Service is stopping'));
       try {
         try { await writeDescriptor(settings.file, { ...descriptor, status: 'stopping' }); }
         finally { await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }

@@ -165,6 +165,43 @@ test('service shutdown still owns the store when removing its discovery descript
   }
 });
 
+test('stopping the service releases active dispatch waits and keeps their tickets', { timeout: 10_000 }, async t => {
+  const config = await setup(t);
+  const options = { ...config, serviceDirectory: path.join(config.root, 'services') };
+  const service = await startLocalService(options);
+  const controller = new AbortController();
+  try {
+    const remote = createRemoteHost(service);
+    const requestId = 'shutdown-wait';
+    const { ticketIds } = await remote.call('orch_dispatch', { requestId, runnerId,
+      tasks: [{ id: 'review', prompt: 'keep the approval pending', mandate: { awaitApproval: true } }] });
+    await remote.call('orch_pump', { wait: true });
+    const { cursor } = await remote.call('orch_status', { requestId });
+    const observing = Promise.withResolvers();
+    const subscribe = AtomicFileStore.prototype.subscribeToCommits;
+    t.mock.method(AtomicFileStore.prototype, 'subscribeToCommits', function (listener) {
+      const unsubscribe = subscribe.call(this, listener);
+      observing.resolve();
+      return unsubscribe;
+    });
+    const wait = remote.call('orch_wait_dispatch', { requestId, after: cursor, timeoutMs: 15_000 },
+      { signal: controller.signal });
+    void wait.catch(() => {});
+    await observing.promise;
+
+    assert.deepEqual(await stopAutoService(options), { running: true, stopping: true });
+    const closed = service.closed.then(() => true);
+    assert.equal(await Promise.race([closed, delay(1_000, false, { ref: false })]), true);
+    await assert.rejects(wait, /Service is stopping/);
+    const reopened = await createHost({ ...options, autoPump: false });
+    try { assert.equal((await reopened.engine.getTicket(ticketIds.review)).status, 'awaiting_human'); }
+    finally { await reopened.close(); }
+  } finally {
+    controller.abort();
+    await service.close();
+  }
+});
+
 test('the service does not report ready before the initial scheduler pass finishes', async t => {
   const config = await setup(t);
   const options = { ...config, token, serviceDirectory: path.join(config.root, 'services') };
