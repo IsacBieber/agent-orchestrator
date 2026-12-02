@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { lstat } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { workspaceEnvironment } from '../src/core/git-environment.mjs';
@@ -144,8 +144,9 @@ export async function createHost(options = {}) {
     autoPump = true, maxConcurrency = Number(process.env.ORCH_MAX_CONCURRENCY ?? 2),
     maxOperations = Number(process.env.ORCH_MAX_OPERATIONS ?? 200),
   } = await expandProjectConfig(options);
+  const projectRoot = await realpath(path.resolve(root));
   const [registry, workspaceManager, backends] = await Promise.all([
-    RunnerRegistry.discover(runners), createWorkspaceManager(root), readRoleBackends(roleBackends, root),
+    RunnerRegistry.discover(runners), createWorkspaceManager(projectRoot), readRoleBackends(roleBackends, root),
   ]);
   assertRoleExecutorChoice({ roleBackends: backends, roleCommand, opencode, roleExecutor });
   const backendByModel = backends && indexRoleBackends(backends);
@@ -180,7 +181,7 @@ export async function createHost(options = {}) {
   const lease = await acquireStoreLease(storePath);
   try {
     let writable = true;
-    const store = new AtomicFileStore(lease.file, { canonicalPath: true, sourceRoot: workspaceManager.sourceRoot, assertWritable() {
+    const store = new AtomicFileStore(lease.file, { canonicalPath: true, sourceRoot: workspaceManager.sourceRoot, projectRoot, assertWritable() {
       if (!writable) throw new Error('Host store is closed');
     } });
     const engine = new OrchestratorEngine({

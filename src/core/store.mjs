@@ -18,11 +18,13 @@ export class AtomicFileStore {
   #file;
   #assertWritable;
   #sourceRoot;
+  #projectRoot;
 
-  constructor(file, { assertWritable = () => {}, sourceRoot, canonicalPath = false } = {}) {
+  constructor(file, { assertWritable = () => {}, sourceRoot, projectRoot, canonicalPath = false } = {}) {
     this.#file = canonicalPath ? path.resolve(file) : resolveStoreFile(file);
     this.#assertWritable = assertWritable;
     this.#sourceRoot = sourceRoot;
+    this.#projectRoot = projectRoot;
   }
 
   #key() {
@@ -45,9 +47,12 @@ export class AtomicFileStore {
     }
     if (!isUtf8(content)) throw new Error('Scheduler state contains invalid UTF-8');
     const state = JSON.parse(content.toString('utf8'));
-    if (![1, 2, 3, 4, 5, 6, 7, 8, 9].includes(state?.version)) throw new Error('Unsupported store version');
-    if (this.#sourceRoot && state.sourceRoot !== undefined && this.#sourceRoot !== state.sourceRoot) {
-      throw Object.assign(new Error(`Store belongs to a different source project: ${state.sourceRoot}`), { code: 'STORE_SOURCE_CHANGED' });
+    if (![1, 2, 3, 4, 5, 6, 7, 8, 9, 10].includes(state?.version)) throw new Error('Unsupported store version');
+    const differentProject = this.#projectRoot && state.projectRoot !== undefined && this.#projectRoot !== state.projectRoot;
+    const differentSource = this.#sourceRoot && state.sourceRoot !== undefined && this.#sourceRoot !== state.sourceRoot;
+    if (differentProject || differentSource) {
+      const owner = differentProject ? state.projectRoot : state.sourceRoot;
+      throw Object.assign(new Error(`Store belongs to a different source project: ${owner}`), { code: 'STORE_SOURCE_CHANGED' });
     }
     return state;
   }
@@ -81,9 +86,12 @@ export class AtomicFileStore {
       }
       let after = JSON.stringify(state);
       if (after !== before) {
-        if (this.#sourceRoot && state.sourceRoot === undefined) {
-          state.sourceRoot = this.#sourceRoot;
-          state.version = Math.max(state.version, 9);
+        const bindSource = this.#sourceRoot && state.sourceRoot === undefined;
+        const bindProject = this.#projectRoot && state.projectRoot === undefined;
+        if (bindSource || bindProject) {
+          if (bindSource) state.sourceRoot = this.#sourceRoot;
+          if (bindProject) state.projectRoot = this.#projectRoot;
+          state.version = Math.max(state.version, bindProject ? 10 : 9);
           after = JSON.stringify(state);
         }
         await this.#write(after);

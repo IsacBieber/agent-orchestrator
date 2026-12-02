@@ -106,6 +106,41 @@ test('a stopped scheduler cannot resume a persisted store in a different source 
   }
 });
 
+test('different project roots in one Git repository cannot reopen each other’s store', async t => {
+  const { root, store } = await setup(t);
+  await exec('git', ['init', '-b', 'main', root], { windowsHide: true });
+  const originalRoot = path.join(root, 'app-one');
+  const otherRoot = path.join(root, 'app-two');
+  await Promise.all([mkdir(originalRoot), mkdir(otherRoot)]);
+  const options = { store, autoPump: false };
+  const original = await createHost({ ...options, root: originalRoot });
+  const ticket = await original.engine.submitTask({ runnerId, prompt: 'belongs to app one' });
+  await original.close();
+
+  const other = await createHost({ ...options, root: otherRoot });
+  try { await assert.rejects(other.engine.getTicket(ticket.id), { code: 'STORE_SOURCE_CHANGED' }); }
+  finally { await other.close(); }
+
+  const reopened = await createHost({ ...options, root: originalRoot });
+  try { assert.equal((await reopened.engine.getTicket(ticket.id)).status, 'queued'); }
+  finally { await reopened.close(); }
+
+  const persisted = await new AtomicFileStore(store).read();
+  assert.equal(persisted.version, 10);
+  assert.equal(path.relative(originalRoot, persisted.projectRoot), '');
+  assert.equal(path.relative(root, persisted.sourceRoot), '');
+
+  const legacyStore = path.join(path.dirname(store), 'legacy.json');
+  delete persisted.projectRoot;
+  await writeFile(legacyStore, JSON.stringify({ ...persisted, version: 9 }));
+  const legacy = await createHost({ ...options, root: originalRoot, store: legacyStore });
+  try {
+    assert.equal((await legacy.engine.getTicket(ticket.id)).status, 'queued');
+    await legacy.engine.submitTask({ runnerId, prompt: 'bind legacy store to the original project' });
+    assert.equal(path.relative(originalRoot, (await legacy.store.read()).projectRoot), '');
+  } finally { await legacy.close(); }
+});
+
 test('disconnecting a dispatch wait releases the service observer and keeps the ticket', { timeout: 10_000 }, async t => {
   const config = await setup(t);
   const service = await startLocalService({ ...config, serviceDirectory: path.join(config.root, 'services') });
