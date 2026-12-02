@@ -131,8 +131,12 @@ test('manifest tampering and mismatched replay identity are rejected', async t =
   const { producer, consumer, spec } = await setup(t);
   const publication = await publishArtifacts(producer, spec);
   await assert.rejects(publishArtifacts(producer, { ...spec, ticketId: 'other' }), /identity mismatch/);
-  await writeFile(path.join(publication.path, 'manifest.json'), '{}');
+  const manifestPath = path.join(publication.path, 'manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  manifest.artifacts[0].files = manifest.artifacts[0].files.filter(entry => entry.path !== 'report.txt');
+  await writeFile(manifestPath, JSON.stringify(manifest));
   await assert.rejects(materializeImports(consumer, source(publication)), /manifest hash mismatch/);
+  await assert.rejects(publishArtifacts(producer, spec), /manifest does not match the published files/);
 });
 
 test('symlink exports and destination junctions cannot escape the workspace', async t => {

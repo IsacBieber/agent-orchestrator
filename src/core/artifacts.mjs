@@ -73,7 +73,7 @@ async function readSizedFile(file, size, changed) {
   }
 }
 
-async function collect(root, relative, budget, files, prefix = '') {
+async function collect(root, relative, budget, files, { prefix = '', retainBytes = false } = {}) {
   const file = await safeTarget(root, relative);
   const entry = await lstat(file);
   if (++budget.entries > maxFiles) throw fail('Artifact entry limit exceeded');
@@ -81,13 +81,13 @@ async function collect(root, relative, budget, files, prefix = '') {
     files.push({ path: prefix, kind: 'directory' });
     const children = (await readdir(file)).sort();
     for (const child of children) {
-      artifactPath(child);
-      await collect(root, `${relative}/${child}`, budget, files, prefix ? `${prefix}/${child}` : child);
+      const member = artifactPath(prefix ? `${prefix}/${child}` : child);
+      await collect(root, `${relative}/${child}`, budget, files, { prefix: member, retainBytes });
     }
   } else if (entry.isFile()) {
     if ((budget.bytes += entry.size) > maxBytes) throw fail('Artifact byte limit exceeded');
     const bytes = await readSizedFile(file, entry.size, 'Artifact changed during publication');
-    files.push({ path: prefix, kind: 'file', size: bytes.length, sha256: hash(bytes), bytes });
+    files.push({ path: prefix, kind: 'file', size: bytes.length, sha256: hash(bytes), ...(retainBytes ? { bytes } : {}) });
   } else throw fail(`Unsupported artifact entry: ${relative}`);
 }
 
@@ -111,10 +111,18 @@ export async function publishArtifacts(workspace, { ticketId, operationId, expor
   if (await info(destination)) {
     const bytes = await readFile(await safeTarget(destination, 'manifest.json'));
     const manifest = JSON.parse(bytes);
-    if (manifest.ticketId !== ticketId || manifest.operationId !== operationId || JSON.stringify(manifest.exports) !== JSON.stringify(exports)) throw fail('Publication replay identity mismatch');
-    const publication = { path: destination, sha256: hash(bytes), ticketId, operationId };
-    await verifyPublication(publication);
-    return publication;
+    if (manifest?.version !== 1 || manifest.ticketId !== ticketId || manifest.operationId !== operationId ||
+      JSON.stringify(manifest.exports) !== JSON.stringify(exports)) throw fail('Publication replay identity mismatch');
+    // A replay has no saved manifest hash yet. Compare against the complete published tree.
+    const budget = { entries: 0, bytes: 0 };
+    const artifacts = [];
+    for (const { name } of exports) {
+      const files = [];
+      await collect(destination, `files/${name}`, budget, files);
+      artifacts.push({ name, files });
+    }
+    if (JSON.stringify(artifacts) !== JSON.stringify(manifest.artifacts)) throw fail('Artifact manifest does not match the published files');
+    return { path: destination, sha256: hash(bytes), ticketId, operationId };
   }
   const stage = await mkdtemp(path.toNamespacedPath(path.join(exportBase, '.stage-')));
   try {
@@ -122,7 +130,7 @@ export async function publishArtifacts(workspace, { ticketId, operationId, expor
     const artifacts = [];
     for (const spec of exports) {
       const files = [];
-      await collect(workspace, spec.path, budget, files);
+      await collect(workspace, spec.path, budget, files, { retainBytes: true });
       const names = files.map(entry => entry.path.toLowerCase());
       if (new Set(names).size !== names.length) throw fail('Artifact paths collide on case-insensitive filesystems');
       for (const entry of files) {
