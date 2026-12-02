@@ -97,11 +97,10 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
         try { await writeDescriptor(settings.file, { ...descriptor, status: 'stopping' }); }
         finally { await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
       } finally {
-        try { await host.close(); }
-        finally {
-          try { await removeDescriptor(settings.file, instanceId); }
-          finally { finish(); }
-        }
+        try {
+          // A replacement may publish its descriptor as soon as it acquires the store.
+          await host.close({ beforeRelease: () => removeDescriptor(settings.file, instanceId) });
+        } finally { finish(); }
       }
     })();
   }

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import fs, { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -11,6 +12,8 @@ import { promisify } from 'node:util';
 import { test } from 'node:test';
 import { createHost, createTools } from '../../hosts/mcp-server.mjs';
 import { createRemoteHost, startLocalService } from '../../hosts/local-service.mjs';
+import { serviceSettings } from '../../hosts/service-discovery.mjs';
+import { acquireStoreLease } from '../../src/core/store-lease.mjs';
 
 const cli = fileURLToPath(new URL('../../bin/orch.mjs', import.meta.url));
 const exec = promisify(execFile);
@@ -70,6 +73,36 @@ test('host ownership is exclusive, canonical, released on close and on initializ
     const recovered = await createHost({ ...config, autoPump: false });
     await recovered.close();
   } finally { await host.close(); }
+});
+
+test('service shutdown still owns the store when removing its discovery descriptor', async t => {
+  const config = await setup(t);
+  const options = { ...config, token, serviceDirectory: path.join(config.root, 'services') };
+  const { file } = await serviceSettings(options);
+  const service = await startLocalService(options);
+  let checked = false;
+  const remove = fs.rm;
+  t.mock.method(fs, 'rm', async (target, ...args) => {
+    if (target === file) {
+      checked = true;
+      await assert.rejects(async () => {
+        const contender = await acquireStoreLease(config.store);
+        await contender.release();
+      }, { code: 'STORE_BUSY' });
+    }
+    return remove(target, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await service.close();
+    assert.equal(checked, true);
+    await assert.rejects(readFile(file), { code: 'ENOENT' });
+    const contender = await acquireStoreLease(config.store);
+    await contender.release();
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });
 
 test('loopback API authenticates all calls, rejects browser origins and invalid requests', async t => {

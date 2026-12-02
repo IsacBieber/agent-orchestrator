@@ -147,7 +147,7 @@ export async function createHost(options = {}) {
     } });
     let closed;
     return { engine: publicEngine, registry, store, workspaceManager,
-      close({ drain = autoPump } = {}) {
+      close({ drain = autoPump, beforeRelease } = {}) {
         if (closed) return closed;
         closing = true;
         closed = (async () => {
@@ -159,7 +159,8 @@ export async function createHost(options = {}) {
             await engine.stop();
             writable = false;
             await store.flush();
-            await lease.release();
+            try { await beforeRelease?.(); }
+            finally { await lease.release(); }
           }
         })();
         return closed;
