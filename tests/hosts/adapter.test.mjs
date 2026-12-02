@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -46,6 +46,24 @@ test('the host refuses corrupt UTF-8 in runtime configuration files', async t =>
     assert.match(error.message, /invalid UTF-8/i, file);
     assert.ok(error.message.includes(file), file);
   }
+});
+
+test('the CLI rejects corrupt task JSON before queueing anything', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'orch-cli-utf8-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const store = path.join(root, 'state.json');
+  const file = path.join(root, 'dispatch.json');
+  const plan = Buffer.from(JSON.stringify({ requestId: 'bad-bytes', runnerId: 'simple-v3-mock',
+    tasks: [{ id: 'one', prompt: 'inspect ~' }] }));
+  plan[plan.indexOf('~')] = 0xff;
+  await writeFile(file, plan);
+  const args = ['--standalone', '--root', root, '--store', store, '--runners', runner];
+  const options = { windowsHide: true, env: { ...process.env, ORCH_SERVICE_URL: '' } };
+  await assert.rejects(exec(process.execPath, [cli, ...args, 'dispatch', file], options), /Invalid UTF-8/);
+  const stdin = exec(process.execPath, [cli, ...args, 'call', 'orch_dispatch'], options);
+  stdin.child.stdin.end(plan);
+  await assert.rejects(stdin, /Invalid UTF-8/);
+  await assert.rejects(readFile(store), { code: 'ENOENT' });
 });
 
 test('an independent host can use the same public catalog through Node and a JSON subprocess', async t => {

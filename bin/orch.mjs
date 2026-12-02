@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { readFile } from 'node:fs/promises';
+import { buffer } from 'node:stream/consumers';
+import { decodeUtf8, readUtf8Json } from '../src/read-json.mjs';
 import { createHost, createTools, serveMcp } from '../hosts/mcp-server.mjs';
 import { createRemoteHost, startLocalService } from '../hosts/local-service.mjs';
 import { createAutoHost, stopAutoService } from '../hosts/auto-host.mjs';
@@ -148,8 +149,7 @@ async function main() {
         arity(1);
         const tool = tools.get(args[0]);
         if (!tool) throw new Error(`Unknown orchestrator tool: ${args[0]}`);
-        let input = '';
-        for await (const chunk of process.stdin.setEncoding('utf8')) input += chunk;
+        const input = decodeUtf8(await buffer(process.stdin), 'stdin');
         result = await tool.execute(input.trim() ? JSON.parse(input) : {});
         break;
       }
@@ -181,11 +181,11 @@ async function main() {
         break;
       case 'goal':
         arity(1);
-        result = await run('submit_goal_dag', JSON.parse(await readFile(args[0], 'utf8')));
+        result = await run('submit_goal_dag', await readUtf8Json(args[0]));
         break;
       case 'dispatch':
         arity(1);
-        result = await run('dispatch', JSON.parse(await readFile(args[0], 'utf8')));
+        result = await run('dispatch', await readUtf8Json(args[0]));
         break;
       case 'inbox':
         arity(0);
