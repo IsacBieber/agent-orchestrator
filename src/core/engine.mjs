@@ -303,6 +303,7 @@ export class OrchestratorEngine {
   #inFlight = new Map();
   #finished = 0;
   #backgroundError;
+  #stopError;
 
   constructor({
     store, registry, workspaceManager, roleRouter, roleExecutor, roleBackendIdentity, roleReplaySafe = () => false, maxConcurrency = 2,
@@ -726,6 +727,7 @@ export class OrchestratorEngine {
 
   /** Launch at most one operation per available slot without waiting for execution. */
   pump() {
+    if (this.#stopError) return Promise.reject(this.#stopError);
     const pending = this.#dispatchTail.then(() => this.#dispatch());
     this.#dispatchTail = pending.catch(() => {});
     return pending;
@@ -736,14 +738,18 @@ export class OrchestratorEngine {
     while (true) {
       const finished = this.#finished;
       await this.pump();
+      if (this.#stopError) throw this.#stopError;
       if (this.#backgroundError) throw this.#backgroundError;
       if (this.#inFlight.size) await Promise.race(this.#inFlight.values());
       else if (finished === this.#finished) return;
     }
   }
 
-  /** Stop background dispatch and wait for operations already in flight, without starting queued work. */
-  async stop() {
+  /** Stop background dispatch and wait for selected work, optionally closing manual dispatch too. */
+  async stop({ allowManualPump = true } = {}) {
+    if (!allowManualPump) {
+      this.#stopError ??= Object.assign(new Error('Scheduler is stopping'), { code: 'SCHEDULER_STOPPING' });
+    }
     this.#autoPump = false;
     await this.#dispatchTail;
     await Promise.all(this.#inFlight.values());
@@ -837,10 +843,12 @@ export class OrchestratorEngine {
   }
 
   async #dispatch() {
+    if (this.#stopError) return 0;
     if (this.#backgroundError) throw this.#backgroundError;
     const available = this.#slots - this.#inFlight.size;
     if (!available) return 0;
     const { jobs: selected, transitions } = await this.#store.update(state => {
+      if (this.#stopError) return { jobs: [], transitions: 0 };
       let transitions = blockDependents(state);
       const tickets = Object.values(state.tickets)
         .filter(ticket => !this.#inFlight.has(ticket.id))

@@ -210,13 +210,14 @@ export async function createHost(options = {}) {
       close({ drain = autoPump, beforeRelease } = {}) {
         if (closed) return closed;
         closing = true;
+        const stopped = drain ? undefined : engine.stop({ allowManualPump: false });
         closed = (async () => {
           await Promise.allSettled([...calls]);
           // Keep ownership while runners/roles are still executing. Paused tickets remain persisted.
           try {
             if (drain) await engine.waitForIdle();
           } finally {
-            await engine.stop();
+            await (stopped ?? engine.stop({ allowManualPump: false }));
             writable = false;
             await store.flush();
             try { await beforeRelease?.(); }

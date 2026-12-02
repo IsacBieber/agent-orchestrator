@@ -104,7 +104,9 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       const signal = waiting && AbortSignal.any([waiting.signal, stopping.signal]);
       const result = await tool.execute(request.arguments, { signal });
       send(200, { result });
-    } catch (error) { send(error === stopping.signal.reason ? 503 : 400, { error: error.message }); }
+    } catch (error) {
+      send(error === stopping.signal.reason || error.code === 'SCHEDULER_STOPPING' ? 503 : 400, { error: error.message });
+    }
   });
   server.requestTimeout = 30_000;
   server.headersTimeout = 10_000;
@@ -136,6 +138,7 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
   function close() {
     return closing ??= (async () => {
       stopping.abort(new Error('Service is stopping'));
+      const schedulerStopped = host.engine.stop({ allowManualPump: false });
       try {
         try {
           await publishing;
@@ -149,8 +152,9 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
         }
       } finally {
         try {
+          await schedulerStopped;
           // A replacement may publish its descriptor as soon as it acquires the store.
-          await host.close({ beforeRelease: () => removeDescriptor(settings.file, instanceId) });
+          await host.close({ drain: false, beforeRelease: () => removeDescriptor(settings.file, instanceId) });
         } finally { finish(); }
       }
     })();

@@ -17,7 +17,7 @@ import { createHost, createTools } from '../../hosts/mcp-server.mjs';
 import { createRemoteHost, startLocalService } from '../../hosts/local-service.mjs';
 import { serviceSettings } from '../../hosts/service-discovery.mjs';
 import { acquireStoreLease } from '../../src/core/store-lease.mjs';
-import { AtomicFileStore } from '../../src/index.mjs';
+import { AtomicFileStore, OrchestratorEngine } from '../../src/index.mjs';
 
 const cli = fileURLToPath(new URL('../../bin/orch.mjs', import.meta.url));
 const exec = promisify(execFile);
@@ -471,6 +471,50 @@ test('two actual service processes cannot own one store; crash releases ownershi
   const restarted = launch(t, config);
   const restartedRemote = createRemoteHost(await restarted.ready);
   assert.equal((await restartedRemote.call('orch_status', {})).tickets.length, 2);
+});
+
+test('service shutdown settles the active operation and leaves queued work for the next service', { timeout: 10_000 }, async t => {
+  const config = await setup(t);
+  config.serviceDirectory = path.join(config.root, 'discovery');
+  const host = await createHost({ ...config, autoPump: false });
+  const active = await host.engine.submitTask({ runnerId, prompt: 'active role' });
+  const queued = await host.engine.submitTask({ runnerId, prompt: 'must survive shutdown in queue' });
+  await host.store.update(state => Object.assign(state.tickets[active.id], {
+    status: 'needs_role', workspace: { path: config.root, kind: 'directory' },
+    roleRequest: { role: 'work', input: null },
+  }));
+  await host.close();
+
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const waiting = Promise.withResolvers();
+  const originalWait = OrchestratorEngine.prototype.waitForIdle;
+  t.mock.method(OrchestratorEngine.prototype, 'waitForIdle', function () {
+    waiting.resolve();
+    return originalWait.call(this);
+  });
+  const service = await startLocalService({ ...config, token, maxConcurrency: 1, roleExecutor: () => {
+    started.resolve();
+    return release.promise;
+  } });
+  try {
+    await started.promise;
+    const remote = createRemoteHost(service);
+    const pump = remote.call('orch_pump', { wait: true }).catch(error => error);
+    await Promise.race([waiting.promise, pump.then(value => assert.fail(value))]);
+    assert.deepEqual(await stopAutoService(config), { running: true, stopping: true });
+    release.resolve({ done: true });
+    const pumpResult = await pump;
+    await service.closed;
+    const state = await new AtomicFileStore(config.store).read();
+    assert.equal(state.tickets[queued.id].status, 'queued');
+    assert.equal(state.tickets[queued.id].operation, undefined);
+    assert.deepEqual(state.tickets[active.id].roleResult.output, { done: true });
+    assert.match(pumpResult.message, /stopping/);
+  } finally {
+    release.resolve({ done: true });
+    await service.close();
+  }
 });
 
 test('host close retains ownership until an in-flight role finishes', async t => {

@@ -33,7 +33,7 @@ node bin/orch.mjs --root "D:/project" inbox
 - 后台进程意外退出后，下一次工具调用会重新启动并恢复已有状态。相同 operationId 可重放，但外部副作用仍需 Runner / executor 幂等。
 - 不会在传输失败后自动重发一个已经提交的工具调用，因为服务可能已经接受它。消息入口应提供稳定 messageId，再按原请求重投。
 - 当前运行配置不被后来连接的窗口静默覆盖。显式提供不同 runners / models / executor / 并发等参数会报配置冲突；没提供的设置则沿用已运行服务。使用 OpenCode 执行角色时，显式设置的 `OPENCODE_CONFIG_CONTENT` 也参与配置比对。
-- 改执行配置或升级宿主代码时，执行 `node bin/orch.mjs --root "D:/project" stop`。返回 `running: true, stopping: true` 表示服务已在关闭。已派发的操作会继续结算。再次运行 `stop` 返回 `running: false` 后，下一次工具调用会用新配置启动。
+- 改执行配置或升级宿主代码时，执行 `node bin/orch.mjs --root "D:/project" stop`。返回 `running: true, stopping: true` 表示服务已在关闭。已派发的操作会继续结算，排队的操作留给重启后的调度器。再次运行 `stop` 返回 `running: false` 后，下一次工具调用会用新配置启动。
 - `stop` 也能关闭本项目已发布发现信息、仍在启动的服务。重启电脑后，再次打开客户端并调用工具时才会启动调度器。
 
 ## 只停一个任务
@@ -62,7 +62,7 @@ node bin/orch.mjs --root "D:/project" --max-concurrency 2 serve
 
 打印 `{url,token}`，按 Ctrl+C 优雅停止。同项目的默认客户端也能自动发现这个手动服务。需要明确指定实例时才使用 `--connect URL` / `ORCH_SERVICE_URL` 和 `ORCH_SERVICE_TOKEN`，此时执行配置放在服务端，不要从代理重新传 root / models 等参数。
 
-服务的 `GET /health`、`POST /tools/call`、`POST /shutdown` 均需要认证。工具请求使用 UTF-8 JSON，限制 1 MiB。无效编码会返回错误，任务不会入队。服务开始停止时会断开未传完的工具请求，并结束正在等待进展的 `orch_wait_dispatch` 请求。重启后可用原来的请求 ID 继续查询。
+服务的 `GET /health`、`POST /tools/call`、`POST /shutdown` 均需要认证。工具请求使用 UTF-8 JSON，限制 1 MiB。无效编码会返回错误，任务不会入队。服务开始停止时会断开未传完的工具请求，结束正在等待进展的 `orch_wait_dispatch`，并中止 `orch_pump` 对整条队列的等待。重启后可用原来的请求 ID 继续查询。
 
 ### 独占单进程模式
 
