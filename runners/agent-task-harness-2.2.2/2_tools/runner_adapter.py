@@ -451,6 +451,10 @@ class Adapter:
         self.check_local_paths("Harness input path", RAW, PROCESSED)
         self.check_local_paths("Harness round path", RUNS)
         file = self.root / PROCESSED
+        prepared = self.pending.get("processedSha")
+        if prepared is not None and "processedBeforeSha" in state:
+            require(self.processed_digest() in (state["processedBeforeSha"], prepared),
+                    "Prepared processed input changed")
         content = read(file, "# 项目：Agent Orchestrator\n\n已处理至：Input 000\n最大业务返工轮数：3\n")
         cursor = int(field(content, "已处理至", "Input 000").split()[-1])
         raw_bytes = (self.root / RAW).read_bytes()
@@ -461,7 +465,6 @@ class Adapter:
         sections = re.split(r"(?m)^## Input (\d{3,})\n", raw)[1:]
         last = int(state["revision"].split()[-1])
         require(sections and int(sections[-2]) == last and cursor <= last, "Unexpected raw input revision")
-        prepared = self.pending.get("processedSha")
         if cursor < last:
             if "processedBeforeSha" in state:
                 require(self.processed_digest() == state["processedBeforeSha"],
@@ -604,7 +607,12 @@ class Adapter:
         state = self.previous.copy()
         stage = state["stage"]
         if stage == "INPUT_PROCESSING":
-            self.process_input(state)
+            try:
+                self.process_input(state)
+            except (OSError, ValueError) as error:
+                if "processedSha" in self.pending:
+                    raise UnconfirmedOperation(f"Cannot recover pending input processing: {error}") from error
+                raise
             return
         if stage == "REWORK":
             self.create_round(state, "business_rework")

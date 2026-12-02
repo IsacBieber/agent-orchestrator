@@ -486,6 +486,13 @@ adapter(json.load(sys.stdin)).invoke('step')
         request = {"ticketId": "ticket", "operationId": "pending-round", "workspace": str(self.workspace),
                    "opaqueToken": self.token, "mandate": None}
         self.interrupt_step(request)
+        processed = self.workspace / "1_input/processed.md"
+        original_processed = processed.read_bytes()
+        changed_processed = original_processed + b"manual note after processing\n"
+        processed.write_bytes(changed_processed)
+        self.assertIn("ORCH_RUNNER_RESULT_UNKNOWN:", self.run_request("step", request, succeeds=False))
+        self.assertEqual(processed.read_bytes(), changed_processed)
+        processed.write_bytes(original_processed)
         assignment = self.workspace / "3_runs/round_001/assignment.md"
         original = assignment.read_bytes()
         updated = original + b"manually updated after interruption\n"

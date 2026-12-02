@@ -29,7 +29,7 @@ Creating a review records the native output and the two review files' original h
 
 Before a replay removes a release or a review archive, it verifies the existing output against the pending operation. Changes to the output, and partial releases without identifying metadata, require reconciliation before replay can proceed.
 
-An interrupted round setup or gate step reuses matching input, assignment, gate and metadata files. A conflicting file is preserved and the operation remains open for reconciliation.
+An interrupted round setup or gate step reuses matching processed input, round input, assignment, gate and metadata files. A conflicting file is preserved and the operation remains open for reconciliation.
 
 Work records the artifact checksum and directory layout before writing its seal. Retries require that same artifact, and later stages verify the written manifest against the seal.
 
