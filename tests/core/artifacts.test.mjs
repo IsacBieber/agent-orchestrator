@@ -21,11 +21,14 @@ async function setup(t) {
 
 const source = publication => [{ from: 'producer', artifact: 'report', to: 'inputs/report', publication }];
 
-test('portable artifact paths reject traversal runtime state ADS and Windows aliases', () => {
-  for (const value of ['', '.', '../outside', '/absolute', 'a//b', 'a/./b', 'a/../b', 'C:/abs', 'a\\b', '.git/config', 'a/.agent-orchestrator/cache', 'NUL.txt', 'a/b.', 'a/b ', 'a:b', 'a\0b']) {
+test('portable artifact paths reject traversal, invalid Unicode, runtime state and Windows aliases', () => {
+  for (const value of ['', '.', '../outside', '/absolute', 'a//b', 'a/./b', 'a/../b', 'C:/abs', 'a\\b',
+    '.git/config', 'a/.agent-orchestrator/cache', 'NUL.txt', 'output/CoM¹.test', 'LPT²', 'LPT³/output',
+    'a/b.', 'a/b ', 'a:b', 'a\0b', 'output/\ud800.txt']) {
     assert.throws(() => artifactPath(value), /Unsafe/);
   }
   assert.equal(artifactPath('输出/nested/report.txt'), '输出/nested/report.txt');
+  assert.equal(artifactPath('output/COM10.txt'), 'output/COM10.txt');
   assert.throws(() => validateExports([{ name: 'a', path: 'one' }, { name: 'a', path: 'two' }]), /Duplicate/);
 });
 

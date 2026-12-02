@@ -10,9 +10,9 @@ const fail = message => Object.assign(new Error(message), { code: 'ARTIFACT_INVA
 
 /** Portable relative paths only: no traversal, runtime state, Windows aliases or ADS. */
 export function artifactPath(value) {
-  if (typeof value !== 'string' || !value || value.length > 240 || value.split('/').some(part =>
+  if (typeof value !== 'string' || !value || value.length > 240 || !value.isWellFormed() || value.split('/').some(part =>
     !part || part === '.' || part === '..' || /[\\\x00-\x1f:*?"<>|]/.test(part) || /[. ]$/.test(part) ||
-    /^(\.git|\.agent-orchestrator)$/i.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part))) {
+    /^(\.git|\.agent-orchestrator)$/i.test(part) || /^(con|prn|aux|nul|(?:com|lpt)[1-9¹²³])(\.|$)/i.test(part))) {
     throw fail(`Unsafe artifact path: ${value}`);
   }
   return value;
