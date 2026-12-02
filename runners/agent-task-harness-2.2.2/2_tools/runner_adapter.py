@@ -492,12 +492,8 @@ class Adapter:
                  "frozen": {"input.md": input_sha, "assignment.md": text_sha(assignment)}}
         require(not os.path.lexists(folder / "gate.md"), "Gate already exists for the new round",
                 exception=UnconfirmedOperation)
-        relative = (RUNS / round_name).as_posix()
-        output = {f"{relative}/input.md": source, f"{relative}/assignment.md": assignment,
-                  f"{relative}/meta.md": self.meta_text(state)}
-        plan = {"files": output, "before": dict.fromkeys(output),
-                "after": {file: text_sha(content) for file, content in output.items()}}
-        self.write_prepared_files(plan, "Harness round")
+        output = {"input.md": source, "assignment.md": assignment, "meta.md": self.meta_text(state)}
+        self.write_round_files(folder, output, {}, "Harness round")
         for directory in ("artifact", "evidence"):
             (folder / directory).mkdir(parents=True, exist_ok=True)
         self.harness.call("admit", "--round", round_name)
@@ -510,6 +506,18 @@ class Adapter:
                 f"assignment_sha：{state['frozen']['assignment.md']}\n"
                 f"gate_ref：{state['round'] if gate_sha else 'NONE'}\n"
                 f"gate_sha：{gate_sha or 'NONE'}\n")
+
+    def write_round_files(self, folder, output, before, label):
+        self.check_local_paths(label, *(folder / name for name in output))
+        relative = folder.relative_to(self.root).as_posix()
+        hashes = {name: text_sha(content) for name, content in output.items()}
+        plan = {
+            "files": {f"{relative}/{name}": content for name, content in output.items()},
+            "before": {f"{relative}/{name}": before.get(name) for name in output},
+            "after": {f"{relative}/{name}": sha for name, sha in hashes.items()},
+        }
+        self.write_prepared_files(plan, label)
+        return hashes
 
     def ask(self, stage, state):
         role = stage.lower()
@@ -583,22 +591,21 @@ class Adapter:
             # Native BLOCKED_GATE review generation and consumption disagree on
             # the review ID. Use the consumable final-check route for a gate block.
             verdict = "PROTOCOL_BLOCKED"
-        write(folder / "gate.md",
-              f"# Gate\n\nround_id：{state['round']}\ninput_sha：{digest(folder / 'input.md')}\n"
-              f"raw_prefix_sha：{raw_prefix}\nmodel：{line(model)}\n结论：{verdict}\n\n"
-              + quoted(output["summary"]) + "\n")
-        write(folder / "meta.md", self.meta_text(state, digest(folder / "gate.md")))
-        state["frozen"] = {**state["frozen"], **{
-            name: digest(folder / name) for name in ("gate.md", "meta.md")
-        }}
+        summary = quoted(output["summary"])
+        gate = (f"# Gate\n\nround_id：{state['round']}\ninput_sha：{state['frozen']['input.md']}\n"
+                f"raw_prefix_sha：{raw_prefix}\nmodel：{line(model)}\n结论：{verdict}\n\n{summary}\n")
+        files = {"gate.md": gate, "meta.md": self.meta_text(state, text_sha(gate))}
+        before = {"meta.md": text_sha(self.meta_text(state))}
+        if verdict == "PROTOCOL_BLOCKED":
+            files["check.md"] = f"# Check\n\n结论：BLOCKED\n阻塞：GATE\n\n{summary}\n"
+        hashes = self.write_round_files(folder, files, before, "Harness gate")
+        state["frozen"] = {**state["frozen"], "gate.md": hashes["gate.md"], "meta.md": hashes["meta.md"]}
         self.harness.call("admit", "--round", state["round"])
         if verdict == "ADMIT":
             self.ask("WORK", state)
         else:
-            write(folder / "check.md", "# Check\n\n结论：BLOCKED\n阻塞：GATE\n\n"
-                  + quoted(output["summary"]) + "\n")
             self.emit("REVIEW", "running", {**state, "kind": "BLOCKED_CHECK",
-                                            "checkSha": digest(folder / "check.md")})
+                                            "checkSha": hashes["check.md"]})
 
     def seal(self, folder, state, *, write_manifest=False):
         tree_sha = artifact_tree_sha(folder / "artifact")

@@ -29,6 +29,6 @@ Creating a review records the native output and the two review files' original h
 
 Before a replay removes a release or a review archive, it verifies the existing output against the pending operation. Changes to the output, and partial releases without identifying metadata, require reconciliation before replay can proceed.
 
-An interrupted round setup reuses matching input, assignment and metadata files. A conflicting file is preserved and the operation remains open for reconciliation.
+An interrupted round setup or gate step reuses matching input, assignment, gate and metadata files. A conflicting file is preserved and the operation remains open for reconciliation.
 
 The native seal records file contents. For candidates created with this adapter version, `artifactTreeSha` also records the directory layout, including empty directories, and filesystem-reported modes below the artifact root. The adapter checks both fingerprints before approval and on the released copy. Artifact paths must fit on one line in the native manifest. A release mismatch rolls back that release and restores the pending review. Approval rollback preserves the raw input. If rollback cannot finish, the scheduler keeps the approval operation unconfirmed for recovery with its original ID.

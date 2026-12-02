@@ -463,7 +463,7 @@ adapter(json.load(sys.stdin)).invoke(sys.argv[2])
         raw = (self.workspace / gate["input"]["rawInputPath"]).read_text(encoding="utf-8")
         self.assertIn("## Input 001\n\n" + "\n".join("> " + line for line in prompt.splitlines()), raw)
 
-    def test_interrupted_round_does_not_overwrite_the_frozen_assignment(self):
+    def test_interrupted_round_and_gate_preserve_manually_edited_files(self):
         self.start()
         request = {"ticketId": "ticket", "operationId": "pending-round", "workspace": str(self.workspace),
                    "opaqueToken": self.token, "mandate": None}
@@ -494,6 +494,24 @@ adapter(json.load(sys.stdin)).invoke('step')
         self.assertEqual(resumed["role"], "gate")
         self.assertEqual(resumed["input"]["round"], "round_001")
         self.assertEqual(self.run_request("step", request), resumed)
+
+        gate_request = {**request, "operationId": "pending-gate", "opaqueToken": resumed["opaqueToken"],
+                        "roleResult": {"role": "gate", "model": "builder",
+                                       "output": {"summary": "gate evidence", "verdict": "ADMIT"}}}
+        proc = subprocess.run(
+            [sys.executable, "-c", interrupt, str(self.script)], cwd=self.workspace,
+            input=json.dumps(gate_request, ensure_ascii=False), encoding="utf-8",
+            capture_output=True, timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 17, proc.stderr)
+        gate = self.workspace / "3_runs/round_001/gate.md"
+        initial_gate = gate.read_bytes()
+        changed_gate = initial_gate + b"manual review note\n"
+        gate.write_bytes(changed_gate)
+        self.assertIn("ORCH_RUNNER_RESULT_UNKNOWN:", self.run_request("step", gate_request, succeeds=False))
+        self.assertEqual(gate.read_bytes(), changed_gate)
+        gate.write_bytes(initial_gate)
+        self.assertEqual(self.run_request("step", gate_request)["role"], "work")
 
     def test_interrupted_review_preserves_edits_and_replays_its_own_output(self):
         self.start()
