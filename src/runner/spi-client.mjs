@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { execFile } from 'node:child_process';
 import { workspaceEnvironment } from '../core/git-environment.mjs';
 import { ROLES } from '../routing/role-router.mjs';
@@ -59,14 +60,14 @@ export class SpiRunnerClient {
       const child = execFile(manifest.command, [...manifest.args, command], {
         cwd: manifest.cwd,
         env: workspaceEnvironment(),
-        encoding: 'utf8',
+        encoding: 'buffer',
         windowsHide: true,
         shell: false,
         timeout: this.#timeoutMs,
         maxBuffer: this.#maxBuffer,
       }, (error, stdout, stderr) => {
         if (error) {
-          const detail = stderr.trim().slice(0, 2048);
+          const detail = stderr.toString('utf8').trim().slice(0, 2048);
           const code = error.code ?? (error.killed ? 'timeout' : error.signal);
           const failure = new Error(`${label} exited unsuccessfully (${code})${detail ? `: ${detail}` : ''}`, { cause: error });
           if (code === 'timeout') failure.code = 'RUNNER_TIMEOUT';
@@ -81,9 +82,10 @@ export class SpiRunnerClient {
       child.stdin.end(input, 'utf8');
     });
 
+    if (!isUtf8(output)) throw new Error(`${label} returned invalid UTF-8`);
     let response;
     try {
-      response = JSON.parse(output);
+      response = JSON.parse(output.toString('utf8'));
     } catch (cause) {
       throw new Error(`${label} returned invalid JSON`, { cause });
     }

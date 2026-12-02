@@ -188,9 +188,15 @@ test('loopback API authenticates all calls, rejects browser origins and invalid 
   for (const body of ['not-json', '{}', JSON.stringify({ name: 'orch_submit_task', arguments: {} })]) {
     assert.equal((await fetch(service.url + '/tools/call', { method: 'POST', headers, body })).status, 400);
   }
+  const badEncoding = Buffer.concat([
+    Buffer.from(`{"name":"orch_submit_task","arguments":{"runnerId":"${runnerId}","prompt":"`),
+    Buffer.from([0xff]), Buffer.from('"}}'),
+  ]);
+  assert.equal((await fetch(service.url + '/tools/call', { method: 'POST', headers, body: badEncoding })).status, 400);
   assert.equal((await fetch(service.url + '/tools/call', { method: 'POST', headers, body: 'x'.repeat(1024 * 1024 + 1) })).status, 413);
   const remote = createRemoteHost({ url: service.url, token });
   const tools = createTools(remote);
+  assert.deepEqual((await tools.get('orch_status').execute()).tickets, []);
   assert.equal((await tools.get('orch_inbox').execute()).counts.queued, 0);
   for (const url of ['https://127.0.0.1:123', 'http://example.com', 'http://127.0.0.1:12/path', 'http://user@127.0.0.1:12']) {
     assert.throws(() => createRemoteHost({ url, token }), /Service URL/);

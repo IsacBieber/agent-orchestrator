@@ -60,7 +60,7 @@ node bin/orch.mjs --root "D:/project" --max-concurrency 2 serve
 
 打印 `{url,token}`，按 Ctrl+C 优雅停止。同项目的默认客户端也能自动发现这个手动服务。需要明确指定实例时才使用 `--connect URL` / `ORCH_SERVICE_URL` 和 `ORCH_SERVICE_TOKEN`，此时执行配置放在服务端，不要从代理重新传 root / models 等参数。
 
-服务的 `GET /health`、`POST /tools/call`、`POST /shutdown` 均需要认证；工具请求限制 1 MiB，返回错误不会被当作成功。
+服务的 `GET /health`、`POST /tools/call`、`POST /shutdown` 均需要认证。工具请求使用 UTF-8 JSON，限制 1 MiB。无效编码会返回错误，任务不会入队。
 
 ### 独占单进程模式
 

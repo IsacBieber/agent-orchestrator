@@ -30,6 +30,9 @@ const { opaqueToken: token, roleResult } = request;
 switch (subcommand) {
   case 'probe':
     if (request.mode === 'bad-json') process.stdout.write('log before JSON');
+    else if (request.mode === 'bad-utf8') process.stdout.write(Buffer.concat([
+      Buffer.from('{"spiVersion":"1.0","text":"'), Buffer.from([0xff]), Buffer.from('"}'),
+    ]));
     else if (request.mode === 'wrong-version') send({ spiVersion: '0.9' });
     else if (request.mode === 'too-large') send({ spiVersion: '1.0', extra: 'x'.repeat(2048) });
     else if (request.mode === 'timeout') await delay(10_000);
@@ -459,6 +462,7 @@ test('registry discovers manifests and the SPI client reports subprocess and wir
   const client = registry.client('test-runner');
   assert.deepEqual(await client.probe(), { spiVersion: '1.0', cwd: runnerDir });
   await assert.rejects(client.probe({ mode: 'bad-json' }), /invalid JSON/);
+  await assert.rejects(client.probe({ mode: 'bad-utf8' }), /invalid UTF-8/);
   await assert.rejects(client.probe({ mode: 'wrong-version' }), /invalid SPI response/);
   await assert.rejects(client.probe({ mode: 'nonzero' }), /\(7\): diagnostic from runner/);
   await assert.rejects(registry.client('test-runner', { maxBuffer: 512 }).probe({ mode: 'too-large' }), /MAXBUFFER/);
