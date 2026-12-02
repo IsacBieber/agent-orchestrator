@@ -48,7 +48,7 @@ node bin/orch.mjs --root "D:/project" goal examples/harness-artifact-goal.json
 3. 上游交付绑定**首次成功完成**。后续 followup 可以继续工作，但不会偷偷改变已经供 DAG 使用的版本。需要更新下游输入时提交新目标/票据，而不是让正在执行的依赖图漂移。
 4. 下游 start 在调用 Runner 前固定来源、验证快照、检查目标冲突并复制输入。全部预检通过后才写入文件，且只创建新文件或复用内容相同的现有文件。不同内容、文件/目录冲突、符号链接和 junction 都会阻塞。
 5. 输入完成后持久化 `ticket.inputs`；每次 SPI 请求和角色执行请求都会附带相同的顶层 `inputs` 数组，包括生产者 ID、产物名、本地绝对路径和 publication 身份。角色可以直接读本地副本，无须去修改上游工作区。
-6. 发布后但完成状态未提交的崩溃，重放同一 operationId 时复用已有快照，不重新采集后来变化的工作文件。复制输入后但状态未提交的崩溃，可验证并复用已复制的相同文件，再继续复制缺失部分。
+6. 发布后但完成状态未提交的崩溃，重放同一 operationId 时复用已有快照，不重新采集后来变化的工作文件。重放尚未提交结果的 start 时，即使 `ticket.inputs` 已落盘，也会重新校验固定的快照及目标文件。内容相同的文件可复用，缺失部分从快照补齐，内容冲突则阻塞。
 
 现有 Runner 可忽略新增 `inputs` 字段，协议仍为 SPI 1.0。自定义 Runner 应接受可选扩展字段，并在工作角色请求中保留所需输入。内置宿主会直接把 `inputs` 送到角色执行器，OpenCode bridge 的 JSON 请求也包含它。
 
@@ -68,7 +68,7 @@ node bin/orch.mjs --root "D:/project" goal examples/harness-artifact-goal.json
 
 - 快照是**逻辑不可变且按哈希验证**，不是 OS 层不可修改。生产者和消费者使用独立文件副本；后续修改不会通过链接回写上游。
 - 这是可信单机执行环境，不是抵御恶意并发文件系统写入的沙箱。路径检查拒绝可见链接，但没有基于内核句柄的 TOCTOU 防护；执行器仍须遵守工作区和单任务封存规则。
-- 在输入导入完成后，角色可能读取或修改自己的副本；引擎不会每次 step 都强制重新覆盖它。发布快照的校验也不能替代业务验收。
+- Runner 的 `start` 应将导入文件当作只读输入，避免自身改写导致同一操作恢复时冲突。`start` 的结果提交后，后续角色可修改自己的副本。发布快照的校验仍需配合业务验收。
 - 文件 imports 不会隐式 cherry-pick、合并分支、应用删除或修改源 checkout。需要集成代码时，另行使用下文的 publishCommit / integrate 门禁；不能用覆盖文件代替集成验证。
 - 此机制不把任意 JSON output 当作可信 filesystem reference；publication 只由引擎生成，不接受 Runner 自报的 publication 字段。
 

@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   AtomicFileStore, DirWorkspaceManager, OrchestratorEngine, RoleRouter, RunnerRegistry,
 } from '../../src/index.mjs';
+import { materializeImports } from '../../src/core/artifacts.mjs';
 
 const runnerProgram = String.raw`
 import assert from 'node:assert/strict';
@@ -99,7 +100,7 @@ switch (subcommand) {
 }
 `;
 
-async function setup(t, { roleRouter, ...options } = {}) {
+async function setup(t, { roleRouter, workspaceBase, ...options } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'orchestrator engine '));
   t.after(() => rm(root, { recursive: true, force: true }));
   const manifestDir = path.join(root, 'plugins', 'test runner');
@@ -118,7 +119,7 @@ async function setup(t, { roleRouter, ...options } = {}) {
   const stateFile = path.join(root, 'state.json');
   const store = new AtomicFileStore(stateFile);
   const config = {
-    store, registry, workspaceManager: new DirWorkspaceManager(source),
+    store, registry, workspaceManager: new DirWorkspaceManager(source, { workspaceBase }),
     roleRouter: roleRouter ?? new RoleRouter({ models: ['alpha', 'beta'] }),
     roleExecutor: async ({ input }) => ({ seen: input }),
     autoPump: false,
@@ -559,6 +560,26 @@ test('a paused prerequisite keeps dependents queued until the human decision com
   assert.equal((await engine.getTicket(next)).status, 'completed');
 });
 
+test('a failed prerequisite commits all blocked descendants in the same dispatch snapshot', async t => {
+  const { engine, calls } = await setup(t);
+  const requestId = 'failed-dependency';
+  const { ticketIds } = await engine.dispatchMessage({ requestId, runnerId: 'test-runner', tasks: [
+    { id: 'grandchild', prompt: 'never', dependsOn: ['child'] },
+    { id: 'source', prompt: 'fail' },
+    { id: 'child', prompt: 'never', dependsOn: ['source'] },
+  ] });
+  assert.equal(await engine.pump(), 1);
+  await engine.stop(); // Drain the source operation without running another scheduler pass.
+  const result = await engine.waitForDispatch(requestId, { timeoutMs: 0 });
+  assert.equal(result.settled, true);
+  assert.equal(result.tasks.source.outcome, 'failed');
+  assert.deepEqual(result.milestones.map(({ taskId, status }) => [taskId, status]),
+    [['source', 'failed'], ['child', 'blocked'], ['grandchild', 'blocked']]);
+  assert.equal((await engine.getTicket(ticketIds.grandchild)).blockedBy, ticketIds.child);
+  assert.deepEqual(await calls(ticketIds.child), []);
+  assert.deepEqual(await calls(ticketIds.grandchild), []);
+});
+
 test('subscribed followups use the ticket mandate and an indirect handback promotes and rebinds atomically', async t => {
   const { engine, store, calls } = await setup(t);
   const key = '__proto__';
@@ -612,6 +633,43 @@ test('a reopened engine replays a persisted operation using its original ID', as
   assert.equal((await reopened.getTicket(ticket.id)).output, 'resume');
   const [call] = await calls(ticket.id);
   assert.equal(call.request.operationId, 'persisted-operation');
+});
+
+test('replayed starts verify previously prepared artifact inputs before calling the runner', async t => {
+  const { engine, store, stateFile, config, calls, root } = await setup(t, { workspaceBase: 'w' });
+  await writeFile(path.join(root, 'source', 'report.txt'), 'producer output');
+  const producer = { id: 'producer', prompt: 'publish', exports: [{ name: 'report', path: 'report.txt' }] };
+  const consumer = id => ({ id, prompt: id, dependsOn: ['producer'],
+    imports: [{ from: 'producer', artifact: 'report', to: 'input.txt' }],
+  });
+  const { ticketIds } = await engine.dispatchMessage({ requestId: 'artifact-replay', runnerId: 'test-runner',
+    tasks: [producer, consumer('changed'), consumer('removed')] });
+  assert.equal(await engine.pump(), 1);
+  await engine.stop();
+  const published = await engine.getTicket(ticketIds.producer);
+  assert.equal(published.status, 'completed', published.error);
+  const { publication } = published;
+  for (const name of ['changed', 'removed']) {
+    const id = ticketIds[name];
+    const workspace = await config.workspaceManager.create(id);
+    const importSources = [{ from: ticketIds.producer, artifact: 'report', to: 'input.txt', publication }];
+    const inputs = await materializeImports(workspace.path, importSources);
+    await store.update(state => Object.assign(state.tickets[id], { workspace, importSources, inputs,
+      operation: { kind: 'start', id: `${name}-start` }, operationCount: 1 }));
+    if (name === 'changed') await writeFile(inputs[0].path, 'unexpected change');
+    else await rm(inputs[0].path);
+  }
+  const reopened = new OrchestratorEngine({ ...config, store: new AtomicFileStore(stateFile) });
+  await reopened.waitForIdle();
+  const changed = await reopened.getTicket(ticketIds.changed);
+  assert.equal(changed.status, 'blocked');
+  assert.match(changed.error, /overwrite/);
+  assert.equal(await readFile(changed.inputs[0].path, 'utf8'), 'unexpected change');
+  assert.deepEqual(await calls(changed.id), []);
+  const removed = await reopened.getTicket(ticketIds.removed);
+  assert.equal(removed.status, 'completed');
+  assert.equal(await readFile(removed.inputs[0].path, 'utf8'), 'producer output');
+  assert.equal((await calls(removed.id))[0].request.operationId, 'removed-start');
 });
 
 test('strict model separation fails with a quiet policy notice before executing the conflicting role', async t => {

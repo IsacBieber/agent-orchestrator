@@ -245,6 +245,8 @@ function blockDependents(state) {
     ticket.status = ticket.outcome = 'blocked';
     changed++;
     ticket.blockedBy = blockedBy;
+    ticket.updatedAt = new Date().toISOString();
+    ticket.turn = ++state.turn;
     addNotice(state, ticket.id, { code: 'DEPENDENCY_BLOCKED', message: `Dependency ${blockedBy} did not complete` });
     if (ticket.pause) holdPausedInputs(state, ticket);
     else promoteQueuedFollowups(state, ticket);
@@ -902,10 +904,11 @@ export class OrchestratorEngine {
         await this.#store.update(state => { state.tickets[ticket.id].integration = ticket.integration; });
       } catch (error) { result = { ...this.#failure(error), status: 'blocked' }; }
     }
-    if (!result && operation.kind === 'start' && ticket.imports?.length && !ticket.inputs) {
+    if (!result && operation.kind === 'start' && ticket.imports?.length) {
       try {
-        ticket.inputs = await materializeImports(ticket.workspace.path, ticket.importSources);
-        await this.#store.update(state => { state.tickets[ticket.id].inputs = ticket.inputs; });
+        const inputs = await materializeImports(ticket.workspace.path, ticket.importSources);
+        if (!ticket.inputs) await this.#store.update(state => { state.tickets[ticket.id].inputs = inputs; });
+        ticket.inputs = inputs;
       } catch (error) {
         result = { ...this.#failure(error), status: 'blocked' };
       }
@@ -928,7 +931,12 @@ export class OrchestratorEngine {
         commitPublication = await this.#workspaces.captureCommit(ticket.id, { operationId: operation.id });
       } catch (error) { result = { ...this.#failure(error), ...(Object.hasOwn(result, 'opaqueToken') ? { opaqueToken: result.opaqueToken } : {}) }; }
     }
-    await this.#store.update(state => this.#commit(state, state.tickets[ticket.id], result, publication, commitPublication));
+    await this.#store.update(state => {
+      const current = state.tickets[ticket.id];
+      const previousOutcome = current.outcome;
+      this.#commit(state, current, result, publication, commitPublication);
+      if (current.outcome !== previousOutcome && closedToFollowups.has(current.outcome)) blockDependents(state);
+    });
   }
 
   #failure(error) {
