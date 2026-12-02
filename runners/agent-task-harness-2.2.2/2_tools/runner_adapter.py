@@ -185,8 +185,6 @@ class Harness:
         # adapter cannot leave a child mutating files after the lock is released.
         native = load_native(self.script)
         args = native["build_parser"]().parse_args(["--root", str(self.root), command, *flags])
-        if command == "evidence":
-            args.command = args.command_text
         if record_write:
             implementation = native["cmd_consume"].__globals__
             write_atomic = implementation["write_atomic"]
@@ -226,6 +224,40 @@ class Harness:
         review = render(args)
         require(set(output) == {REVIEW.as_posix(), DECISION.as_posix()}, "Incomplete native review output")
         return review, output
+
+    def render_evidence_index(self, round_name, records):
+        header = "# 证据索引\n\n"
+        native = load_native(self.script)
+        parser = native["build_parser"]()
+        record = native["cmd_evidence"]
+        implementation = record.__globals__
+        native_read, native_sha = implementation["read_text"], implementation["sha_file"]
+        index = self.root / RUNS / round_name / "evidence/index.md"
+        rendered = ""
+
+        def capture(path, content):
+            nonlocal rendered
+            require(path == index and content.startswith(header), "Unexpected native evidence output")
+            rendered = content
+
+        # Each native record renders one block against the same empty index.
+        implementation["read_text"] = lambda path: header if path == index else native_read(path)
+        implementation["write_text"] = capture
+        implementation["sha_file"] = lambda path: text_sha(rendered) if path == index else native_sha(path)
+        chunks = [header]
+        checksum = hashlib.sha256(header.encode("utf-8"))
+        prefixes = {checksum.hexdigest()}
+        for flags in records:
+            rendered = ""
+            args = parser.parse_args(["--root", str(self.root), "evidence", "--round", round_name, "record", *flags])
+            args.command = args.command_text
+            record(args)
+            require(rendered.startswith(header), "Missing native evidence record")
+            block = rendered[len(header):]
+            chunks.append(block)
+            checksum.update(block.encode("utf-8"))
+            prefixes.add(checksum.hexdigest())
+        return "".join(chunks), checksum.hexdigest(), prefixes
 
 
 class UnconfirmedOperation(Exception):
@@ -645,23 +677,20 @@ class Adapter:
         state.update(seal, workModel=model)
         self.ask("CHECK", state)
 
-    def check(self, folder, state, model, output):
+    def evidence_records(self, folder, state, model, output):
         verdict = output.get("verdict")
         require(verdict in VERDICTS, "Check verdict must be PASS, FAIL or BLOCKED")
-        self.require_seal(folder, state)
         active = requirements(read(folder / "input.md"))
         entries = output.get("evidence", [])
         require(isinstance(entries, list), "Check evidence must be an array")
-        index = folder / "evidence/index.md"
-        self.check_local_paths("Harness evidence path", index)
-        write(index, "# 证据索引\n\n")
         passed = set()
+        records = []
+        evidence = (folder / "evidence").resolve()
         for number, entry in enumerate(entries, 1):
             require(isinstance(entry, dict) and entry.get("requirement") in active,
                     "Evidence must identify an active requirement")
             path = self.root / entry["output"]
             file = path.resolve()
-            evidence = (folder / "evidence").resolve()
             require(evidence.is_relative_to(self.root) and not Path(entry["output"]).is_absolute()
                     and file.is_relative_to(evidence) and file.is_file()
                     and file.name not in ("index.md", "artifact.manifest"), "Evidence output must be a round log")
@@ -669,18 +698,52 @@ class Adapter:
             require(outcome in ("passed", "failed", "blocked"), "Invalid evidence outcome")
             command = line(entry["command"])
             require(command and "`" not in command, "Evidence command must be nonempty and backtick-free")
-            self.harness.mutate("evidence", "--round", state["round"], "record",
-                                "--id", f"E{number}", "--requirement", entry["requirement"],
-                                f"--command={command}", "--outcome", outcome, "--output", str(file),
-                                f"--verifier={line(model)}")
+            records.append(["--id", f"E{number}", "--requirement", entry["requirement"],
+                            f"--command={command}", "--outcome", outcome, "--output", str(file),
+                            f"--verifier={line(model)}"])
             if outcome == "passed":
                 passed.add(entry["requirement"])
         require(verdict != "PASS" or (passed == set(active) and
                 all(entry.get("outcome", "passed") == "passed" for entry in entries)),
                 "PASS requires passing evidence for every active requirement")
-        state["evidenceSha"] = self.harness.call("evidence", "--round", state["round"], "verify")["index_sha"]
-        state["check"] = {"model": model, "verdict": verdict, "summary": output["summary"]}
-        write(folder / "check-draft.json", check_draft_text(state["check"]))
+        return records
+
+    def check(self, folder, state, model, output):
+        index_name = "evidence/index.md"
+        index = folder / index_name
+        prepared = self.pending.get("checkIndexSha")
+        try:
+            self.check_local_paths("Harness evidence path", index, folder / "check-draft.json")
+            self.require_seal(folder, state)
+            records = self.evidence_records(folder, state, model, output)
+            content, index_sha, prefixes = self.harness.render_evidence_index(state["round"], records)
+            state["check"] = {"model": model, "verdict": output["verdict"], "summary": output["summary"]}
+            files = {index_name: content, "check-draft.json": check_draft_text(state["check"])}
+        except Exception as error:
+            if prepared is not None:
+                raise UnconfirmedOperation(f"Cannot recover the pending check evidence: {error}") from error
+            raise
+        require(prepared is None or prepared == index_sha, "Check evidence changed during recording",
+                exception=UnconfirmedOperation)
+        if prepared is None:
+            try:
+                current = digest_if_present(index)
+            except OSError as error:
+                raise UnconfirmedOperation(f"Cannot inspect the evidence index: {error}") from error
+            # Legacy interruptions may contain a complete prefix of native records.
+            require(current is None or current in prefixes, "Evidence index changed during recording",
+                    exception=UnconfirmedOperation)
+            self.pending["checkIndexBefore"] = current
+            self.pending["checkIndexSha"] = index_sha
+            self.save()
+        before = {index_name: self.pending["checkIndexBefore"]}
+        self.write_round_files(folder, files, before, "Harness check")
+        try:
+            verified = self.harness.call("evidence", "--round", state["round"], "verify")["index_sha"]
+            require(verified == index_sha, "Evidence index changed after recording")
+        except ValueError as error:
+            raise UnconfirmedOperation(f"Cannot verify the recorded check evidence: {error}") from error
+        state["evidenceSha"] = verified
         self.ask("REVIEWER", state)
 
     def reviewer(self, folder, state, model, output):

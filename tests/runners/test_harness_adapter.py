@@ -534,6 +534,38 @@ adapter(json.load(sys.stdin)).invoke('step')
         manifest.write_bytes(original_manifest + b"manually modified manifest\n")
         self.assertIn("Artifact manifest changed", self.role("check", "checker", verdict="PASS", succeeds=False))
 
+    def test_interrupted_check_cannot_replace_logs_or_the_evidence_index(self):
+        self.start()
+        self.dispatch("step")
+        work = self.role("gate", "builder", verdict="ADMIT")
+        self.write(work["input"]["artifactDir"] + "/result.txt", "artifact\n")
+        check = self.role("work", "builder")
+        log_name = check["input"]["evidenceDir"] + "/check.log"
+        log = self.write(log_name, "original evidence\n")
+        rows = [{"requirement": key, "output": log_name, "command": "check"}
+                for key in check["input"]["requirements"]]
+        request = {"ticketId": "ticket", "operationId": "pending-check", "workspace": str(self.workspace),
+                   "opaqueToken": self.token, "mandate": None, "roleResult": {
+                       "role": "check", "model": "checker", "output": {
+                           "summary": "checked", "verdict": "PASS", "evidence": rows,
+                       },
+                   }}
+        self.interrupt_before_role(request)
+        index = self.workspace / (check["input"]["evidenceDir"] + "/index.md")
+        original_index = index.read_bytes()
+        changes = ((log, log.read_bytes() + b"edited after interruption\n"),
+                   (index, original_index + b"edited after interruption\n"),
+                   (index, original_index.split(b"### E1", 1)[0]))
+        for path, changed in changes:
+            original = path.read_bytes()
+            path.write_bytes(changed)
+            self.assertIn("ORCH_RUNNER_RESULT_UNKNOWN:", self.run_request("step", request, succeeds=False))
+            self.assertEqual(path.read_bytes(), changed)
+            path.write_bytes(original)
+        resumed = self.run_request("step", request)
+        self.assertEqual(resumed["role"], "reviewer")
+        self.assertEqual(index.read_bytes(), original_index)
+
     def test_interrupted_review_preserves_edits_and_replays_its_own_output(self):
         self.start()
         self.until_reviewer()
