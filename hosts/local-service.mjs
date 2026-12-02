@@ -30,8 +30,13 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
   const tools = createTools(host);
   const auth = digest(`Bearer ${token}`);
   const server = http.createServer(async (req, res) => {
+    if (!req.complete) {
+      uploads.add(req);
+      req.once('close', () => uploads.delete(req));
+    }
     const send = (status, body) => {
       if (res.destroyed) return;
+      if (closing) res.setHeader('Connection', 'close');
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(body));
     };
@@ -75,7 +80,6 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       rejectOversized();
       return;
     }
-    uploads.add(req);
     try {
       let size = 0;
       const chunks = [];
@@ -101,7 +105,6 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
       const result = await tool.execute(request.arguments, { signal });
       send(200, { result });
     } catch (error) { send(error === stopping.signal.reason ? 503 : 400, { error: error.message }); }
-    finally { uploads.delete(req); }
   });
   server.requestTimeout = 30_000;
   server.headersTimeout = 10_000;
@@ -133,13 +136,17 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
   function close() {
     return closing ??= (async () => {
       stopping.abort(new Error('Service is stopping'));
-      for (const req of uploads) if (!req.complete) req.destroy();
       try {
         try {
           await publishing;
           await writeDescriptor(settings.file, { ...descriptor, status: 'stopping' });
         }
-        finally { await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+        finally {
+          await new Promise((resolve, reject) => {
+            server.close(error => error ? reject(error) : resolve());
+            for (const req of uploads) if (!req.complete) req.destroy();
+          });
+        }
       } finally {
         try {
           // A replacement may publish its descriptor as soon as it acquires the store.

@@ -204,7 +204,7 @@ test('stopping the service releases active dispatch waits and keeps their ticket
   }
 });
 
-test('shutdown can finish while a client has sent only part of a tool request', { timeout: 10_000 }, async t => {
+test('shutdown can finish while clients still have incomplete tool requests', { timeout: 10_000 }, async t => {
   const config = await setup(t);
   const options = { ...config, token, serviceDirectory: path.join(config.root, 'services') };
   const uploading = Promise.withResolvers();
@@ -216,16 +216,26 @@ test('shutdown can finish while a client has sent only part of a tool request', 
   const request = http.request(service.url + '/tools/call', { method: 'POST', headers: {
     Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'Content-Length': 100,
   } });
+  const rejected = http.request(service.url + '/tools/call', { method: 'POST', headers: {
+    Authorization: `Bearer ${token}`, 'Content-Type': 'text/plain', 'Content-Length': 100,
+  } });
   request.on('error', () => {});
+  rejected.on('error', () => {});
   try {
     request.write('{');
     await uploading.promise;
+    const response = once(rejected, 'response');
+    rejected.write('partial text');
+    const [reply] = await response;
+    reply.resume();
+    assert.equal(reply.statusCode, 415);
     assert.deepEqual(await stopAutoService(options), { running: true, stopping: true });
     assert.equal(await Promise.race([service.closed.then(() => true), delay(1_000, false, { ref: false })]), true);
     const lease = await acquireStoreLease(config.store);
     await lease.release();
   } finally {
     request.destroy();
+    rejected.destroy();
     await service.close();
   }
 });
