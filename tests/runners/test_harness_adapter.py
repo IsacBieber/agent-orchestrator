@@ -463,10 +463,7 @@ adapter(json.load(sys.stdin)).invoke(sys.argv[2])
         raw = (self.workspace / gate["input"]["rawInputPath"]).read_text(encoding="utf-8")
         self.assertIn("## Input 001\n\n" + "\n".join("> " + line for line in prompt.splitlines()), raw)
 
-    def test_interrupted_round_and_gate_preserve_manually_edited_files(self):
-        self.start()
-        request = {"ticketId": "ticket", "operationId": "pending-round", "workspace": str(self.workspace),
-                   "opaqueToken": self.token, "mandate": None}
+    def interrupt_before_role(self, request):
         interrupt = """
 import json
 import runpy
@@ -483,6 +480,12 @@ adapter(json.load(sys.stdin)).invoke('step')
             capture_output=True, timeout=30, check=False,
         )
         self.assertEqual(proc.returncode, 17, proc.stderr)
+
+    def test_interrupted_round_and_gate_preserve_manually_edited_files(self):
+        self.start()
+        request = {"ticketId": "ticket", "operationId": "pending-round", "workspace": str(self.workspace),
+                   "opaqueToken": self.token, "mandate": None}
+        self.interrupt_before_role(request)
         assignment = self.workspace / "3_runs/round_001/assignment.md"
         original = assignment.read_bytes()
         updated = original + b"manually updated after interruption\n"
@@ -498,12 +501,7 @@ adapter(json.load(sys.stdin)).invoke('step')
         gate_request = {**request, "operationId": "pending-gate", "opaqueToken": resumed["opaqueToken"],
                         "roleResult": {"role": "gate", "model": "builder",
                                        "output": {"summary": "gate evidence", "verdict": "ADMIT"}}}
-        proc = subprocess.run(
-            [sys.executable, "-c", interrupt, str(self.script)], cwd=self.workspace,
-            input=json.dumps(gate_request, ensure_ascii=False), encoding="utf-8",
-            capture_output=True, timeout=30, check=False,
-        )
-        self.assertEqual(proc.returncode, 17, proc.stderr)
+        self.interrupt_before_role(gate_request)
         gate = self.workspace / "3_runs/round_001/gate.md"
         initial_gate = gate.read_bytes()
         changed_gate = initial_gate + b"manual review note\n"
@@ -512,6 +510,29 @@ adapter(json.load(sys.stdin)).invoke('step')
         self.assertEqual(gate.read_bytes(), changed_gate)
         gate.write_bytes(initial_gate)
         self.assertEqual(self.run_request("step", gate_request)["role"], "work")
+
+    def test_interrupted_work_seal_preserves_the_original_artifact_identity(self):
+        self.start()
+        self.dispatch("step")
+        work = self.role("gate", "builder", verdict="ADMIT")
+        artifact = self.write(work["input"]["artifactDir"] + "/result.txt", "original artifact\n")
+        request = {"ticketId": "ticket", "operationId": "pending-work", "workspace": str(self.workspace),
+                   "opaqueToken": self.token, "mandate": None,
+                   "roleResult": {"role": "work", "model": "builder", "output": {"summary": "original work"}}}
+        self.interrupt_before_role(request)
+        manifest = self.workspace / "3_runs/round_001/evidence/artifact.manifest"
+        original_manifest = manifest.read_bytes()
+        artifact.write_bytes(b"edited outside the work operation\n")
+        self.assertIn("ORCH_RUNNER_RESULT_UNKNOWN:", self.run_request("step", request, succeeds=False))
+        self.assertEqual(manifest.read_bytes(), original_manifest)
+        self.assertEqual(artifact.read_bytes(), b"edited outside the work operation\n")
+        artifact.write_bytes(b"original artifact\n")
+        resumed = self.run_request("step", request)
+        self.assertEqual(resumed["role"], "check")
+        self.assertEqual(self.run_request("step", request), resumed)
+        self.token = resumed["opaqueToken"]
+        manifest.write_bytes(original_manifest + b"manually modified manifest\n")
+        self.assertIn("Artifact manifest changed", self.role("check", "checker", verdict="PASS", succeeds=False))
 
     def test_interrupted_review_preserves_edits_and_replays_its_own_output(self):
         self.start()

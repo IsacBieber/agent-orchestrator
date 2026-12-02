@@ -177,6 +177,9 @@ class Harness:
         require(status["protocol_version"] == PROTOCOL, f"Expected Harness {PROTOCOL}")
         return status
 
+    def artifact_manifest(self, directory):
+        return load_native(self.script)["artifact_manifest"](directory)
+
     def mutate(self, command, *flags, record_write=None):
         # Mutations run under the adapter's lock in this process. An interrupted
         # adapter cannot leave a child mutating files after the lock is released.
@@ -607,30 +610,39 @@ class Adapter:
             self.emit("REVIEW", "running", {**state, "kind": "BLOCKED_CHECK",
                                             "checkSha": hashes["check.md"]})
 
-    def seal(self, folder, state, *, write_manifest=False):
-        tree_sha = artifact_tree_sha(folder / "artifact")
-        if write_manifest:
-            self.check_local_paths("Harness evidence path", folder / "evidence/artifact.manifest")
-            seal = self.harness.mutate("seal", "--round", state["round"], "--write")
-        else:
-            seal = self.harness.call("seal", "--round", state["round"])
-        return {**seal, "tree_sha": tree_sha}
-
     def require_seal(self, folder, state):
-        seal = self.seal(folder, state)
+        manifest = folder / "evidence/artifact.manifest"
+        self.check_local_paths("Harness evidence path", manifest)
+        require(digest_if_present(manifest) == state["artifactSha"], "Artifact manifest changed since sealing")
+        tree_sha = artifact_tree_sha(folder / "artifact")
+        seal = self.harness.call("seal", "--round", state["round"])
         require(seal["sealed"] and seal["artifact_sha"] == state["artifactSha"], "Sealed artifact changed")
-        require("artifactTreeSha" not in state or seal["tree_sha"] == state["artifactTreeSha"],
+        require("artifactTreeSha" not in state or tree_sha == state["artifactTreeSha"],
                 "Sealed artifact layout or mode changed")
 
     def work(self, folder, state, model, output):
         self.harness.call("admit", "--round", state["round"])
-        seal = self.seal(folder, state, write_manifest=True)
-        sha, tree_sha = seal["artifact_sha"], seal["tree_sha"]
-        report = folder / "work.md"
-        write(report, f"# Work\n\nmodel：{line(model)}\nartifact_sha：{sha}\nartifact_tree_sha：{tree_sha}\n\n"
-              + quoted(output["summary"]) + "\n")
-        state["frozen"] = {**state["frozen"], report.name: digest(report)}
-        state.update(artifactSha=sha, artifactTreeSha=tree_sha, workModel=model)
+        prepared = self.pending.get("workSeal")
+        try:
+            artifact = folder / "artifact"
+            tree_sha = artifact_tree_sha(artifact)
+            sha, manifest = self.harness.artifact_manifest(artifact)
+        except (OSError, ValueError) as error:
+            if prepared is not None:
+                raise UnconfirmedOperation(f"Cannot recover the pending artifact seal: {error}") from error
+            raise
+        seal = {"artifactSha": sha, "artifactTreeSha": tree_sha}
+        require(prepared is None or prepared == seal, "Artifact changed during sealing",
+                exception=UnconfirmedOperation)
+        if prepared is None:
+            self.pending["workSeal"] = seal
+            self.save()
+        report = (f"# Work\n\nmodel：{line(model)}\nartifact_sha：{sha}\nartifact_tree_sha：{tree_sha}\n\n"
+                  + quoted(output["summary"]) + "\n")
+        files = {"evidence/artifact.manifest": manifest, "work.md": report}
+        hashes = self.write_round_files(folder, files, {}, "Harness work")
+        state["frozen"] = {**state["frozen"], "work.md": hashes["work.md"]}
+        state.update(seal, workModel=model)
         self.ask("CHECK", state)
 
     def check(self, folder, state, model, output):
@@ -904,7 +916,7 @@ class Adapter:
     def verify_release_artifact(self, artifact, state):
         self.check_local_paths("Native release path", artifact)
         tree_sha = artifact_tree_sha(self.root / artifact)
-        released_sha, _ = load_native(self.harness.script)["artifact_manifest"](self.root / artifact)
+        released_sha, _ = self.harness.artifact_manifest(self.root / artifact)
         require(released_sha == state["artifactSha"], "Native release differs from the sealed artifact")
         require("artifactTreeSha" not in state or tree_sha == state["artifactTreeSha"],
                 "Native release layout or mode differs from the sealed artifact")
