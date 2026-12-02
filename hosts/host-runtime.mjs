@@ -37,7 +37,32 @@ async function executeRole(command, args, request) {
   return JSON.parse(await execute(command, args, JSON.stringify(request) + '\n', { cwd: request.workspace }));
 }
 
-function openCodeExecutor(command) {
+function openCodeRoleConfig(inline) {
+  let config = {};
+  if (inline) {
+    try {
+      // Ignore comments and trailing commas outside quoted strings, as OpenCode V1 does.
+      const uncommented = inline.replace(/"(?:[^"\\]|\\[\s\S])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
+        token => token.startsWith('"') ? token : ' ');
+      const json = uncommented.replace(/"(?:[^"\\]|\\[\s\S])*"|,\s*(?=[}\]])/g, (token, index) => {
+        if (token.startsWith('"')) return token;
+        const previous = uncommented.slice(0, index).trimEnd().at(-1);
+        return previous === '[' || previous === '{' ? token : '';
+      });
+      config = JSON.parse(json);
+    } catch {
+      throw new TypeError('OPENCODE_CONFIG_CONTENT must contain valid JSON or JSONC');
+    }
+    if (!object(config) || (Object.hasOwn(config, 'mcp') && !object(config.mcp))) {
+      throw new TypeError('OPENCODE_CONFIG_CONTENT and its mcp setting must be objects');
+    }
+  }
+  const mcp = config.mcp ?? {};
+  if (Object.hasOwn(mcp, 'orch') && !object(mcp.orch)) throw new TypeError('OPENCODE_CONFIG_CONTENT mcp.orch must be an object');
+  return JSON.stringify({ ...config, mcp: { ...mcp, orch: { ...mcp.orch, enabled: false } } });
+}
+
+function openCodeExecutor(command, inlineConfig) {
   return async request => {
     const { model, workspace, role, operationId } = request;
     const cache = new AtomicFileStore(path.join(workspace, '.agent-orchestrator', 'opencode-roles.json'));
@@ -53,9 +78,7 @@ function openCodeExecutor(command) {
       'run', '--format', 'json', '--agent', `orch-${role}`, '--model', model, '--dir', workspace,
     ], prompt + '\n', {
       cwd: workspace,
-      env: {
-        OPENCODE_CONFIG_CONTENT: JSON.stringify({ mcp: { orch: { enabled: false } } }),
-      },
+      env: { OPENCODE_CONFIG_CONTENT: inlineConfig },
     });
     const parts = [];
     for (const line of stdout.split(/\r?\n/).filter(Boolean)) {
@@ -105,8 +128,12 @@ export async function createHost(options = {}) {
   if (!roleExecutor && (roleCommand || opencode) && !models) {
     throw new Error('Set ORCH_MODELS or --models when using a role process');
   }
+  const useOpenCode = !roleExecutor && !roleCommand && opencode;
+  const inheritedOpenCodeConfig = useOpenCode ? process.env.OPENCODE_CONFIG_CONTENT : undefined;
+  const inlineOpenCodeConfig = useOpenCode ? openCodeRoleConfig(inheritedOpenCodeConfig) : undefined;
+  const openCodeBinding = inheritedOpenCodeConfig ? ['opencode', opencode, inlineOpenCodeConfig] : ['opencode', opencode];
   const commandBinding = !roleExecutor && (roleCommand || opencode)
-    ? createHash('sha256').update(JSON.stringify(roleCommand ? ['stdio', roleCommand] : ['opencode', opencode])).digest('hex')
+    ? createHash('sha256').update(JSON.stringify(roleCommand ? ['stdio', roleCommand] : openCodeBinding)).digest('hex')
     : undefined;
   const executeConfiguredRole = backendByModel ? async request => {
     const backend = backendByModel.get(request.model);
@@ -114,7 +141,7 @@ export async function createHost(options = {}) {
   } : roleCommand ? request => {
     const [program, ...args] = roleCommand;
     return executeRole(program, args, request);
-  } : opencode ? openCodeExecutor(opencode) : async ({ role }) => {
+  } : useOpenCode ? openCodeExecutor(opencode, inlineOpenCodeConfig) : async ({ role }) => {
     throw Object.assign(new Error(`No executor configured for ${role}. Set ORCH_ROLE_BACKENDS, ORCH_ROLE_COMMAND, or ORCH_OPENCODE`),
       { code: 'ROLE_NOT_STARTED' });
   };

@@ -229,6 +229,20 @@ test('Cordis bundle provides a service and registers executable tools with no ex
 
 test('OpenCode role bridge sends the engine-selected agent, model, and UTF-8 request', { timeout: 30_000 }, async t => {
   const { root, store } = await environment(t);
+  const original = process.env.OPENCODE_CONFIG_CONTENT;
+  process.env.OPENCODE_CONFIG_CONTENT = `{
+    // Preserve the host's provider, permission, and other server settings.
+    "provider": { "example": { "options": { "baseURL": "http://provider.invalid/v1", "apiKey": "{env:MOCK_KEY}" } } },
+    "permission": { "bash": "deny" },
+    "mcp": {
+      "orch": { "type": "local", "command": ["mock-orch"], "enabled": true },
+      "docs": { "type": "remote", "url": "https://docs.invalid/mcp" }, /* keep this server */
+    },
+  }`;
+  t.after(() => {
+    if (original === undefined) delete process.env.OPENCODE_CONFIG_CONTENT;
+    else process.env.OPENCODE_CONFIG_CONTENT = original;
+  });
   const harnessId = 'agent-task-harness-2.2.2';
   const tools = path.join(root, '2_tools');
   await mkdir(tools);
@@ -247,7 +261,11 @@ process.stdin.on('end', () => {
   assert.equal(request.role, 'gate');
   assert.equal(request.workspace, process.cwd());
   assert.ok(Object.values(request.input.requirements).some(text => text.includes('范围检查')));
-  assert.equal(JSON.parse(process.env.OPENCODE_CONFIG_CONTENT).mcp.orch.enabled, false);
+  const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);
+  assert.deepEqual(config.provider.example.options, { baseURL: 'http://provider.invalid/v1', apiKey: '{env:MOCK_KEY}' });
+  assert.deepEqual(config.permission, { bash: 'deny' });
+  assert.deepEqual(config.mcp.orch, { type: 'local', command: ['mock-orch'], enabled: false });
+  assert.deepEqual(config.mcp.docs, { type: 'remote', url: 'https://docs.invalid/mcp' });
   console.log(JSON.stringify({ type: 'text', part: {
     text: JSON.stringify({ verdict: 'BLOCKED', summary: '无法执行范围检查' }),
   } }));
