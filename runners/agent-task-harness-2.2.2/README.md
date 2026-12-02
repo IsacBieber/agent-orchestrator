@@ -23,4 +23,4 @@ Check and reviewer accept `PASS`, `FAIL`, and `BLOCKED`. Evidence outcomes are `
 
 If a decision is malformed or attempts an unsupported action, the adapter reports the error and keeps the review pending. Fetch the current checkpoint before correcting the decision.
 
-Before marking approval complete, the adapter checks the released file content against the sealed artifact. A mismatch rolls back that release and restores the pending review.
+Before marking approval complete, the adapter checks the released file content against the sealed artifact. Artifact paths must fit on one line in the native manifest. A release mismatch rolls back that release and restores the pending review.

@@ -176,6 +176,15 @@ class AdapterTest(unittest.TestCase):
         self.assertFalse((self.workspace / "5_release").exists())
         self.assertEqual(self.snapshot(waiting["opaqueToken"]), waiting["output"])
 
+    @unittest.skipIf(os.name == "nt", "Windows rejects newlines in filenames")
+    def test_seal_rejects_an_artifact_filename_with_a_line_break(self):
+        self.start()
+        self.dispatch("step")
+        work = self.role("gate", "builder", verdict="ADMIT")
+        self.write(work["input"]["artifactDir"] + "/summary\npart.txt", "deliverable")
+        error = self.role("work", "builder", succeeds=False)
+        self.assertIn("Artifact path contains a line break", error)
+
     def test_approval_rejects_edits_to_the_reviewed_raw_input(self):
         self.start()
         waiting = self.until_approval()

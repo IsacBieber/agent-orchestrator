@@ -61,6 +61,7 @@ def require_artifact_tree(directory):
     require(directory.is_dir(), f"Missing artifact directory: {directory}")
     for item in chain([directory], directory.rglob("*")):
         info = item.lstat()
+        require(item.name.splitlines() == [item.name], f"Artifact path contains a line break: {str(item)!r}")
         require(not item.is_symlink() and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
                 and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)),
                 f"Artifact must contain regular files and directories: {item}")
