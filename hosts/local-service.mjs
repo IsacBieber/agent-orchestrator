@@ -17,6 +17,7 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
   const instanceId = randomUUID();
   const stopping = new AbortController();
   let descriptor;
+  let publishing;
   let ready = false;
   let closing;
   let finish;
@@ -95,7 +96,8 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
     });
     descriptor = { version: 1, status: 'ready', url: `http://127.0.0.1:${server.address().port}`,
       token, instanceId, pid: process.pid, hashes: settings.hashes };
-    await writeDescriptor(settings.file, descriptor);
+    publishing = writeDescriptor(settings.file, descriptor);
+    await publishing;
     // Also resume work persisted by a previous process, even when no new input arrives.
     if (!closing) await host.engine.pump();
     ready = !closing;
@@ -116,7 +118,10 @@ export async function startLocalService({ port = 0, token = randomBytes(32).toSt
     return closing ??= (async () => {
       stopping.abort(new Error('Service is stopping'));
       try {
-        try { await writeDescriptor(settings.file, { ...descriptor, status: 'stopping' }); }
+        try {
+          await publishing;
+          await writeDescriptor(settings.file, { ...descriptor, status: 'stopping' });
+        }
         finally { await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
       } finally {
         try {

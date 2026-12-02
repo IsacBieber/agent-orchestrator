@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs, { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -269,6 +270,51 @@ test('stop can shut down a service that has published discovery but is still sta
     t.mock.restoreAll();
     syncBuiltinESMExports();
     await (await starting.catch(() => undefined))?.close();
+  }
+});
+
+test('stopping during discovery publication waits for the initial write', { timeout: 10_000 }, async t => {
+  const config = await setup(t);
+  const options = { ...config, token, serviceDirectory: path.join(config.root, 'services') };
+  const { file } = await serviceSettings(options);
+  const publishing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let server;
+  let writes = 0;
+  const { createServer } = http;
+  const { mkdir, rename } = fs;
+  t.mock.method(http, 'createServer', (...args) => server = createServer(...args));
+  t.mock.method(fs, 'mkdir', (target, ...args) => {
+    if (target === options.serviceDirectory) writes++;
+    return mkdir(target, ...args);
+  });
+  t.mock.method(fs, 'rename', async (source, target) => {
+    if (target === file && writes === 1) {
+      publishing.resolve();
+      await release.promise;
+    }
+    return rename(source, target);
+  });
+  syncBuiltinESMExports();
+  const starting = startLocalService(options);
+  void starting.catch(() => {});
+  try {
+    await publishing.promise;
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/shutdown`, {
+      method: 'POST', headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(response.status, 202);
+    assert.equal(writes, 1);
+    release.resolve();
+    await assert.rejects(starting, /stopped during startup/);
+    await assert.rejects(readFile(file), { code: 'ENOENT' });
+    const lease = await acquireStoreLease(config.store);
+    await lease.release();
+  } finally {
+    release.resolve();
+    await (await starting.catch(() => undefined))?.close();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
   }
 });
 
