@@ -7,11 +7,14 @@ import { createTools } from './tool-contract.mjs';
 
 const maxBody = 1024 * 1024;
 const digest = text => createHash('sha256').update(text).digest();
+const headerToken = value => typeof value === 'string' && !/[\s\x00-\x1f\x7f\u0100-\uffff]/.test(value);
 
 /** Authenticated loopback-only service. It owns the engine; clients never open its store. */
 export async function startLocalService({ port = 0, token = randomBytes(32).toString('hex'), projectConfig, ...options } = {}) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Port must be an integer from 0 to 65535');
-  if (typeof token !== 'string' || token.length < 32 || /\s/.test(token)) throw new TypeError('Service token must have at least 32 characters and no whitespace');
+  if (!headerToken(token) || token.length < 32) {
+    throw new TypeError('Service token must have at least 32 characters valid in an HTTP authorization header');
+  }
   const settings = await serviceSettings({ ...options, projectConfig });
   const host = await createHost({ ...options, ...settings.launch, autoPump: true });
   const instanceId = randomUUID();
@@ -143,6 +146,7 @@ export function createRemoteHost({ url, token }) {
     throw new Error('Service URL must be http://127.0.0.1:PORT without a path or credentials');
   }
   if (typeof token !== 'string' || !token) throw new Error('Set ORCH_SERVICE_TOKEN or --token to connect');
+  if (!headerToken(token)) throw new TypeError('Service token contains characters invalid in an HTTP authorization header');
   return {
     async call(name, args, { signal } = {}) {
       const timeout = AbortSignal.timeout(660_000);

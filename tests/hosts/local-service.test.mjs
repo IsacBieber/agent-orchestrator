@@ -318,6 +318,16 @@ test('stopping during discovery publication waits for the initial write', { time
   }
 });
 
+test('local service rejects tokens that cannot be sent in an authorization header', async t => {
+  const config = await setup(t);
+  const invalid = '令'.repeat(32);
+  await assert.rejects(async () => {
+    const service = await startLocalService({ ...config, token: invalid, serviceDirectory: path.join(config.root, 'services') });
+    await service.close();
+  }, /valid in an HTTP authorization header/);
+  assert.throws(() => createRemoteHost({ url: 'http://127.0.0.1:1', token: invalid }), /invalid in an HTTP authorization header/);
+});
+
 test('loopback API authenticates all calls, rejects browser origins and invalid requests', async t => {
   const config = await setup(t);
   const service = await startLocalService({ ...config, token });
