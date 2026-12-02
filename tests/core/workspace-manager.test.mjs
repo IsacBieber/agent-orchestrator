@@ -118,6 +118,50 @@ test('source merges and DAG integration preserve colliding ignored local files',
   }
 });
 
+test('directory renames preserve ignored files at Git-generated merge paths', async t => {
+  const root = await repository(t);
+  git(root, 'config', 'merge.directoryRenames', 'true');
+  git(root, 'config', 'merge.observe.driver', 'printf invoked >> driver.log');
+  await writeFile(path.join(root, '.gitattributes'), 'base.txt merge=observe\n');
+  await writeFile(path.join(root, '.gitignore'), '/new/added.txt\n/driver.log\n/.agent-orchestrator/\n');
+  await mkdir(path.join(root, 'old'));
+  await writeFile(path.join(root, 'old', 'anchor.txt'), 'anchor\n');
+  git(root, 'add', '.gitattributes', '.gitignore', 'old');
+  git(root, 'commit', '-m', 'base directory');
+  const manager = new GitWorktreeManager(root);
+  const producer = await manager.create('adds-file');
+  const consumer = await manager.create('renames-directory');
+  await writeFile(path.join(producer.path, 'old', 'added.txt'), 'producer\n');
+  await writeFile(path.join(producer.path, 'base.txt'), 'producer change\n');
+  git(producer.path, 'add', 'old', 'base.txt');
+  git(producer.path, 'commit', '-m', 'add file inside old directory');
+  const published = await manager.captureCommit('adds-file', { operationId: 'publish' });
+  const receivers = [root, consumer.path];
+  for (const directory of receivers) {
+    git(directory, 'mv', 'old', 'new');
+    await writeFile(path.join(directory, 'base.txt'), 'receiver change\n');
+    git(directory, 'add', 'base.txt');
+    git(directory, 'commit', '-m', 'rename directory');
+    await writeFile(path.join(directory, 'new', 'added.txt'), 'ignored local bytes');
+  }
+  const heads = receivers.map(directory => git(directory, 'rev-parse', 'HEAD'));
+  await assert.rejects(manager.merge('adds-file'), { code: 'GIT_IGNORED_PATH_CONFLICT' });
+  await assert.rejects(manager.integrate('renames-directory', { operationId: 'integrate', sources: [published] }),
+    { code: 'GIT_IGNORED_PATH_CONFLICT' });
+  for (const [index, directory] of receivers.entries()) {
+    assert.equal(git(directory, 'rev-parse', 'HEAD'), heads[index]);
+    assert.equal(await readFile(path.join(directory, 'new', 'added.txt'), 'utf8'), 'ignored local bytes');
+    await assert.rejects(readFile(path.join(directory, 'driver.log')), { code: 'ENOENT' });
+    await unlink(path.join(directory, 'new', 'added.txt'));
+  }
+  await manager.merge('adds-file');
+  await manager.integrate('renames-directory', { operationId: 'integrate', sources: [published] });
+  for (const directory of receivers) {
+    assert.equal((await readFile(path.join(directory, 'new', 'added.txt'), 'utf8')).trim(), 'producer');
+    assert.equal(await readFile(path.join(directory, 'driver.log'), 'utf8'), 'invoked');
+  }
+});
+
 test('a clean-looking worktree with an unfinished cherry-pick cannot publish a commit', async t => {
   const root = await repository(t);
   const manager = new GitWorktreeManager(root);

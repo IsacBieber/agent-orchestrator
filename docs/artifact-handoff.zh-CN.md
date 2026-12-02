@@ -110,7 +110,7 @@ node bin/orch.mjs --root "D:/project" goal examples/harness-artifact-goal.json
 
 - `publishCommit: true` 要求首次完成时工作区已提交且干净；未跟踪的业务文件也不能遗漏。仅 `.agent-orchestrator` 运行时目录排除在检查之外。它发布明确的 HEAD SHA，而非之后可能移动的分支名；同一 operation 的提交发布记录可恢复。
 - `integrate` 只接受同一 DAG 中声明了 `publishCommit: true` 的直接依赖。`dependsOn` 仍然必须显式填写；两个列表不互相猜测，也不触发远端 fetch。
-- 所有 Git 集成通过 workspace manager 串行执行。目标是消费票据自己的 worktree，以创建时的 source HEAD 为底，再按声明顺序执行 `merge --no-ff --no-edit --no-overwrite-ignore <SHA>`。集成 journal 固定 baseCommit、来源与 operationId；已包含的提交在重放时不重复合并。每次合并，以及显式合并到源工作区前，都会检查传入变更与现有 Git 忽略文件的直接路径冲突。
+- 所有 Git 集成通过 workspace manager 串行执行。目标是消费票据自己的 worktree，以创建时的 source HEAD 为底，再按声明顺序执行 `merge --no-ff --no-edit --no-overwrite-ignore <SHA>`。集成 journal 固定 baseCommit、来源与 operationId；已包含的提交在重放时不重复合并。集成以及显式合并到源工作区前，都会检查传入变更与现有 Git 忽略文件是否冲突。两边的改动可能触发目录重命名时，还会预览 Git 生成的目标路径。这个预览需要 Git 2.38 或更新版本。
 - 生成合并提交时使用临时命令级身份 `Agent Orchestrator <orchestrator@localhost>`，关闭本次提交签名；不修改用户 git config。Git hooks 仍可能执行，不保证其外部副作用恰好一次。
 - 成功后 `ticket.integration` / SPI 和角色请求中的 `integration` 记录 operationId、baseCommit、集成 HEAD、生产者 ticketId 和精确 SHA。Runner 直到集成准备成功才启动；**Git 能合并不代表测试通过**，验证与发布仍由消费任务的 Harness / Runner 执行。
 - 冲突时中止当前 merge，保留此前成功集成的提交，消费者进入 `blocked` / attention，错误包含冲突文件。不会 hard reset、force checkout、改动 source HEAD 或删除生产者分支。如果中止失败，保留工作区并报告错误，不能冒称清理成功。

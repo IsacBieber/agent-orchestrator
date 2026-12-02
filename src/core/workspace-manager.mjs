@@ -51,6 +51,38 @@ async function occupiedPath(root, relative) {
   return true;
 }
 
+async function mergePathChanges(workspace, revision) {
+  const { stdout } = await git(workspace, 'diff', '--name-status', '--diff-filter=ADMT', '--no-renames', '-z', revision, '--');
+  const fields = stdout.split('\0');
+  const changes = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    changes.push({ status: fields[i], relative: fields[i + 1] });
+  }
+  return changes;
+}
+
+async function previewMergeTree(workspace, source) {
+  const { stdout: drivers } = await git(workspace, 'config', '--null', '--name-only', '--get-regexp', '^merge\\..*\\.driver$')
+    .catch(error => {
+      if (error.code === 1) return { stdout: '' };
+      throw error;
+    });
+  // The preview needs the paths only. Run repository merge drivers and filters only during the actual merge.
+  const options = ['-c', 'merge.renormalize=false'];
+  for (const driver of new Set(drivers.split('\0').filter(Boolean))) options.push('-c', `${driver}=exit 1`);
+  const { stdout } = await git(workspace, ...options, 'merge-tree', '--write-tree', '--no-messages', '-z', 'HEAD', source)
+    .catch(error => {
+      if (error.code === 1 && error.stdout) return error;
+      const detail = /unknown option.*write-tree/.test(error.stderr ?? '')
+        ? ' This check requires Git 2.38 or newer.'
+        : '';
+      throw new Error(`Cannot check Git-generated merge paths.${detail}`, { cause: error });
+    });
+  const tree = stdout.split(/[\0\r\n]/, 1)[0];
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)) throw new Error('Git merge preview did not report a tree');
+  return tree;
+}
+
 /** Manage ticket branches in linked worktrees of a Git repository. */
 export class GitWorktreeManager {
   #root;
@@ -213,7 +245,7 @@ export class GitWorktreeManager {
     // Git's non-fast-forward merge can overwrite ignored files despite --no-overwrite-ignore.
     const { stdout: ignored } = await git(workspace, 'ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z');
     if (!ignored) return;
-    const { stdout: incoming } = await git(workspace, 'diff', '--name-only', '--diff-filter=AMT', '--no-renames', '-z', `HEAD...${source}`, '--');
+    const incoming = await mergePathChanges(workspace, `HEAD...${source}`);
     const pathKey = relative => process.platform === 'win32' ? relative.toLowerCase() : relative;
     const protectedPaths = new Map();
     for (const relative of ignored.split('\0').filter(Boolean)) {
@@ -224,7 +256,7 @@ export class GitWorktreeManager {
         if (!protectedPaths.has(parent)) protectedPaths.set(parent, 'ancestor');
       }
     }
-    for (const relative of incoming.split('\0').filter(Boolean)) {
+    const checkPath = async relative => {
       const key = pathKey(relative);
       let conflict = protectedPaths.has(key);
       for (let parent = path.posix.dirname(key); !conflict && parent !== '.'; parent = path.posix.dirname(parent)) {
@@ -237,6 +269,19 @@ export class GitWorktreeManager {
       }
       if (conflict) throw Object.assign(new Error(`Git merge would overwrite an ignored local path: ${relative}`),
         { code: 'GIT_IGNORED_PATH_CONFLICT' });
+    };
+    for (const { status, relative } of incoming) {
+      if (status !== 'D') await checkPath(relative);
+    }
+
+    // A directory rename needs additions on both sides and a deletion on the side that moved the directory.
+    if (!incoming.some(change => change.status === 'A')) return;
+    const local = await mergePathChanges(workspace, `${source}...HEAD`);
+    if (!local.some(change => change.status === 'A')) return;
+    if (!incoming.some(change => change.status === 'D') && !local.some(change => change.status === 'D')) return;
+    const tree = await previewMergeTree(workspace, source);
+    for (const { status, relative } of await mergePathChanges(workspace, `HEAD..${tree}`)) {
+      if (status !== 'D') await checkPath(relative);
     }
   }
 
