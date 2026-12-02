@@ -7,6 +7,7 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const maxFiles = 1000;
 const maxBytes = 64 * 1024 * 1024;
 const fail = message => Object.assign(new Error(message), { code: 'ARTIFACT_INVALID' });
+const portablePathKey = value => value.normalize('NFC').toLowerCase();
 
 /** Portable relative paths only: no traversal, runtime state, Windows aliases or ADS. */
 export function artifactPath(value) {
@@ -99,6 +100,11 @@ async function loadPublication(publication) {
   return manifest;
 }
 
+function requireDistinctPaths(files) {
+  const keys = new Set(files.map(entry => portablePathKey(entry.path)));
+  if (keys.size !== files.length) throw fail('Artifact paths collide on case-insensitive or normalization-insensitive filesystems');
+}
+
 /** Publish an operation-bound snapshot before exposing a completed dependency. */
 export async function publishArtifacts(workspace, { ticketId, operationId, exports }) {
   exports = validateExports(exports);
@@ -119,6 +125,7 @@ export async function publishArtifacts(workspace, { ticketId, operationId, expor
     for (const { name } of exports) {
       const files = [];
       await collect(destination, `files/${name}`, budget, files);
+      requireDistinctPaths(files);
       artifacts.push({ name, files });
     }
     if (JSON.stringify(artifacts) !== JSON.stringify(manifest.artifacts)) throw fail('Artifact manifest does not match the published files');
@@ -131,8 +138,7 @@ export async function publishArtifacts(workspace, { ticketId, operationId, expor
     for (const spec of exports) {
       const files = [];
       await collect(workspace, spec.path, budget, files, { retainBytes: true });
-      const names = files.map(entry => entry.path.toLowerCase());
-      if (new Set(names).size !== names.length) throw fail('Artifact paths collide on case-insensitive filesystems');
+      requireDistinctPaths(files);
       for (const entry of files) {
         const target = path.join(stage, 'files', spec.name, entry.path);
         if (entry.kind === 'directory') await mkdir(target, { recursive: true });
@@ -188,7 +194,7 @@ async function installImport(temp, target) {
   }
 }
 
-async function checkExistingCase(target, directoryNames) {
+async function checkExistingName(target, directoryNames, stat) {
   const directory = path.dirname(target);
   let names = directoryNames.get(directory);
   if (!names) {
@@ -198,14 +204,16 @@ async function checkExistingCase(target, directoryNames) {
     });
     names = new Map();
     for (const name of entries) {
-      const key = name.toLowerCase();
+      const key = portablePathKey(name);
       names.set(key, names.has(key) ? null : name);
     }
     directoryNames.set(directory, names);
   }
   const requested = path.basename(target);
-  const existing = names.get(requested.toLowerCase());
-  if (existing !== undefined && existing !== requested) throw fail(`Import path case conflicts with an existing entry: ${target}`);
+  const existing = names.get(portablePathKey(requested));
+  if (existing === undefined || existing === requested) return;
+  if (existing !== null && stat && existing.normalize('NFC') === requested.normalize('NFC')) return;
+  throw fail(`Import path case or Unicode spelling conflicts with an existing entry: ${target}`);
 }
 
 /** Verified copy-on-input. Never overwrite differing files or modify the producer workspace. */
@@ -223,7 +231,7 @@ export async function materializeImports(workspace, sources) {
     if (!artifact) throw fail(`Unknown published artifact: ${source.artifact}`);
     for (const entry of artifact.files) {
       const relative = artifactPath(source.to + (entry.path ? '/' + entry.path : ''));
-      const key = relative.toLowerCase(); // portable collision semantics, even on case-sensitive systems
+      const key = portablePathKey(relative);
       const previous = plan.get(key);
       if (previous && (previous.kind !== entry.kind || previous.sha256 !== entry.sha256 || previous.relative !== relative)) throw fail(`Conflicting imports: ${relative}`);
       if (++budget.entries > maxFiles || (budget.bytes += entry.size ?? 0) > maxBytes) throw fail('Import size limit exceeded');
@@ -240,7 +248,7 @@ export async function materializeImports(workspace, sources) {
     const parts = entry.relative.split('/');
     for (let count = 1; count < parts.length; count++) {
       const ancestor = parts.slice(0, count).join('/');
-      const key = ancestor.toLowerCase();
+      const key = portablePathKey(ancestor);
       const planned = plan.get(key);
       if (planned?.kind === 'file') throw fail(`Import parent is a file: ${ancestor}`);
       const previous = parentPaths.get(key) ?? planned?.relative;
@@ -248,12 +256,12 @@ export async function materializeImports(workspace, sources) {
       if (parentPaths.has(key)) continue;
       parentPaths.set(key, ancestor);
       const parent = await safeTarget(workspace, ancestor);
-      await checkExistingCase(parent, directoryNames);
       const stat = await info(parent);
+      await checkExistingName(parent, directoryNames, stat);
       if (stat && !stat.isDirectory()) throw fail(`Import parent is not a directory: ${ancestor}`);
     }
-    const { target } = await importTarget(workspace, entry);
-    await checkExistingCase(target, directoryNames);
+    const { target, existing } = await importTarget(workspace, entry);
+    await checkExistingName(target, directoryNames, existing);
     if (entry.kind === 'file' && hash(entry.bytes) !== entry.sha256) throw fail('Artifact changed while reading');
   }
   for (const entry of plan.values()) {

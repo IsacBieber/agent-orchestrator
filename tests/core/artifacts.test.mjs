@@ -79,15 +79,16 @@ test('destination conflicts and overlapping file-directory imports never clobber
   await assert.rejects(readFile(path.join(consumer, 'new-file')), { code: 'ENOENT' });
 });
 
-test('imports reject different case spellings of the same parent directory before writing', async t => {
+test('imports reject case and canonically equivalent Unicode conflicts before writing', async t => {
   const { producer, consumer, spec } = await setup(t);
   const publication = await publishArtifacts(producer, { ...spec, exports: [{ name: 'single', path: 'out/report.txt' }] });
-  await assert.rejects(materializeImports(consumer, [
-    { from: 'producer', artifact: 'single', to: 'inputs/Results/first.txt', publication },
-    { from: 'producer', artifact: 'single', to: 'inputs/results/second.txt', publication },
-  ]), /Conflicting import directories/);
-  await assert.rejects(readFile(path.join(consumer, 'inputs/Results/first.txt')), { code: 'ENOENT' });
-  await assert.rejects(readFile(path.join(consumer, 'inputs/results/second.txt')), { code: 'ENOENT' });
+  for (const [first, second] of [['Results', 'results'], ['Café', 'Cafe\u0301']]) {
+    await assert.rejects(materializeImports(consumer, [
+      { from: 'producer', artifact: 'single', to: `inputs/${first}/first.txt`, publication },
+      { from: 'producer', artifact: 'single', to: `inputs/${second}/second.txt`, publication },
+    ]), /Conflicting import directories/);
+    await assert.rejects(readdir(path.join(consumer, 'inputs')), { code: 'ENOENT' });
+  }
 });
 
 test('imports reject casing aliases of existing consumer directories and files', async t => {
