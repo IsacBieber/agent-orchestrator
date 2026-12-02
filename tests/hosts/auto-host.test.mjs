@@ -143,7 +143,7 @@ test('local tools, discovery and shutdown stay on loopback when Node enables an 
 test('a client waits for a known starting scheduler without launching a second worker', async t => {
   const { options, settings } = await setup(t);
   const instanceId = 'starting-test-scheduler';
-  const healthChecked = Promise.withResolvers();
+  let healthChecked = Promise.withResolvers();
   let ready = false;
   let calls = 0;
   const server = http.createServer((request, response) => {
@@ -158,6 +158,7 @@ test('a client waits for a known starting scheduler without launching a second w
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const host = await createAutoHost(options);
+  const observer = await createAutoHost(options);
   try {
     await writeDescriptor(settings.file, { version: 1, status: 'ready', instanceId,
       url: `http://127.0.0.1:${server.address().port}`, token: 'local-fixture', hashes: settings.hashes });
@@ -171,14 +172,28 @@ test('a client waits for a known starting scheduler without launching a second w
     const reason = new Error('caller canceled');
     controller.abort(reason);
     assert.equal(await Promise.race([canceled, delay(750, 'still waiting for startup', { ref: false })]), reason);
+    const closing = host.close();
     ready = true;
     assert.deepEqual(await continuingResult, { ready: true });
+    await closing;
+    assert.equal(calls, 1);
+
+    ready = false;
+    healthChecked = Promise.withResolvers();
+    const observation = new AbortController();
+    const waited = observer.call('orch_wait_dispatch', {}, { signal: observation.signal }).catch(error => error);
+    await healthChecked.promise;
+    observation.abort(reason);
+    assert.equal(await waited, reason);
+    const observerClosed = observer.close().then(() => 'closed');
+    assert.equal(await Promise.race([observerClosed, delay(750, 'still discovering', { ref: false })]), 'closed');
     assert.equal(calls, 1);
   } finally {
     ready = true;
     t.mock.restoreAll();
     syncBuiltinESMExports();
     await host.close();
+    await observer.close();
     await removeDescriptor(settings.file, instanceId);
     await new Promise(resolve => server.close(resolve));
   }
