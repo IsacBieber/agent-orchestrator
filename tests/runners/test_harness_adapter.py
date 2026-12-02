@@ -476,11 +476,71 @@ adapter(json.load(sys.stdin)).invoke('decide')
         release = self.workspace / "5_release/release_001"
         self.assertTrue((release / "meta.md").is_file())
         self.assertEqual(self.snapshot(self.token), waiting["output"])
+        raw = self.workspace / "1_input/raw.md"
+        original = raw.read_bytes()
+        ledger_path = self.workspace / ".agent-orchestrator/harness-2.2.2/state.json"
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        raw_key = str(Path("1_input/raw.md"))
+        self.assertNotIn(raw_key, ledger["pending"]["consume"]["files"])
+        ledger["pending"]["consume"]["files"][raw_key] = original.decode("utf-8")  # Older pending approval.
+        ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+        edited = original.replace("实现中文交付".encode("utf-8"), b"edited while approval was interrupted")
+        raw.write_bytes(edited)
+        self.assertIn("Raw input changed since the gate", self.run_request("decide", request, succeeds=False))
+        self.assertEqual(raw.read_bytes(), edited)
+        self.assertFalse(release.exists())
+        raw.write_bytes(original)
         recovered = self.run_request("decide", request)
         self.assertEqual(recovered["output"]["release"], "5_release/release_001")
         self.assertEqual(self.run_request("decide", request), recovered)
         self.assertEqual([item.name for item in release.parent.iterdir()], ["release_001"])
         self.assertEqual(len(list((self.workspace / "4_review/history").iterdir())), 1)
+
+    def test_approval_remains_recoverable_when_its_release_rollback_fails(self):
+        self.start()
+        waiting = self.until_approval()
+        request = {"ticketId": "ticket", "operationId": "locked-release", "workspace": str(self.workspace),
+                   "opaqueToken": self.token, "mandate": None, "decision": {"action": "approve"}}
+        inject_rollback_failure = """
+import os
+from pathlib import Path
+import runpy
+import shutil
+import sys
+
+replace = os.replace
+rmtree = shutil.rmtree
+
+def fail_after_publish(source, target):
+    result = replace(source, target)
+    if Path(source).name == 'release_001.tmp':
+        raise OSError('simulated error after publishing the release')
+    return result
+
+def reject_release_removal(path, *args, **kwargs):
+    if Path(path).name == 'release_001':
+        raise PermissionError('simulated lock during rollback')
+    return rmtree(path, *args, **kwargs)
+
+os.replace = fail_after_publish
+shutil.rmtree = reject_release_removal
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", inject_rollback_failure, str(self.script), "decide"],
+            cwd=self.workspace, input=json.dumps(request, ensure_ascii=False), encoding="utf-8",
+            capture_output=True, timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 75, proc.stderr)
+        self.assertTrue(proc.stderr.startswith("ORCH_RUNNER_RESULT_UNKNOWN:"))
+        self.assertIn("simulated lock during rollback", proc.stderr)
+        release = self.workspace / "5_release/release_001"
+        self.assertTrue(release.is_dir())
+        self.assertEqual(self.snapshot(self.token), waiting["output"])
+        recovered = self.run_request("decide", request)
+        self.assertEqual(recovered["output"]["release"], "5_release/release_001")
+        self.assertEqual([item.name for item in release.parent.iterdir()], ["release_001"])
 
 
 if __name__ == "__main__":

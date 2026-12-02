@@ -649,6 +649,7 @@ class Adapter:
 
     def check_candidate(self, folder, state):
         self.check_frozen(folder, state)
+        self.check_local_paths("Harness input path", RAW, PROCESSED)
         requirements(read(folder / "input.md"))
         status = self.harness.status()
         raw_prefix = field(read(folder / "gate.md"), "raw_prefix_sha")
@@ -700,8 +701,9 @@ class Adapter:
         require(field(draft, "review_id") == rid and field(draft, "决策") == "PENDING",
                 "Native decision is not pending for this review")
         require(not os.path.lexists(self.root / history), "Review already archived")
+        files = (REVIEW, DECISION) if release else (RAW, REVIEW, DECISION)
         plan = {
-            "files": {str(file): (self.root / file).read_bytes().decode("utf-8") for file in (RAW, REVIEW, DECISION)},
+            "files": {str(file): (self.root / file).read_bytes().decode("utf-8") for file in files},
             "dirs": [history.as_posix()],
         }
         if release:
@@ -717,22 +719,29 @@ class Adapter:
 
     def restore_consume(self):
         plan = self.pending["consume"]
-        self.check_local_paths("Native transaction path", *plan["files"], *plan["dirs"])
-        append = self.pending.get("inputAppend")
-        if append is not None:
-            try:
-                raw_sha = digest(self.root / RAW)
-            except FileNotFoundError:
-                raw_sha = None
-            require(raw_sha in (append["beforeSha"], append["afterSha"]),
-                    "Raw input changed during message append", exception=UnconfirmedOperation)
-        for name in plan["dirs"]:
-            path = self.root / name
-            require(path.resolve().is_relative_to(self.root), "Native transaction path escaped workspace")
-            if path.exists():
-                shutil.rmtree(path)
-        for name, content in plan["files"].items():
-            write(self.root / name, content)
+        files = plan["files"].copy()
+        if any(Path(name).parent == RELEASES for name in plan["dirs"]):
+            # Older approval journals included raw.md even though approval only reads it.
+            files.pop(str(RAW), None)
+        try:
+            self.check_local_paths("Native transaction path", *files, *plan["dirs"])
+            append = self.pending.get("inputAppend")
+            if append is not None:
+                try:
+                    raw_sha = digest(self.root / RAW)
+                except FileNotFoundError:
+                    raw_sha = None
+                require(raw_sha in (append["beforeSha"], append["afterSha"]),
+                        "Raw input changed during message append", exception=UnconfirmedOperation)
+            for name in plan["dirs"]:
+                path = self.root / name
+                require(path.resolve().is_relative_to(self.root), "Native transaction path escaped workspace")
+                if path.exists():
+                    shutil.rmtree(path)
+            for name, content in files.items():
+                write(self.root / name, content)
+        except (OSError, ValueError) as error:
+            raise UnconfirmedOperation(f"Cannot restore the pending Harness review: {error}") from error
 
     def verify_release(self, result, state):
         release = result.get("release")
