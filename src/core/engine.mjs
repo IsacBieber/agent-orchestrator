@@ -188,9 +188,13 @@ function promote(state, source, message, prompt = message.prompt) {
   return ticket;
 }
 
+function canPromoteFollowup(message) {
+  return !message.dispatchFollowup && !message.targetPinned;
+}
+
 function promoteQueuedFollowups(state, source, replacements = new Map()) {
   for (const message of source.followups.splice(0)) {
-    if (message.dispatchFollowup) {
+    if (!canPromoteFollowup(message)) {
       source.heldInputs ??= { followups: [] };
       source.heldInputs.followups.push(message);
       settleDispatchFollowup(state, message, 'held');
@@ -381,13 +385,15 @@ export class OrchestratorEngine {
       const targetId = ticketId ?? (key === undefined ? undefined : lookup(state.subscriptions, key)?.ticketId);
       const target = targetId === undefined ? undefined : lookup(state.tickets, targetId);
       if (ticketId !== undefined && !target) throw new Error(`Unknown ticket: ${ticketId}`);
-      if ((mode === 'followup' || ticketId !== undefined) && (!target || target.cancelRequest || closedToFollowups.has(target.status))) {
+      const targetPinned = mode === 'followup' || ticketId !== undefined;
+      if (targetPinned && (!target || target.cancelRequest || closedToFollowups.has(target.status))) {
         throw new Error('Followup requires an existing ticket open to followups');
       }
       const input = this.#taskInput(message, mode === 'new' ? {} : target);
       let result;
       if (mode !== 'new' && target && !target.cancelRequest && !closedToFollowups.has(target.status)) {
-        target.followups.push({ ...input, subscriptionKey: key });
+        target.followups.push({ ...input, subscriptionKey: key, ...(targetPinned ? { targetPinned } : {}) });
+        if (targetPinned) state.version = Math.max(state.version, 5);
         target.updatedAt = new Date().toISOString();
         if (key !== undefined) bindSubscription(state, key, target.id);
         result = { kind: 'followup', ticketId: target.id };
@@ -802,7 +808,7 @@ export class OrchestratorEngine {
             ticket.error = `Operation budget exhausted (${limit}); submit a new task with an appropriate budget`;
             ticket.updatedAt = new Date().toISOString();
             addNotice(state, ticket.id, { code: 'OPERATION_LIMIT', message: ticket.error, quiet: false });
-            if (ticket.activeFollowup?.dispatchFollowup) {
+            if (ticket.activeFollowup && !canPromoteFollowup(ticket.activeFollowup)) {
               settleDispatchFollowup(state, ticket.activeFollowup, 'blocked');
               ticket.heldInputs ??= { followups: [] };
               ticket.heldInputs.activeFollowup = ticket.activeFollowup;
@@ -816,7 +822,7 @@ export class OrchestratorEngine {
           if (kind === 'role') {
             operation.roleRoute = this.#planRole(ticket);
             operation.replaySafe = Boolean(operation.roleRoute.model && this.#roleReplaySafe(operation.roleRoute.model) === true);
-            state.version = 4;
+            state.version = Math.max(state.version, 4);
           }
           if (kind === 'followup') {
             ticket.activeFollowup = ticket.followups.shift();
@@ -869,7 +875,7 @@ export class OrchestratorEngine {
   #holdUncertainRole(state, ticket, message) {
     const { operation, roleRequest } = ticket;
     const now = new Date().toISOString();
-    state.version = 4;
+    state.version = Math.max(state.version, 4);
     ticket.uncertainRole = { recoveryId: randomUUID(), operationId: operation.id, role: roleRequest.role,
       ...(operation.roleRoute?.model ? { model: operation.roleRoute.model } : {}), detectedAt: now, message };
     ticket.status = 'operation_unknown';
@@ -1038,11 +1044,14 @@ export class OrchestratorEngine {
     const replacements = new Map();
     if (result.status === 'handback') {
       ticket.handback = result.handback;
-      if (ticket.activeFollowup && !ticket.activeFollowup.dispatchFollowup) {
-        const message = ticket.activeFollowup;
+      const message = ticket.activeFollowup;
+      if (message && canPromoteFollowup(message)) {
         const promoted = promote(state, ticket, message, result.handback.prompt ?? message.prompt);
         ticket.handback = { ...result.handback, promotedTicketId: promoted.id };
         replacements.set(message.subscriptionKey, promoted);
+      } else if (message?.targetPinned) {
+        ticket.heldInputs ??= { followups: [] };
+        ticket.heldInputs.activeFollowup = message;
       }
     }
     delete ticket.activeFollowup;

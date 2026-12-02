@@ -731,6 +731,28 @@ test('explicit message intent separates tasks in one conversation and targets ol
   assert.equal((await engine.getTicket(second.ticketId)).output, 'second');
 });
 
+test('explicitly routed followups stay on their original tickets after a failure or handback', async t => {
+  const { engine, store, config } = await setup(t);
+  const failing = await engine.submitTask(task('fail'));
+  const returning = await engine.submitTask({ ...task('returning'), subscriptionKey: 'return-chat' });
+  const pinned = { prompt: 'extra for failing ticket', ticketId: failing.id, messageId: 'pinned' };
+  const receipt = await engine.routeMessage(pinned);
+  await engine.routeMessage({ prompt: 'send back', mode: 'followup', subscriptionKey: 'return-chat' });
+  await engine.routeMessage({ prompt: 'extra for returning ticket', ticketId: returning.id });
+
+  const reopened = new OrchestratorEngine(config);
+  await reopened.waitForIdle();
+  assert.deepEqual(await reopened.routeMessage(pinned), receipt);
+  const state = await store.read();
+  assert.equal(Object.keys(state.tickets).length, 2);
+  assert.deepEqual(state.tickets[failing.id].heldInputs.followups.map(message => message.prompt), ['extra for failing ticket']);
+  assert.equal(state.tickets[returning.id].status, 'handback');
+  assert.equal(state.tickets[returning.id].heldInputs.activeFollowup.prompt, 'send back');
+  assert.deepEqual(state.tickets[returning.id].heldInputs.followups.map(message => message.prompt), ['extra for returning ticket']);
+  assert.equal(state.subscriptions['return-chat'].ticketId, returning.id);
+  assert.equal(state.version, 5);
+});
+
 test('message receipts deduplicate concurrent retries and survive restarts and subscription rebinding', async t => {
   const { engine, store, config } = await setup(t);
   const message = { ...task('original'), subscriptionKey: '__proto__', messageId: '__proto__', mode: 'new' };
@@ -859,10 +881,10 @@ test('persisted operation replay does not spend another budget slot', async t =>
 });
 
 
-test('budget-blocked queued followups are promoted and drained without an extra manual pump', async t => {
+test('budget-blocked automatic followups are promoted and drained without an extra manual pump', async t => {
   const { engine, store } = await setup(t, { maxOperations: 1 });
   const ticket = await engine.submitTask({ ...task('review-flow'), subscriptionKey: 'budget-followup' });
-  await engine.routeMessage({ ticketId: ticket.id, subscriptionKey: 'budget-followup', prompt: 'independent followup' });
+  await engine.routeMessage({ subscriptionKey: 'budget-followup', prompt: 'independent followup' });
   await engine.waitForIdle();
   const state = await store.read();
   const promotedId = state.subscriptions['budget-followup'].ticketId;
@@ -881,7 +903,7 @@ test('scheduler pauses persist across reopen, hold followups, and do not spend o
   await engine.routeMessage({ ticketId: a.id, prompt: 'held followup' });
   const reopened = new OrchestratorEngine(config);
   await reopened.waitForIdle();
-  assert.equal((await store.read()).version, 2);
+  assert.equal((await store.read()).version, 5);
   assert.equal((await reopened.getTicket(a.id)).pause.reason, '先停 A');
   assert.equal((await calls(a.id)).length, 0);
   assert.equal((await reopened.getTicket(a.id)).operationCount ?? 0, 0);
