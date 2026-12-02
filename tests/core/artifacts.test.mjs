@@ -133,3 +133,29 @@ test('oversized exports fail before loading the entire file', async t => {
   finally { await file.close(); }
   await assert.rejects(publishArtifacts(producer, { ...spec, exports: [{ name: 'large', path: 'large.bin' }] }), /byte limit/);
 });
+
+test('a growing export is rejected without an unbounded read', async t => {
+  const { producer, spec } = await setup(t);
+  const target = path.join(producer, 'out', 'report.txt');
+  const lstat = fs.lstat;
+  const readFile = fs.readFile;
+  let measurements = 0;
+  let wholeFileReads = 0;
+  t.mock.method(fs, 'lstat', async (file, ...args) => {
+    const found = await lstat(file, ...args);
+    if (file === target && ++measurements === 2) await fs.appendFile(target, ' additional bytes');
+    return found;
+  });
+  t.mock.method(fs, 'readFile', (file, ...args) => {
+    if (file === target) wholeFileReads++;
+    return readFile(file, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(publishArtifacts(producer, { ...spec, exports: [{ name: 'report', path: 'out/report.txt' }] }), /changed during publication/);
+    assert.equal(wholeFileReads, 0);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});

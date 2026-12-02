@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { copyFile, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -52,6 +52,27 @@ async function safeTarget(root, relative) {
   return current;
 }
 
+async function readSizedFile(file, size, changed) {
+  if (!Number.isSafeInteger(size) || size < 0 || size > maxBytes) throw fail(changed);
+  const handle = await open(file, 'r');
+  try {
+    const entry = await handle.stat();
+    if (!entry.isFile() || entry.size !== size) throw fail(changed);
+    // Read at most the expected size plus one byte so growth cannot bypass the byte budget.
+    const bytes = Buffer.allocUnsafe(size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    if (offset !== size) throw fail(changed);
+    return bytes.subarray(0, size);
+  } finally {
+    await handle.close();
+  }
+}
+
 async function collect(root, relative, budget, files, prefix = '') {
   const file = await safeTarget(root, relative);
   const entry = await lstat(file);
@@ -65,8 +86,7 @@ async function collect(root, relative, budget, files, prefix = '') {
     }
   } else if (entry.isFile()) {
     if ((budget.bytes += entry.size) > maxBytes) throw fail('Artifact byte limit exceeded');
-    const bytes = await readFile(file);
-    if (bytes.length !== entry.size) throw fail('Artifact changed during publication');
+    const bytes = await readSizedFile(file, entry.size, 'Artifact changed during publication');
     files.push({ path: prefix, kind: 'file', size: bytes.length, sha256: hash(bytes), bytes });
   } else throw fail(`Unsupported artifact entry: ${relative}`);
 }
@@ -131,7 +151,10 @@ async function verifyPublication(publication) {
       const target = await safeTarget(publication.path, `files/${artifact.name}${entry.path ? '/' + entry.path : ''}`);
       const stat = await lstat(target);
       if (entry.kind === 'directory' ? !stat.isDirectory() : !stat.isFile()) throw fail('Artifact entry kind mismatch');
-      if (entry.kind === 'file' && (stat.size !== entry.size || hash(await readFile(target)) !== entry.sha256)) throw fail('Artifact content hash mismatch');
+      if (entry.kind === 'file' && (stat.size !== entry.size ||
+          hash(await readSizedFile(target, entry.size, 'Artifact content hash mismatch')) !== entry.sha256)) {
+        throw fail('Artifact content hash mismatch');
+      }
     }
   }
   return manifest;
@@ -140,9 +163,10 @@ async function verifyPublication(publication) {
 async function importTarget(workspace, entry) {
   const target = await safeTarget(workspace, entry.relative);
   const existing = await info(target);
+  const changed = `Import would overwrite existing content: ${entry.relative}`;
   if (existing && (entry.kind === 'directory' ? !existing.isDirectory() :
-    !existing.isFile() || existing.size !== entry.size || hash(await readFile(target)) !== entry.sha256)) {
-    throw fail(`Import would overwrite existing content: ${entry.relative}`);
+    !existing.isFile() || existing.size !== entry.size || hash(await readSizedFile(target, entry.size, changed)) !== entry.sha256)) {
+    throw fail(changed);
   }
   return { target, existing };
 }
@@ -176,7 +200,8 @@ export async function materializeImports(workspace, sources) {
       if (previous && (previous.kind !== entry.kind || previous.sha256 !== entry.sha256 || previous.relative !== relative)) throw fail(`Conflicting imports: ${relative}`);
       if (++budget.entries > maxFiles || (budget.bytes += entry.size ?? 0) > maxBytes) throw fail('Import size limit exceeded');
       const src = await safeTarget(source.publication.path, `files/${source.artifact}${entry.path ? '/' + entry.path : ''}`);
-      plan.set(key, { ...entry, relative, bytes: entry.kind === 'file' ? await readFile(src) : null });
+      const bytes = entry.kind === 'file' ? await readSizedFile(src, entry.size, 'Artifact changed while reading') : null;
+      plan.set(key, { ...entry, relative, bytes });
     }
     inputs.push({ from: source.from, artifact: source.artifact, path: path.join(workspace, source.to), publication: source.publication });
   }
