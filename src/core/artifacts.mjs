@@ -167,8 +167,7 @@ export async function publishArtifacts(workspace, { ticketId, operationId, expor
   } finally { await rm(stage, { force: true, recursive: true }); }
 }
 
-async function verifyPublication(publication) {
-  const manifest = await loadPublication(publication);
+async function verifyPublication(publication, manifest, selectedBytes) {
   for (const artifact of manifest.artifacts) {
     artifactName(artifact.name);
     for (const entry of artifact.files) {
@@ -176,13 +175,15 @@ async function verifyPublication(publication) {
       const target = await safeTarget(publication.path, `files/${artifact.name}${entry.path ? '/' + entry.path : ''}`);
       const stat = await lstat(target);
       if (entry.kind === 'directory' ? !stat.isDirectory() : !stat.isFile()) throw fail('Artifact entry kind mismatch');
-      if (entry.kind === 'file' && (stat.size !== entry.size ||
-          hash(await readSizedFile(target, entry.size, 'Artifact content hash mismatch')) !== entry.sha256)) {
-        throw fail('Artifact content hash mismatch');
+      if (entry.kind === 'file') {
+        const mismatch = 'Artifact content hash mismatch';
+        if (stat.size !== entry.size) throw fail(mismatch);
+        const bytes = await readSizedFile(target, entry.size, mismatch);
+        if (hash(bytes) !== entry.sha256) throw fail(mismatch);
+        if (selectedBytes.has(entry)) selectedBytes.set(entry, bytes);
       }
     }
   }
-  return manifest;
 }
 
 async function importTarget(workspace, entry) {
@@ -231,13 +232,15 @@ async function checkExistingName(target, directoryNames, stat) {
 export async function materializeImports(workspace, sources) {
   const plan = new Map();
   const inputs = [];
-  const verified = new Map();
+  const publications = new Map();
   const budget = { entries: 0, bytes: 0 };
   for (const source of sources) {
     if (!source.publication) throw fail(`Dependency ${source.from} has no published artifacts`);
     const identity = JSON.stringify(source.publication);
-    if (!verified.has(identity)) verified.set(identity, await verifyPublication(source.publication));
-    const manifest = verified.get(identity);
+    if (!publications.has(identity)) {
+      publications.set(identity, { publication: source.publication, manifest: await loadPublication(source.publication) });
+    }
+    const { manifest } = publications.get(identity);
     const artifact = manifest.artifacts.find(item => item.name === source.artifact);
     if (!artifact) throw fail(`Unknown published artifact: ${source.artifact}`);
     for (const entry of artifact.files) {
@@ -246,11 +249,17 @@ export async function materializeImports(workspace, sources) {
       const previous = plan.get(key);
       if (previous && (previous.kind !== entry.kind || previous.sha256 !== entry.sha256 || previous.relative !== relative)) throw fail(`Conflicting imports: ${relative}`);
       if (++budget.entries > maxFiles || (budget.bytes += entry.size ?? 0) > maxBytes) throw fail('Import size limit exceeded');
-      const src = await safeTarget(source.publication.path, `files/${source.artifact}${entry.path ? '/' + entry.path : ''}`);
-      const bytes = entry.kind === 'file' ? await readSizedFile(src, entry.size, 'Artifact changed while reading') : null;
-      plan.set(key, { ...entry, relative, bytes });
+      plan.set(key, { ...entry, relative, sourceEntry: entry });
     }
     inputs.push({ from: source.from, artifact: source.artifact, path: path.join(workspace, source.to), publication: source.publication });
+  }
+  // Retain only the byte-budgeted selection, and verify every file in each publication.
+  const selectedBytes = new Map();
+  for (const entry of plan.values()) {
+    if (entry.kind === 'file') selectedBytes.set(entry.sourceEntry, null);
+  }
+  for (const { publication, manifest } of publications.values()) {
+    await verifyPublication(publication, manifest, selectedBytes);
   }
   // Complete preflight before writing any imported file.
   const parentPaths = new Map();
@@ -273,7 +282,6 @@ export async function materializeImports(workspace, sources) {
     }
     const { target, existing } = await importTarget(workspace, entry);
     await checkExistingName(target, directoryNames, existing);
-    if (entry.kind === 'file' && hash(entry.bytes) !== entry.sha256) throw fail('Artifact changed while reading');
   }
   for (const entry of plan.values()) {
     const { target, existing } = await importTarget(workspace, entry);
@@ -282,7 +290,7 @@ export async function materializeImports(workspace, sources) {
       await mkdir(path.dirname(target), { recursive: true });
       const temp = path.join(path.dirname(target), `.input-${randomUUID()}.tmp`);
       try {
-        await writeFile(temp, entry.bytes, { flag: 'wx' });
+        await writeFile(temp, selectedBytes.get(entry.sourceEntry), { flag: 'wx' });
         try { await installImport(temp, target); }
         catch (error) {
           if (error.code !== 'EEXIST' || !(await importTarget(workspace, entry)).existing) throw error;

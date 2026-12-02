@@ -46,6 +46,36 @@ test('publication snapshots are stable on replay and consumer copies do not muta
   await assert.rejects(materializeImports(consumer, source(publication)), /overwrite/);
 });
 
+test('import copies verified bytes without rereading a published file for each destination', async t => {
+  const { producer, consumer, spec } = await setup(t);
+  const extra = { name: 'other', path: 'other.txt' };
+  await writeFile(path.join(producer, extra.path), 'also published');
+  const publication = await publishArtifacts(producer, { ...spec, exports: [...spec.exports, extra] });
+  const report = path.join(publication.path, 'files/report/report.txt');
+  const other = path.join(publication.path, 'files/other');
+  const reads = new Map();
+  const originalOpen = fs.open;
+  t.mock.method(fs, 'open', (target, ...args) => {
+    if (target === report || target === other) reads.set(target, (reads.get(target) ?? 0) + 1);
+    return originalOpen(target, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const [first] = source(publication);
+    await materializeImports(consumer, [first, { ...first, to: 'also/report' }]);
+    assert.deepEqual([reads.get(report), reads.get(other)], [1, 1]);
+    assert.equal(await readFile(path.join(consumer, first.to, 'report.txt'), 'utf8'), 'original 结果');
+    assert.equal(await readFile(path.join(consumer, 'also/report/report.txt'), 'utf8'), 'original 结果');
+
+    await writeFile(other, 'wrong');
+    await assert.rejects(materializeImports(consumer, [{ ...first, to: 'third/report' }]), /hash mismatch/);
+    await assert.rejects(readFile(path.join(consumer, 'third/report/report.txt')), { code: 'ENOENT' });
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 test('directory workspaces and publications support deep Windows paths', async t => {
   const { root, producer, consumer, spec } = await setup(t);
   const workspaceBase = path.join(root, 'a'.repeat(110), 'b'.repeat(110));
