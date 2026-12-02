@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { replaceFile } from './atomic-file.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const maxFiles = 1000;
@@ -182,7 +183,7 @@ export async function publishArtifacts(workspace, { ticketId, operationId, expor
     const sha256 = fingerprint(bytes);
     await writeFile(path.join(stage, 'manifest.json'), bytes, { flag: 'wx' });
     await prepare?.(sha256);
-    await rename(stage, destination);
+    await replaceFile(stage, destination);
     return { path: destination, sha256, ticketId, operationId };
   } finally { await rm(stage, { force: true, recursive: true }); }
 }

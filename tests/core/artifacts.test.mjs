@@ -46,6 +46,27 @@ test('publication snapshots are stable on replay and consumer copies do not muta
   await assert.rejects(materializeImports(consumer, source(publication)), /overwrite/);
 });
 
+test('Windows artifact publication retries a brief sharing conflict', { skip: process.platform !== 'win32' }, async t => {
+  const { producer, spec } = await setup(t);
+  const rename = fs.rename;
+  let attempts = 0;
+  t.mock.method(fs, 'rename', (source, target) => {
+    if (path.basename(target) === spec.operationId && ++attempts === 1) {
+      throw Object.assign(new Error('temporary sharing conflict'), { code: 'EPERM' });
+    }
+    return rename(source, target);
+  });
+  syncBuiltinESMExports();
+  try {
+    const publication = await publishArtifacts(producer, spec);
+    assert.equal(attempts, 2);
+    assert.equal(await readFile(path.join(publication.path, 'files/report/report.txt'), 'utf8'), 'original 结果');
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 test('overlapping exports in one publication use the same captured files and listings', async t => {
   const { producer, spec } = await setup(t);
   const file = path.join(producer, 'out', 'report.txt');
