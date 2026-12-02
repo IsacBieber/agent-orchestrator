@@ -413,7 +413,7 @@ test('an uncertain role holds dependents and allows only an explicit, version-bo
       entered();
       return firstResult;
     }
-    throw new Error('Executor exited after accepting the request');
+    return { result: [Infinity] };
   } });
   const { ticketIds } = await engine.dispatchMessage({ requestId: 'uncertain-role', runnerId: 'test-runner', tasks: [
     { id: 'effect', prompt: 'gate' },
@@ -454,6 +454,8 @@ test('an uncertain role holds dependents and allows only an explicit, version-bo
   await restarted.retryUncertainRole(retry);
   await restarted.waitForIdle();
   const second = await restarted.getTicket(held.id);
+  assert.equal(second.status, 'operation_unknown');
+  assert.match(second.uncertainRole.message, /number outside the supported range/);
   assert.notEqual(second.uncertainRole.recoveryId, recoveryId);
   assert.equal(second.uncertainRole.operationId, operationId);
   assert.equal(second.operationCount, held.operationCount);
@@ -464,6 +466,25 @@ test('an uncertain role holds dependents and allows only an explicit, version-bo
   assert.equal((await restarted.getTicket(held.id)).cancellation.settledAs, 'operation_unknown');
   assert.equal((await restarted.getTicket(ticketIds.dependent)).status, 'blocked');
   assert.deepEqual(calls, [operationId, operationId]);
+});
+
+test('embedded task and decision input rejects values that lose meaning in JSON', async t => {
+  const { engine, store, calls } = await setup(t);
+  const invalid = { amount: [Infinity] };
+  const rejected = /number outside the supported range/;
+  await assert.rejects(engine.submitTask({ ...task('standalone'), mandate: invalid }), rejected);
+  await assert.rejects(engine.routeMessage({ ...task('routed'), mandate: invalid }), rejected);
+  const goal = { runnerId: 'test-runner', mandate: invalid, tasks: [{ id: 'bad', prompt: 'invalid' }] };
+  await assert.rejects(engine.submitGoalDag(goal), rejected);
+  await assert.rejects(engine.dispatchMessage({ requestId: 'invalid-number', ...goal }), rejected);
+  assert.deepEqual((await store.read()).tickets, {});
+
+  const { id } = await engine.submitTask(task('pause'));
+  await engine.waitForIdle();
+  await assert.rejects(engine.submitDecision(id, invalid), rejected);
+  await engine.waitForIdle();
+  assert.equal((await engine.getTicket(id)).status, 'awaiting_human');
+  assert.deepEqual((await calls(id)).map(call => call.subcommand), ['start']);
 });
 
 async function until(predicate) {
@@ -480,6 +501,7 @@ test('registry discovers manifests and the SPI client reports subprocess and wir
   assert.deepEqual(registry.list().map(entry => entry.id), ['test-runner']);
   const client = registry.client('test-runner');
   assert.deepEqual(await client.probe(), { spiVersion: '1.0', cwd: runnerDir });
+  await assert.rejects(client.probe({ mode: Infinity }), /number outside the supported range/);
   await assert.rejects(client.probe({ mode: 'bad-json' }), /invalid JSON/);
   await assert.rejects(client.probe({ mode: 'bad-utf8' }), /invalid UTF-8/);
   await assert.rejects(client.probe({ mode: 'wrong-version' }), /invalid SPI response/);

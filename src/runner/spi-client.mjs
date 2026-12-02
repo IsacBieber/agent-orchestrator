@@ -1,7 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { execFile } from 'node:child_process';
 import { workspaceEnvironment } from '../core/git-environment.mjs';
-import { parseJson } from '../read-json.mjs';
+import { parseJson, stringifyJson } from '../read-json.mjs';
 import { ROLES } from '../routing/role-router.mjs';
 
 /** Supported SingleTaskRunner wire version. */
@@ -54,7 +54,7 @@ export class SpiRunnerClient {
 
   async #invoke(command, request) {
     if (!object(request)) throw new TypeError(`Runner ${command} request must be an object`);
-    const input = JSON.stringify(request) + '\n';
+    const input = stringifyJson(request) + '\n';
     const manifest = this.#manifest;
     const label = `Runner ${manifest.id} ${command}`;
     const output = await new Promise((resolve, reject) => {

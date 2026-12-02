@@ -6,13 +6,19 @@ export function decodeUtf8(content, source) {
   return content.toString('utf8');
 }
 
+function finiteJsonNumber(_key, value) {
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    throw new SyntaxError('JSON contains a number outside the supported range');
+  }
+  return value;
+}
+
 export function parseJson(content) {
-  return JSON.parse(content, (_key, value) => {
-    if (typeof value === 'number' && !Number.isFinite(value)) {
-      throw new SyntaxError('JSON contains a number outside the supported range');
-    }
-    return value;
-  });
+  return JSON.parse(content, finiteJsonNumber);
+}
+
+export function stringifyJson(value) {
+  return JSON.stringify(value, finiteJsonNumber);
 }
 
 export async function readUtf8Json(file) {

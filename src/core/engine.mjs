@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
+import { stringifyJson } from '../read-json.mjs';
 import { artifactName, artifactPath, validateExports, publishArtifacts, materializeImports } from './artifacts.mjs';
 
 const terminal = new Set(['completed', 'failed', 'handback', 'blocked', 'cancelled']);
@@ -331,7 +332,8 @@ export class OrchestratorEngine {
   async submitTask(task) {
     if (task?.integrate !== undefined) throw new TypeError('Commit integration is only supported in goal DAG tasks');
     if (task?.imports !== undefined) throw new TypeError('Imports are only supported in goal DAG tasks');
-    const input = this.#taskInput(task);
+    requireObject(task, 'Task input');
+    const input = this.#taskInput(JSON.parse(stringifyJson(task)));
     const key = task.subscriptionKey;
     if (key !== undefined) requireText(key, 'Subscription key');
     const ticket = await this.#store.update(state => {
@@ -345,7 +347,8 @@ export class OrchestratorEngine {
 
   /** Persist an entire goal and its DAG in one update. Dependency IDs are goal-local. */
   async submitGoalDag(goal) {
-    const ordered = this.#prepareGoal(goal);
+    requireObject(goal, 'Goal');
+    const ordered = this.#prepareGoal(JSON.parse(stringifyJson(goal)));
     const created = await this.#store.update(state => persistGoal(state, ordered));
     this.#kick();
     return created;
@@ -400,7 +403,7 @@ export class OrchestratorEngine {
     if (mode === 'new' && ticketId !== undefined) throw new TypeError('A new task cannot target a ticket');
     // Include the exact caller input, not subscription defaults which can change after delivery.
     const receiptKey = JSON.stringify([key ?? null, messageId]);
-    const payload = JSON.parse(JSON.stringify({ ...message, mode }));
+    const payload = JSON.parse(stringifyJson({ ...message, mode }));
     const routed = await this.#store.update(state => {
       const receipt = messageId === undefined ? undefined : lookup(state.messageReceipts ?? {}, receiptKey);
       if (receipt) {
@@ -414,7 +417,7 @@ export class OrchestratorEngine {
       if (targetPinned && (!target || target.cancelRequest || closedToFollowups.has(target.status))) {
         throw new Error('Followup requires an existing ticket open to followups');
       }
-      const input = this.#taskInput(message, mode === 'new' ? {} : target);
+      const input = this.#taskInput(payload, mode === 'new' ? {} : target);
       let result;
       if (mode !== 'new' && target && !target.cancelRequest && !closedToFollowups.has(target.status)) {
         target.followups.push({ ...input, subscriptionKey: key, ...(targetPinned ? { targetPinned } : {}) });
@@ -440,7 +443,7 @@ export class OrchestratorEngine {
   /** Commit the complete plan for one chat message, including its stable receipt. */
   async dispatchMessage(input) {
     requireObject(input, 'Dispatch');
-    const payload = JSON.parse(JSON.stringify(input));
+    const payload = JSON.parse(stringifyJson(input));
     const { requestId, tasks = [], followups = [] } = payload;
     requireText(requestId, 'Dispatch request ID');
     if (!Array.isArray(tasks) || !Array.isArray(followups) || !tasks.length && !followups.length) {
@@ -767,7 +770,7 @@ export class OrchestratorEngine {
   /** Persist one decision for a ticket paused for human input. */
   async submitDecision(ticketId, decision, { checkpointId } = {}) {
     requireObject(decision, 'Decision');
-    const payload = JSON.parse(JSON.stringify(decision));
+    const payload = JSON.parse(stringifyJson(decision));
     requireObject(payload, 'Decision');
     if (checkpointId !== undefined) requireText(checkpointId, 'Checkpoint ID');
     const updated = await this.#store.update(state => {
@@ -1058,7 +1061,7 @@ export class OrchestratorEngine {
       }
       try {
         const value = await this.#roleExecutor({ ...request, role, model, input });
-        const output = JSON.parse(JSON.stringify(value ?? null));
+        const output = JSON.parse(stringifyJson(value ?? null));
         return { status: 'running', roleResult: { role, model, output }, notices: warning ? [warning] : [] };
       } catch (error) {
         if (error?.code === 'ROLE_NOT_STARTED') throw error;

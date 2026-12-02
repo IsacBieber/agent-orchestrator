@@ -1,7 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
-import { parseJson } from '../src/read-json.mjs';
+import { parseJson, stringifyJson } from '../src/read-json.mjs';
 import { createHost } from './host-runtime.mjs';
 import { serviceSettings, writeDescriptor, removeDescriptor } from './service-discovery.mjs';
 import { createTools } from './tool-contract.mjs';
@@ -174,7 +174,7 @@ export function createRemoteHost({ url, token }) {
       const response = await fetch(new URL('/tools/call', endpoint), {
         method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ name, arguments: args }),
+        body: stringifyJson({ name, arguments: args }),
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error ?? `Service returned ${response.status}`);

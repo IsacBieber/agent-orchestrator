@@ -32,7 +32,7 @@ For each call, execute `command [...args] <subcommand>` as a new process. Argume
 
 Write one UTF-8 JSON object followed by a newline to stdin and close the stream. On success, the runner exits with code zero and writes exactly one UTF-8 JSON object to stdout. Send diagnostics to stderr. Nonzero exits, invalid UTF-8, malformed JSON, and invalid response shapes fail the call. The client defaults to a 60-second timeout and a 1 MiB limit per output stream. The host can override both through `timeoutMs` and `maxBuffer` (bytes). Reaching either limit forcibly terminates the direct runner process.
 
-The host rejects JSON wire numbers that overflow its finite number range. Use strings for opaque tokens whose numeric values require more range or precision than JavaScript numbers provide.
+The host rejects JSON wire numbers that overflow its finite number range. Embedded task and decision inputs and role results also reject non-finite numbers. Use strings for opaque tokens whose numeric values require more range or precision than JavaScript numbers provide.
 
 Except for `probe`, requests from the engine include these fields:
 

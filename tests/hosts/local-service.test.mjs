@@ -365,6 +365,12 @@ test('local service rejects tokens that cannot be sent in an authorization heade
   assert.throws(() => createRemoteHost({ url: 'http://127.0.0.1:1', token: invalid }), /invalid in an HTTP authorization header/);
 });
 
+test('remote JavaScript callers cannot send non-finite numbers as null', async () => {
+  const remote = createRemoteHost({ url: 'http://127.0.0.1:1', token });
+  await assert.rejects(remote.call('orch_submit_task', { prompt: 'invalid amount', mandate: { limit: Infinity } }),
+    /number outside the supported range/);
+});
+
 test('loopback API authenticates all calls, rejects browser origins and invalid requests', async t => {
   const config = await setup(t);
   const service = await startLocalService({ ...config, token });
