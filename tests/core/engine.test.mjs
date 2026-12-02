@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -467,6 +467,16 @@ test('registry discovers manifests and the SPI client reports subprocess and wir
   await assert.rejects(RunnerRegistry.discover(path.join(root, 'plugins')), /Duplicate runner ID/);
   await writeFile(anotherManifest, JSON.stringify({ ...manifest, spiVersion: '2.0' }));
   await assert.rejects(RunnerRegistry.discover(anotherManifest), /Invalid runner manifest/);
+});
+
+test('runner discovery loads one manifest when it is named through two directory spellings', async t => {
+  const { registry, root } = await setup(t);
+  const alias = path.join(root, 'PLUGINS', 'test runner', 'runner.manifest.json');
+  try { await realpath(alias); }
+  catch (error) { if (error.code === 'ENOENT') return t.skip('Temporary filesystem is case-sensitive'); throw error; }
+  const rediscovered = await RunnerRegistry.discover([path.join(root, 'plugins'), alias]);
+  assert.deepEqual(rediscovered.list(), registry.list());
+  assert.equal(rediscovered.binding('test-runner'), registry.binding('test-runner'));
 });
 
 test('submission and pump return while an actual runner process is still working', { timeout: 10_000 }, async t => {

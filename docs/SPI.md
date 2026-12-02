@@ -24,7 +24,7 @@ Each runner publishes a UTF-8 `runner.manifest.json` with the following fields.
 | `args` | Optional leading string arguments, defaulting to `[]`. Relative paths passed as arguments follow the child process's working directory. |
 | `cwd` | Optional working directory, absolute or relative to the manifest. Defaults to the manifest directory. |
 
-`RunnerRegistry.discover(locations)` accepts a directory, a manifest path, or an array of both. Discovery scans directories recursively without following nested symbolic links. Invalid manifests and duplicate runner IDs fail discovery. `registry.list()` lists manifests in discovery order and `registry.client(id, options)` creates a client. Discovery reads metadata and callers can use `probe` to check executable compatibility.
+`RunnerRegistry.discover(locations)` accepts a directory, a manifest path, or an array of both. Discovery scans directories recursively without following nested symbolic links. When multiple paths lead to the same manifest file, the first path determines how its relative fields resolve. Invalid manifests and duplicate runner IDs from distinct files fail discovery. `registry.list()` lists manifests in discovery order and `registry.client(id, options)` creates a client. Discovery reads metadata and callers can use `probe` to check executable compatibility.
 
 ## Transport
 

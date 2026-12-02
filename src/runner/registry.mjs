@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { readFile, readdir, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { SpiRunnerClient, SPI_VERSION } from './spi-client.mjs';
 
@@ -53,11 +53,14 @@ export class RunnerRegistry {
   static async discover(locations) {
     const registry = new RunnerRegistry();
     const roots = Array.isArray(locations) ? locations : [locations];
-    const files = new Set();
+    const files = new Map();
     for (const root of roots) {
-      for (const file of await manifestsUnder(path.resolve(root))) files.add(file);
+      for (const file of await manifestsUnder(path.resolve(root))) {
+        const resolved = await realpath(file);
+        if (!files.has(resolved)) files.set(resolved, file);
+      }
     }
-    for (const file of [...files].sort()) {
+    for (const file of [...files.values()].sort()) {
       const manifest = await readManifest(file);
       if (registry.has(manifest.id)) throw new Error(`Duplicate runner ID: ${manifest.id}`);
       const { spiVersion, command, args, cwd } = manifest;
