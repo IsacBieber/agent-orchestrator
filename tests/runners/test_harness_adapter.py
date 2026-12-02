@@ -587,6 +587,25 @@ adapter(json.load(sys.stdin)).invoke('step')
         self.assertEqual(result["opaqueToken"]["stage"], "REVIEW")
         self.assertEqual(self.run_request("step", request), result)
 
+    def test_rework_requires_the_reviewed_report_and_evidence(self):
+        self.start()
+        self.until_reviewer(check_verdict="FAIL")
+        self.role("reviewer", "auditor", verdict="PASS")
+        request = {"ticketId": "ticket", "operationId": "pending-rework", "workspace": str(self.workspace),
+                   "opaqueToken": self.token, "mandate": None}
+        previous = self.workspace / "3_runs/round_001"
+        for path in (previous / "check.md", previous / "evidence/验证.log"):
+            original = path.read_bytes()
+            changed = original + b"updated after review\n"
+            path.write_bytes(changed)
+            self.assertIn("ORCH_RUNNER_RESULT_UNKNOWN:", self.run_request("step", request, succeeds=False))
+            self.assertEqual(path.read_bytes(), changed)
+            self.assertFalse((self.workspace / "3_runs/round_002").exists())
+            path.write_bytes(original)
+        result = self.run_request("step", request)
+        self.assertEqual(result["role"], "gate")
+        self.assertEqual(result["input"]["previousRound"]["checkPath"], "3_runs/round_001/check.md")
+
     def test_interrupted_review_preserves_edits_and_replays_its_own_output(self):
         self.start()
         self.until_reviewer()

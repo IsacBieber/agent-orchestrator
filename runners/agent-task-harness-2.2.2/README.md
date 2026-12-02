@@ -35,4 +35,6 @@ Work records the artifact checksum and directory layout before writing its seal.
 
 Check records the native evidence index fingerprint before writing the index and draft. If the index, a referenced log, or the reviewer's final check report changes during an interruption, recovery preserves the files and waits for reconciliation.
 
+For failed rounds recorded with a report fingerprint, the adapter verifies the report, its evidence and the sealed artifact before opening business rework. Restore matching contents before retrying an interrupted rework operation.
+
 The native seal records file contents. For candidates created with this adapter version, `artifactTreeSha` also records the directory layout, including empty directories, and filesystem-reported modes below the artifact root. The adapter checks both fingerprints before approval and on the released copy. Artifact paths must fit on one line in the native manifest. A release mismatch rolls back that release and restores the pending review. Approval rollback preserves the raw input. If rollback cannot finish, the scheduler keeps the approval operation unconfirmed for recovery with its original ID.

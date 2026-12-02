@@ -517,6 +517,11 @@ class Adapter:
         if prepared is not None:
             require(text_sha(source) == prepared,
                     "Processed input changed before creating the round")
+        if reason == "business_rework" and "checkSha" in state:
+            try:
+                self.check_candidate(self.root / RUNS / parent, state)
+            except (OSError, ValueError) as error:
+                raise UnconfirmedOperation(f"Cannot reuse the previous Harness round: {error}") from error
         ids = requirements(source)
         input_sha = text_sha(source)
         assignment = (f"# 本轮任务\n\ninput_revision：{state['revision']}\ninput_sha：{input_sha}\n\n"
@@ -767,6 +772,7 @@ class Adapter:
         require(digest_if_present(folder / "check.md") == hashes["check.md"], "Final check changed during review",
                 exception=UnconfirmedOperation)
         require(not status["anomalies"] and status["check_verdict"] == verdict, "Native check identity mismatch")
+        state["checkSha"] = hashes["check.md"]
         if status["stage"] == "REWORK":
             state["failures"] += 1
             if state["failures"] < status["max_business_rework"]:
@@ -776,12 +782,13 @@ class Adapter:
         else:
             require(status["stage"] in ("REVIEW", "BLOCKED"), "Unexpected native check stage")
             kind = "PASS" if verdict == "PASS" else "BLOCKED_CHECK"
-        self.emit("REVIEW", "running", {**state, "kind": kind, "checkSha": hashes["check.md"]},
+        self.emit("REVIEW", "running", {**state, "kind": kind},
                   output={"verdict": verdict})
 
     def check_candidate(self, folder, state):
         self.check_frozen(folder, state)
         self.check_local_paths("Harness input path", RAW, PROCESSED)
+        self.check_local_paths("Harness review path", folder / "check.md")
         frozen_input = read(folder / "input.md")
         require(read(self.root / PROCESSED) == frozen_input, "Processed input changed since the round was frozen")
         requirements(frozen_input)
@@ -792,6 +799,7 @@ class Adapter:
         require(digest(folder / "check.md") == state["checkSha"], "Final check changed")
         if "artifactSha" in state:
             self.require_seal(folder, state)
+            self.check_local_paths("Harness evidence path", folder / "evidence/index.md")
             evidence = self.harness.call("evidence", "--round", state["round"], "verify")
             require(evidence["index_sha"] == state["evidenceSha"], "Evidence index changed")
 
