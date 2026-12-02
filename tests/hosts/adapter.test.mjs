@@ -156,6 +156,7 @@ const req = JSON.parse(input);
 const [operation] = process.argv.slice(2);
 assert.equal(process.env.GIT_DIR, undefined);
 assert.equal(process.env.GIT_WORK_TREE, undefined);
+assert.equal(process.env.GIT_NO_REPLACE_OBJECTS, '1');
 let result;
 if (operation === 'start') {
   result = { status: 'needs_role', opaqueToken: 'work', role: 'work', input: req.prompt };
@@ -178,6 +179,7 @@ const req = JSON.parse(input);
 const [executor] = process.argv.slice(2);
 assert.equal(process.env.GIT_DIR, undefined);
 assert.equal(process.env.GIT_WORK_TREE, undefined);
+assert.equal(process.env.GIT_NO_REPLACE_OBJECTS, '1');
 assert.equal(req.workspace, process.cwd());
 assert.ok(req.operationId);
 if (req.input === 'invalid-utf8') {

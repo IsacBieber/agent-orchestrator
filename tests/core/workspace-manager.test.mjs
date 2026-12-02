@@ -109,6 +109,27 @@ test('a published commit survives branch rewrites and restores a missing publica
   git(consumer.path, 'merge-base', '--is-ancestor', publication.commit, integration.commit);
 });
 
+test('integration uses a published literal Git object in the presence of a replacement ref', async t => {
+  const root = await repository(t);
+  const manager = new GitWorktreeManager(root);
+  const producer = await manager.create('producer');
+  const alternate = await manager.create('alternate');
+  for (const [workspace, content] of [[producer, 'published'], [alternate, 'substituted']]) {
+    await writeFile(path.join(workspace.path, 'report.txt'), content);
+    git(workspace.path, 'add', 'report.txt');
+    git(workspace.path, 'commit', '-m', content);
+  }
+  const publication = await manager.captureCommit('producer', { operationId: 'publish' });
+  git(root, 'replace', publication.commit, git(alternate.path, 'rev-parse', 'HEAD'));
+  assert.equal(git(root, 'show', `${publication.commit}:report.txt`), 'substituted');
+
+  const consumer = await manager.create('consumer');
+  const integration = await manager.integrate('consumer', { operationId: 'integrate', sources: [publication] });
+  await manager.verifyIntegration('consumer', integration);
+  assert.equal(await readFile(path.join(consumer.path, 'report.txt'), 'utf8'), 'published');
+  assert.equal(git(root, 'show', `${integration.commit}:report.txt`), 'published');
+});
+
 test('an incomplete integration journal requires the original Git base on replay', async t => {
   const root = await repository(t);
   const previous = git(root, 'rev-parse', 'HEAD');
