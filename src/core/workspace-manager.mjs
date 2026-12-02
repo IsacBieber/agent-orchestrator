@@ -37,11 +37,13 @@ function workspacePath(base, id) {
   return path.join(base, `ticket-${id}`);
 }
 
-async function fileInfo(file) {
-  return lstat(file).catch(error => {
+async function fileInfo(file, options) {
+  return lstat(file, options).catch(error => {
     if (error.code !== 'ENOENT') throw error;
   });
 }
+
+const directoryIdentity = info => `${info.dev}:${info.ino}`;
 
 async function occupiedPath(root, relative) {
   let current = root;
@@ -478,8 +480,8 @@ export class DirWorkspaceManager {
     const { source, base } = await this.#snapshotRoots();
     const destination = path.join(base, path.basename(requested));
     const workspace = { kind: 'directory', path: destination, canonicalPath: true };
-    const existing = await fileInfo(destination);
-    if (existing?.isDirectory()) return workspace;
+    const existing = await fileInfo(destination, { bigint: true });
+    if (existing?.isDirectory()) return { ...workspace, directoryIdentity: directoryIdentity(existing) };
     if (existing) throw new Error(`Workspace path is occupied: ${destination}`);
     const exclusions = this.#snapshotExclusions.map(({ file, nameIsReserved }) => {
       const physicalFile = resolveStoreFile(file);
@@ -488,13 +490,18 @@ export class DirWorkspaceManager {
     const stage = await mkdtemp(path.toNamespacedPath(path.join(base, '.stage-')));
     try {
       await this.#copy(source, stage, base, exclusions);
+      // Keep even an empty snapshot nonempty so a concurrent rename cannot replace it.
+      await mkdir(path.join(stage, runtimeDir), { mode: 0o700 });
+      let identity = directoryIdentity(await lstat(stage, { bigint: true }));
       try {
         await rename(stage, destination);
       } catch (error) {
-        if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes(error.code) ||
-            !(await fileInfo(destination))?.isDirectory()) throw error;
+        if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes(error.code)) throw error;
+        const winner = await fileInfo(destination, { bigint: true });
+        if (!winner?.isDirectory()) throw error;
+        identity = directoryIdentity(winner);
       }
-      return workspace;
+      return { ...workspace, directoryIdentity: identity };
     } finally {
       await rm(stage, { recursive: true, force: true });
     }
@@ -502,9 +509,10 @@ export class DirWorkspaceManager {
 
   async verifyWorkspace(workspace) {
     const directory = workspace.path;
+    const entry = await fileInfo(directory, { bigint: true });
     // Older snapshots stored a configured base alias instead of a physical path.
-    if (!(await fileInfo(directory))?.isDirectory() ||
-        (workspace.canonicalPath && await realpath(directory) !== directory)) {
+    if (!entry?.isDirectory() || (workspace.canonicalPath && await realpath(directory) !== directory) ||
+        (workspace.directoryIdentity !== undefined && directoryIdentity(entry) !== workspace.directoryIdentity)) {
       throw new Error(`Workspace directory changed or is missing: ${directory}`);
     }
   }

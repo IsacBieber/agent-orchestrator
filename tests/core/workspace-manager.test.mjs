@@ -484,6 +484,25 @@ test('directory workspace aliases cannot reuse or remove a source directory as a
   await assert.rejects(manager.verifyWorkspace(pinned), /Workspace directory changed/);
 });
 
+test('reopening a directory ticket detects a replacement at the same physical path', async t => {
+  const root = await temporaryRoot(t);
+  const manager = new DirWorkspaceManager(root);
+  const reopened = new DirWorkspaceManager(root);
+  const [workspace, same] = await Promise.all([manager.create('pinned-directory'), reopened.create('pinned-directory')]);
+  assert.deepEqual(same, workspace);
+  await writeFile(path.join(workspace.path, 'keep.txt'), 'original workspace');
+  const moved = `${workspace.path}-saved`;
+  await rename(workspace.path, moved);
+  await mkdir(workspace.path);
+  await writeFile(path.join(workspace.path, 'keep.txt'), 'different workspace');
+  await assert.rejects(reopened.verifyWorkspace(workspace), /Workspace directory changed/);
+  assert.equal(await readFile(path.join(workspace.path, 'keep.txt'), 'utf8'), 'different workspace');
+  await rename(workspace.path, `${workspace.path}-other`);
+  await rename(moved, workspace.path);
+  await reopened.verifyWorkspace(workspace);
+  assert.equal(await readFile(path.join(workspace.path, 'keep.txt'), 'utf8'), 'original workspace');
+});
+
 test('directory snapshots copy nested worktree files without retaining their original Git link', async t => {
   const repo = await repository(t);
   const source = await temporaryRoot(t);
