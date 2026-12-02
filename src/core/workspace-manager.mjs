@@ -151,13 +151,25 @@ export class GitWorktreeManager {
       if (!(await this.#isRegistered(workspace))) throw new Error(`No worktree for ticket ${id}`);
       const file = await this.#journal(workspace, 'commits', operationId);
       const existing = await this.#readJournal(file);
-      if (existing) {
-        if (existing.ticketId !== id || existing.operationId !== operationId) throw new Error('Commit publication identity mismatch');
-        await this.#verifyCommit(existing.commit);
-        return existing;
+      const ref = `refs/agent-orchestrator/publications/${id}/${operationId}`;
+      const pinned = await git(this.#root, 'rev-parse', '--verify', '--quiet', ref).then(({ stdout }) => stdout.trim(), error => {
+        if (error.code !== 1) throw error;
+      });
+      if (existing && (existing.ticketId !== id || existing.operationId !== operationId ||
+          (pinned !== undefined && existing.commit !== pinned))) {
+        throw new Error('Commit publication identity mismatch');
       }
-      await this.#requireClean(workspace.path);
-      const commit = (await git(workspace.path, 'rev-parse', 'HEAD')).stdout.trim();
+      let commit;
+      if (existing || pinned !== undefined) {
+        commit = existing ? existing.commit : pinned;
+        await this.#verifyCommit(commit);
+      } else {
+        await this.#requireClean(workspace.path);
+        commit = (await git(workspace.path, 'rev-parse', 'HEAD')).stdout.trim();
+      }
+      // Pin before recording the journal, so Git GC and an interrupted journal write cannot change this result.
+      if (pinned === undefined) await git(this.#root, 'update-ref', '--no-deref', ref, commit, '');
+      if (existing) return existing;
       const publication = { kind: 'git-commit', ticketId: id, operationId, commit };
       await this.#writeJournal(file, publication);
       return publication;

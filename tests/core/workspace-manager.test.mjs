@@ -84,6 +84,31 @@ test('a conflicting Git merge restores the clean root and retains ticket changes
   assert.equal(await manager.remove('conflict'), true);
 });
 
+test('a published commit survives branch rewrites and restores a missing publication journal', async t => {
+  const root = await repository(t);
+  const base = git(root, 'rev-parse', 'HEAD');
+  const manager = new GitWorktreeManager(root);
+  const producer = await manager.create('producer');
+  await writeFile(path.join(producer.path, 'producer.txt'), 'published work');
+  git(producer.path, 'add', 'producer.txt');
+  git(producer.path, 'commit', '-m', 'producer work');
+  const operationId = 'publish';
+  const publication = await manager.captureCommit('producer', { operationId });
+  const journalFile = path.join(producer.path, '.agent-orchestrator', 'commits', `${operationId}.json`);
+  await unlink(journalFile);
+  git(producer.path, 'reset', '--keep', base);
+  git(root, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', '--all');
+  git(root, 'gc', '--prune=now');
+
+  assert.equal(git(root, 'show', `${publication.commit}:producer.txt`), 'published work');
+  assert.deepEqual(await manager.captureCommit('producer', { operationId }), publication);
+  assert.deepEqual(JSON.parse(await readFile(journalFile, 'utf8')), publication);
+  const consumer = await manager.create('consumer');
+  const integration = await manager.integrate('consumer', { operationId: 'integrate', sources: [publication] });
+  assert.equal(await readFile(path.join(consumer.path, 'producer.txt'), 'utf8'), 'published work');
+  git(consumer.path, 'merge-base', '--is-ancestor', publication.commit, integration.commit);
+});
+
 test('an incomplete integration journal requires the original Git base on replay', async t => {
   const root = await repository(t);
   const previous = git(root, 'rev-parse', 'HEAD');
