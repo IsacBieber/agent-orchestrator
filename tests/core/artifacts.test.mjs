@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { artifactPath, materializeImports, publishArtifacts, validateExports } from '../../src/core/artifacts.mjs';
+import { DirWorkspaceManager } from '../../src/core/workspace-manager.mjs';
 
 async function setup(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'orch-artifacts-'));
@@ -39,6 +40,15 @@ test('publication snapshots are stable on replay and consumer copies do not muta
   await writeFile(path.join(consumer, 'inputs/report/report.txt'), 'consumer change');
   assert.equal(await readFile(path.join(producer, 'out/report.txt'), 'utf8'), 'changed later');
   await assert.rejects(materializeImports(consumer, source(publication)), /overwrite/);
+});
+
+test('directory workspaces and publications support deep Windows paths', async t => {
+  const { root, producer, consumer, spec } = await setup(t);
+  const workspaceBase = path.join(root, 'a'.repeat(110), 'b'.repeat(110));
+  const { path: workspace } = await new DirWorkspaceManager(producer, { workspaceBase }).create(spec.ticketId);
+  const publication = await publishArtifacts(workspace, spec);
+  await materializeImports(consumer, source(publication));
+  assert.equal(await readFile(path.join(consumer, 'inputs/report/report.txt'), 'utf8'), 'original 结果');
 });
 
 test('hash mismatch blocks delivery before any consumer files are written', async t => {

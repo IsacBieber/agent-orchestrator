@@ -264,7 +264,7 @@ export class DirWorkspaceManager {
     if (existing?.isDirectory()) return workspace;
     if (existing) throw new Error(`Workspace path is occupied: ${destination}`);
     await mkdir(this.#base, { recursive: true });
-    const stage = await mkdtemp(path.join(this.#base, '.stage-'));
+    const stage = await mkdtemp(path.toNamespacedPath(path.join(this.#base, '.stage-')));
     try {
       await this.#copy(this.#root, stage);
       try {

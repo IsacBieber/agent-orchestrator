@@ -95,7 +95,7 @@ export async function publishArtifacts(workspace, { ticketId, operationId, expor
     await verifyPublication(publication);
     return publication;
   }
-  const stage = await mkdtemp(path.join(exportBase, '.stage-'));
+  const stage = await mkdtemp(path.toNamespacedPath(path.join(exportBase, '.stage-')));
   try {
     const budget = { entries: 0, bytes: 0 };
     const artifacts = [];
